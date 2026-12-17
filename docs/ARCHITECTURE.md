@@ -22,7 +22,7 @@ This document details the internal architecture, IPC protocols, mathematical ren
 When a prompt enters `TchikoAgentEngine._handle_prompt()`, it traverses five prioritized execution tiers:
 
 ### Tier 1: Built-in Slash Command Router (`_try_handle_slash_commands`)
-Handles explicit operator commands (`/doctor`, `/sysinfo`, `/procs`, `/files [path]`, `/open <target>`, `/memory [clear]`, `/permissions`, `/grant-all`, `/revoke-all`, `/run <cmd>`, `$ <cmd>`).
+Handles explicit operator commands (`/doctor`, `/k8s [namespace]`, `/logs [audit|vacuum|rotate]`, `/pkg <search|install|remove|update>`, `/screen [question]`, `/audit-log [limit]`, `/containers`, `/systemd`, `/net`, `/disk`, `/gpu`, `/tls <host>`, `/git [path]`, `/experiences`, `/exp`, `/learn`, `/undo`, `/rollback`, `/sysinfo`, `/procs`, `/files [path]`, `/open <target>`, `/memory [clear]`, `/permissions`, `/grant-all`, `/revoke-all`, `/run <cmd>`, `$ <cmd>`).
 
 ### Tier 2: Persistent Contextual Memory Resolver (`_try_contextual_followup`)
 Reads and updates `config/agent_memory.json`:
@@ -190,3 +190,12 @@ Both **Desktop GTK3** (`ExperiencesView` + `LearningCurveChart` via PyCairo) and
 - **Learning Curve Chart**: Dual-series visualization plotting cumulative learned Python tools (vermilion crimson area) against rolling execution success rate % (emerald line).
 - **Interactive Library & Inspector**: Search & maturity filter pills, live Python source viewer, Run / Dry-Run / Approve / Enable-Disable / Rollback / Delete controls, `+ Learn from Last Task` button, and in-chat Clarification Cards + Experience banners with one-click `Inspect` navigation.
 
+
+---
+
+## 7. Live Voice (`tchiko/voice_engine.py`) & Screen Vision (`analyze_screen`)
+
+- **Hands-Free Local Voice Pipeline**: Streams 16 kHz mono PCM from PipeWire (`pw-record`, with `arecord` fallback) through an adaptive RMS Voice Activity Detector (VAD) with a 400 ms pre-speech ring buffer, optional `"Hey Tchiko"` wake-word gating (with a 15-second conversational follow-up window), and instant barge-in interruption.
+- **Ollama `lfm3-audio:2b` STT & TTS**: Utterances are transcribed via `POST /v1/audio/transcriptions` and spoken replies (warm start acknowledgements, rate-limited live action narration briefs, and completion wrap-ups) are synthesized via `POST /v1/audio/speech` across 40 voices in 20 languages, played via `pw-play` / `aplay`.
+- **Screen Vision**: `/screen [question]` or natural voice phrases (*"look at my screen"*) capture the desktop via `gnome-screenshot`/`grim`/`scrot`/`ffmpeg` and send a resized PNG to local Ollama vision models (`gemma4:e4b` / `lfm3-omni:2b`).
+- **Tchiko RC Mobile Voice**: `rc/js/app.js` integrates browser `SpeechRecognition` and `speechSynthesis` in the encrypted web composer.

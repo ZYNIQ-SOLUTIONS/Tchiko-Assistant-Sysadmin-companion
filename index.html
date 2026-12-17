@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tchiko Assistant — Autonomous Linux Systems Agent &amp; Desktop Companion</title>
-  <meta name="description" content="Open-source Ubuntu systems engineering agent with a 5-tier execution engine, Tchiko RC encrypted remote control, and BoopFace SVG companion. Tchiko Pro adds learned Experiences and the Learning Curve." />
-  <meta property="og:title" content="Tchiko Assistant — Linux Systems Agent &amp; Encrypted Remote Companion" />
-  <meta property="og:description" content="5-Tier dispatch engine, AST shell risk classifier, snapshot rollback ledger, ECDH P-256 + AES-256-GCM Tchiko RC remote control, and 188-skin BoopFace SVG overlay." />
+  <meta name="description" content="Open-source Ubuntu systems engineering agent with Live Voice (Ollama lfm3-audio:2b, 40 voices), Screen Vision, a 5-tier execution engine, hardened sandboxing, Tchiko RC encrypted remote control, and BoopFace SVG companion." />
+  <meta property="og:title" content="Tchiko Assistant — Live Voice, Screen Vision &amp; Encrypted Remote Linux Companion" />
+  <meta property="og:description" content="Live Voice (lfm3-audio:2b, 40 voices, wake-word &amp; barge-in), Screen Vision, 5-Tier dispatch engine, hardened sandbox &amp; audit log, Kubernetes/sysadmin toolkit, Tchiko RC remote control, and BoopFace SVG companion." />
   <meta property="og:type" content="website" />
   <meta name="theme-color" content="#0d0e11" />
   <link rel="icon" type="image/svg+xml" href="landing/assets/tchiko-logo.svg" />
@@ -1711,7 +1711,7 @@
           </h1>
 
           <p class="hero-lead">
-            Tchiko pairs sub-15ms local system diagnostics with the Antigravity NDJSON stream bridge, a 3-tier shell risk classifier, snapshot-backed rollbacks, and <strong>Tchiko RC</strong> — an ECDH P-256 + AES-256-GCM remote Tele-Command Link paired via the circular Optical Sigil.
+            Tchiko pairs sub-15ms local system diagnostics, <strong>Live Voice Interaction</strong> (40 voices via local Ollama <code>lfm3-audio:2b</code> with wake-word &amp; live action narration), <strong>Screen Vision</strong>, hardened sandboxing &amp; audit logging, and <strong>Tchiko RC</strong> — an ECDH P-256 + AES-256-GCM remote Tele-Command Link paired via the circular Optical Sigil.
           </p>
 
           <div class="hero-cli-card">
@@ -1964,32 +1964,86 @@
             <span>05 · Infrastructure</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="6" rx="1"/><rect x="2" y="15" width="20" height="6" rx="1"/><path d="M6 6h.01M6 18h.01"/></svg>
           </div>
-          <h3>Containers, Systemd &amp; Network</h3>
+          <h3>Containers, Kubernetes &amp; Systemd</h3>
           <p>
-            Inspect Docker/Podman containers and tail Exited (137) logs, query failed systemd units and journald, audit listening sockets and UFW/nftables, plus disk, GPU, TLS, and Git tools.
+            Inspect Docker/Podman containers, audit Kubernetes pods/events/quotas/CRDs, manage systemd units &amp; journald log rotation, and run unified cross-distro package operations (apt/dnf/pacman/apk).
           </p>
         </div>
         <div class="spec-meta">
-          <span class="code-tag">/containers</span>
-          <span class="code-tag">/systemd</span>
-          <span class="code-tag">/net</span>
+          <span class="code-tag">/k8s</span>
+          <span class="code-tag">/pkg</span>
+          <span class="code-tag">/logs</span>
         </div>
       </article>
 
       <article class="spec-cell">
         <div>
           <div class="spec-cell-top">
-            <span>06 · Desktop UX</span>
+            <span>06 · Real-Time Watchdog</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
           </div>
-          <h3>Proactive Watchdog &amp; Drag-and-Drop</h3>
+          <h3>Journald Streaming &amp; 1-Click Fix</h3>
           <p>
-            Background daemon monitors RAM/Disk thresholds and failed systemd units with cooldown deduplication. Drop log files or folders onto the avatar for immediate analysis.
+            Streams journalctl -f for real-time OOM/crash detection alongside RAM, disk, inode, zombie, and TLS expiry checks — with a 1-click Auto-Diagnose &amp; Fix button right in Tchiko's bubble.
           </p>
         </div>
         <div class="spec-meta">
-          <span class="code-tag">SystemWatchdog</span>
-          <span class="code-tag">GTK3 Drag &amp; Drop</span>
+          <span class="code-tag">journalctl -f</span>
+          <span class="code-tag">Auto-Diagnose</span>
+        </div>
+      </article>
+
+      <article class="spec-cell">
+        <div>
+          <div class="spec-cell-top">
+            <span>07 · Live Voice</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/></svg>
+          </div>
+          <h3>Hands-Free Voice (lfm3-audio:2b)</h3>
+          <p>
+            Talk live to Tchiko on desktop or Tchiko RC with 40 voices across 20 languages, optional "Hey Tchiko" wake-word, instant barge-in, warm start acknowledgements, and spoken action briefs.
+          </p>
+        </div>
+        <div class="spec-meta">
+          <span class="code-tag">lfm3-audio:2b</span>
+          <span class="code-tag">40 Voices</span>
+          <span class="code-tag">Barge-In</span>
+        </div>
+      </article>
+
+      <article class="spec-cell">
+        <div>
+          <div class="spec-cell-top">
+            <span>08 · Screen Vision</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </div>
+          <h3>Look at My Screen (Local Vision)</h3>
+          <p>
+            Say "look at my screen and fix this error" or run /screen. Tchiko captures your desktop and analyzes it locally with Ollama vision models (gemma4:e4b / lfm3-omni:2b).
+          </p>
+        </div>
+        <div class="spec-meta">
+          <span class="code-tag">/screen</span>
+          <span class="code-tag">gemma4:e4b</span>
+          <span class="code-tag">lfm3-omni:2b</span>
+        </div>
+      </article>
+
+      <article class="spec-cell">
+        <div>
+          <div class="spec-cell-top">
+            <span>09 · Hardened Security</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
+          </div>
+          <h3>Sandbox, Redaction &amp; Audit Log</h3>
+          <p>
+            Regex denylist &amp; catastrophic command guards, secret redaction in tool outputs &amp; .env/.ssh files, optional bwrap/firejail read-only sandboxing with PR_SET_NO_NEW_PRIVS, and /audit-log.
+          </p>
+        </div>
+        <div class="spec-meta">
+          <span class="code-tag">/audit-log</span>
+          <span class="code-tag">bwrap</span>
+          <span class="code-tag">redact_secrets</span>
         </div>
       </article>
     </section>
@@ -2221,11 +2275,12 @@ python3 main.py --remote --rc-port 8765 --sigil-out sigil.svg</code></pre>
           The assistant exactly as it is today: full source on GitHub, MIT licensed, free to run, fork, and modify. It stays available as open source.
         </p>
         <ul class="edition-list">
-          <li><span><b>5-tier execution pipeline</b> with the Antigravity bridge and ReAct loop</span></li>
-          <li><span><b>Shell risk classifier</b>, RBAC domains, and the snapshot rollback ledger</span></li>
-          <li><span><b>Crash doctor</b> plus container, systemd, network, disk, GPU, TLS, and Git tools</span></li>
-          <li><span><b>Tchiko RC</b> encrypted remote control with Optical Sigil pairing</span></li>
-          <li><span><b>Markdown skills</b>, the proactive watchdog, and all 188 BoopFace skins</span></li>
+          <li><span><b>Live Voice &amp; Screen Vision</b>: 40 voices via local Ollama <code>lfm3-audio:2b</code>, wake-word, barge-in, action narration &amp; <code>/screen</code></span></li>
+          <li><span><b>5-tier execution pipeline</b> with Antigravity bridge, native tool calling &amp; parallel ReAct loop</span></li>
+          <li><span><b>Hardened security</b>: regex denylist/allowlist, secret redaction, <code>bwrap</code> sandbox, <code>/audit-log</code> &amp; rollback ledger</span></li>
+          <li><span><b>Full sysadmin toolkit</b>: Crash doctor, Kubernetes (<code>/k8s</code>), Docker, systemd, <code>/logs</code>, <code>/pkg</code>, GPU, TLS &amp; Git</span></li>
+          <li><span><b>Tchiko RC</b> encrypted remote control with Optical Sigil pairing, mobile voice &amp; custom/ACME TLS</span></li>
+          <li><span><b>Real-time watchdog</b> (<code>journalctl -f</code>), Markdown skills &amp; upgraded BoopFace OLED visor companion</span></li>
         </ul>
         <div class="edition-actions">
           <a href="#deploy" class="btn btn-accent">Install Community</a>
