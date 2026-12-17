@@ -50,7 +50,7 @@ from .conversation import (
     extract_suggested_command,
     is_anaphoric_run_target,
 )
-from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action
+from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
 from .experiences import EXPERIENCES_DIR, ExperienceRegistry
 from .skills_loader import SkillsLoader
 from .system_tools import LinuxSystemToolkit, ToolResult
@@ -2636,9 +2636,31 @@ class TchikoAgentEngine:
             on_complete(out)
             return True
 
+        if lower in ("/desktop lessons", "/desktop rules"):
+            lessons = self.desktop_agent.recorder.list_lessons(limit=30)
+            out = (
+                "### 🧠 Learned Desktop Control Rules\n" + "\n".join(f"- {r}" for r in lessons)
+                if lessons
+                else "No desktop lessons recorded yet. Teach one with `/desktop teach <rule>`."
+            )
+            await self._stream_markdown(out, on_token)
+            on_state_change("idle")
+            on_complete(out)
+            return True
+
+        if lower.startswith("/desktop teach "):
+            rule = prompt.strip()[len("/desktop teach "):].strip()
+            self.desktop_agent.recorder.record_lesson(rule, goal="user_taught")
+            out = f"✅ **Learned desktop rule:** {rule}"
+            await self._stream_markdown(out, on_token)
+            on_state_change("happy")
+            on_complete(out)
+            return True
+
         if (
             lower.startswith("/desktop ")
             or lower.startswith("/use ")
+            or try_smart_app_or_url_launch(prompt) is not None
             or try_instant_desktop_action(prompt) is not None
             or re.search(
                 r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on (?:the )?|double click|right click|visually (?:open|click|navigate))\b",

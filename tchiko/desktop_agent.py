@@ -121,6 +121,132 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+_TERMINAL_KEYWORDS = (
+    "terminal", "ptyxis", "kitty", "alacritty", "konsole", "terminator",
+    "wezterm", "tilix", "xterm", "gnome-terminal", "bash", "zsh",
+)
+
+_BROWSER_ALIASES: Dict[str, str] = {
+    "mozilla": "firefox",
+    "mozzila": "firefox",
+    "firefox": "firefox",
+    "chrome": "google-chrome",
+    "chromium": "chromium-browser",
+    "brave": "brave-browser",
+    "edge": "microsoft-edge",
+    "browser": "xdg-open",
+}
+
+_APP_ALIASES: Dict[str, str] = {
+    **_BROWSER_ALIASES,
+    "obsidian": "obsidian",
+    "files": "nautilus",
+    "file manager": "nautilus",
+    "settings": "gnome-control-center",
+    "calculator": "gnome-calculator",
+    "vscode": "code",
+    "vs code": "code",
+    "code": "code",
+    "spotify": "spotify",
+    "discord": "discord",
+}
+
+_WELL_KNOWN_SITES: Dict[str, str] = {
+    "facebook": "https://www.facebook.com",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "reddit": "https://www.reddit.com",
+    "linkedin": "https://www.linkedin.com",
+    "chatgpt": "https://chatgpt.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "instagram": "https://www.instagram.com",
+    "netflix": "https://www.netflix.com",
+    "wikipedia": "https://www.wikipedia.org",
+}
+
+
+def _normalize_site_url(raw_site: str) -> Optional[str]:
+    s = raw_site.strip().strip("\"'.,!?").lower()
+    if not s:
+        return None
+    if s in _WELL_KNOWN_SITES:
+        return _WELL_KNOWN_SITES[s]
+    if s.startswith(("http://", "https://")):
+        return s
+    if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?", s):
+        return f"https://{s}"
+    return None
+
+
+def _is_terminal_window(app_name: str, win_title: str) -> bool:
+    combined = f"{app_name} {win_title}".lower()
+    return any(k in combined for k in _TERMINAL_KEYWORDS)
+
+
+def try_smart_app_or_url_launch(goal: str) -> Optional[Tuple[str, List[str]]]:
+    """Tier-1 deterministic launcher for 'open <browser> and navigate to <site>' or 'open <app>'.
+
+    Avoids error-prone dock clicking or typing URLs into the wrong window (e.g. Terminal).
+    Returns `(narration, argv)` if matched, else None.
+    """
+    from urllib.parse import quote_plus
+
+    g = goal.strip()
+    low = g.lower()
+
+    # 1. "open <browser> and navigate/go/open <site>"
+    m_b_url = re.search(
+        r"(?:open|launch|start)\s+(mozilla(?:\s+firefox)?|mozzila|firefox|chrome|chromium|brave|edge|browser)\s+"
+        r"(?:and\s+)?(?:navigate\s+to|go\s+to|open|visit|load)\s+([^\s,;]+)",
+        low,
+    )
+    if m_b_url:
+        b_key = m_b_url.group(1).split()[0]
+        site_raw = m_b_url.group(2)
+        url = _normalize_site_url(site_raw) or f"https://www.google.com/search?q={quote_plus(site_raw)}"
+        bin_name = _BROWSER_ALIASES.get(b_key, "xdg-open")
+        exe = shutil.which(bin_name) or shutil.which("firefox") or shutil.which("xdg-open")
+        if exe:
+            return f"Opening {site_raw} directly in {Path(exe).name}.", [exe, url]
+
+    # 2. "open <browser> and search <query>"
+    m_b_search = re.search(
+        r"(?:open|launch|start)\s+(mozilla(?:\s+firefox)?|mozzila|firefox|chrome|chromium|brave|edge|browser)\s+"
+        r"(?:and\s+)?search(?:\s+for)?\s+(.+)",
+        g,
+        re.IGNORECASE,
+    )
+    if m_b_search:
+        b_key = m_b_search.group(1).lower().split()[0]
+        query = m_b_search.group(2).strip().rstrip(".!?")
+        url = f"https://www.google.com/search?q={quote_plus(query)}"
+        bin_name = _BROWSER_ALIASES.get(b_key, "xdg-open")
+        exe = shutil.which(bin_name) or shutil.which("firefox") or shutil.which("xdg-open")
+        if exe:
+            return f"Searching for {query[:32]} in {Path(exe).name}.", [exe, url]
+
+    # 3. Direct "navigate to <site>" / "go to <site>"
+    m_site = re.match(r"^(?:please\s+)?(?:navigate\s+to|go\s+to|visit|open)\s+([^\s,;]+)$", low)
+    if m_site:
+        target = m_site.group(1)
+        url = _normalize_site_url(target)
+        if url:
+            exe = shutil.which("xdg-open") or shutil.which("firefox")
+            if exe:
+                return f"Opening {target} in your browser.", [exe, url]
+        app_bin = _APP_ALIASES.get(target)
+        if app_bin:
+            exe = shutil.which(app_bin)
+            if exe:
+                return f"Launching {target}.", [exe]
+
+    return None
+
+
 def try_instant_desktop_action(goal: str) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
     """Match direct, zero-latency human desktop commands that don't need a vision round-trip.
 
@@ -174,25 +300,39 @@ def try_instant_desktop_action(goal: str) -> Optional[Tuple[str, List[Dict[str, 
 
 
 class DesktopActionRecorder:
-    """Records successful visual desktop workflows for fast replay and reuse."""
+    """Self-learning Desktop Experience & Lesson Store (`config/desktop_macros.json`).
+
+    Remembers:
+    - Successful UI action workflows for instant replay or few-shot prompting
+    - Failure lessons / user-taught rules (e.g. 'Never type browser URLs into Terminal')
+      so Tchiko avoids repeating mistakes on future desktop tasks.
+    """
 
     def __init__(self, path: Path = MACROS_PATH) -> None:
         self.path = path
         self._lock = threading.Lock()
 
-    def _load(self) -> List[Dict[str, Any]]:
+    def _load_doc(self) -> Dict[str, Any]:
         if not self.path.exists():
-            return []
+            return {"macros": [], "lessons": []}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            if isinstance(data, list):
+                return {"macros": data, "lessons": []}
+            if isinstance(data, dict):
+                data.setdefault("macros", [])
+                data.setdefault("lessons", [])
+                return data
         except Exception:
-            return []
+            pass
+        return {"macros": [], "lessons": []}
 
-    def _save(self, entries: List[Dict[str, Any]]) -> None:
+    def _save_doc(self, doc: Dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        doc["macros"] = list(doc.get("macros") or [])[-60:]
+        doc["lessons"] = list(doc.get("lessons") or [])[-40:]
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(entries[-60:], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
 
     def record(self, goal: str, actions: List[Dict[str, Any]]) -> None:
@@ -200,13 +340,14 @@ class DesktopActionRecorder:
             return
         norm_goal = re.sub(r"\s+", " ", goal.strip().lower())
         with self._lock:
-            entries = self._load()
+            doc = self._load_doc()
+            entries = doc["macros"]
             for item in entries:
                 if item.get("norm_goal") == norm_goal:
                     item["actions"] = actions
                     item["uses"] = int(item.get("uses", 1)) + 1
                     item["updated_at"] = int(time.time())
-                    self._save(entries)
+                    self._save_doc(doc)
                     return
             entries.append(
                 {
@@ -217,15 +358,38 @@ class DesktopActionRecorder:
                     "updated_at": int(time.time()),
                 }
             )
-            self._save(entries)
+            self._save_doc(doc)
 
     def find_match(self, goal: str) -> Optional[Dict[str, Any]]:
         norm = re.sub(r"\s+", " ", goal.strip().lower())
         with self._lock:
-            for item in reversed(self._load()):
+            for item in reversed(self._load_doc()["macros"]):
                 if item.get("norm_goal") == norm:
                     return item
         return None
+
+    def record_lesson(self, lesson: str, goal: str = "") -> None:
+        """Persist a failure lesson or user-taught desktop control rule."""
+        clean = re.sub(r"\s+", " ", (lesson or "").strip())
+        if not clean:
+            return
+        with self._lock:
+            doc = self._load_doc()
+            lessons = doc["lessons"]
+            if any(str(x.get("rule", "")).lower() == clean.lower() for x in lessons):
+                return
+            lessons.append({"rule": clean, "goal": goal[:120], "ts": int(time.time())})
+            self._save_doc(doc)
+
+    def list_lessons(self, limit: int = 20) -> List[str]:
+        with self._lock:
+            return [str(x.get("rule", "")) for x in self._load_doc()["lessons"][-limit:] if x.get("rule")]
+
+    def format_learning_context(self, limit: int = 6) -> str:
+        lessons = self.list_lessons(limit=limit)
+        if not lessons:
+            return ""
+        return "Learned Desktop Rules (NEVER violate these):\n" + "\n".join(f"- {r}" for r in lessons)
 
 
 class _UInputDriver:
@@ -790,11 +954,13 @@ class DesktopVisionAgent:
     ) -> Optional[Dict[str, Any]]:
         base_url = ollama_base_urls()[0].rstrip("/")
         hist_txt = "\n".join(history_lines[-5:]) if history_lines else "(none)"
+        learned_ctx = self.recorder.format_learning_context(limit=6)
         user_msg = (
             f"Goal: {goal}\n"
             f"Step {step_idx}/{max_steps}\n"
             f"AT-SPI UI Elements:\n{atspi_text}\n"
-            f"Done so far:\n{hist_txt}\n"
+            + (f"{learned_ctx}\n" if learned_ctx else "")
+            + f"Done so far:\n{hist_txt}\n"
             f"Next JSON:"
         )
         msg_obj: Dict[str, Any] = {"role": "user", "content": user_msg}
@@ -859,7 +1025,27 @@ class DesktopVisionAgent:
         controller = self._controller
         start_t = time.monotonic()
 
-        # ── Tier 1A: Instant zero-vision direct desktop command (<20ms) ──────
+        # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks) ──
+        smart_launch = try_smart_app_or_url_launch(goal)
+        if smart_launch is not None:
+            narr, argv = smart_launch
+            if on_step:
+                on_step(1, "launch", narr)
+            try:
+                subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elapsed = int((time.monotonic() - start_t) * 1000)
+                self.toolkit._append_audit_entry("desktop_launch", " ".join(argv), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
+                return ToolResult(
+                    ok=True,
+                    title=f"Direct App/URL Launch ({elapsed}ms)",
+                    output=f"🚀 {narr} (`{' '.join(argv)}`)",
+                    command=" ".join(argv),
+                    duration_ms=elapsed,
+                )
+            except Exception as exc:
+                self.recorder.record_lesson(f"Direct launch failed for {argv[0]}: {exc}", goal)
+
+        # ── Tier 1B: Instant zero-vision direct desktop command (<20ms) ──────
         instant = try_instant_desktop_action(goal)
         if instant is not None:
             narr, acts = instant
@@ -957,6 +1143,7 @@ class DesktopVisionAgent:
                         pass
 
                 before_frame = self.screen_stream.get_latest_jpeg(wait_sec=0.05) if self.screen_stream.is_running else None
+                goal_wants_terminal = any(k in goal.lower() for k in ("terminal", "shell", "bash", "console", "command line"))
                 for raw_act in batch[:4]:
                     if self._cancel_event.is_set():
                         break
@@ -964,6 +1151,15 @@ class DesktopVisionAgent:
                     if kind == "done":
                         resp["done"] = True
                         break
+                    # Active-Window Focus Safety Guard: NEVER blindly type into a terminal when goal is another app!
+                    if kind in ("type", "hotkey") and not goal_wants_terminal:
+                        cur_app, cur_title = self.ui_tree.get_active_window_info()
+                        if cur_app and _is_terminal_window(cur_app, cur_title):
+                            lesson = f"Aborted {kind} because focused window was Terminal ('{cur_title[:40]}') instead of target app."
+                            self.recorder.record_lesson(lesson, goal)
+                            history.append(f"Step {step_i}: BLOCKED — {lesson}")
+                            force_vision_next = True
+                            break
                     act = self._resolve_target_action(raw_act)
                     exec_desc = controller.execute_action(act)
                     recorded_actions.append(act)

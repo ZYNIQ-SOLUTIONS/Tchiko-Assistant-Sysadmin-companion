@@ -16,6 +16,7 @@ from tchiko.desktop_agent import (
     DesktopVisionAgent,
     parse_vision_action_json,
     try_instant_desktop_action,
+    try_smart_app_or_url_launch,
 )
 from tchiko.screen_stream import compute_frame_diff
 from tchiko.system_tools import LinuxSystemToolkit
@@ -170,6 +171,45 @@ class TestDesktopVisionAgent(unittest.TestCase):
         txt = DesktopUITree.format_tree_for_prompt("Firefox", [UIElement(1, "entry", "URL", 500, 60, 960, 65, 400, 30)])
         self.assertIn('[1] entry "URL" (500,60)', txt)
         self.assertEqual(compute_frame_diff(b"same", b"same"), 0.0)
+
+    def test_smart_browser_url_launch_and_terminal_focus_guard(self) -> None:
+        # Exact user scenario: "open mozilla and navigate to facebook" -> direct browser launch, 0 misclicks!
+        launch = try_smart_app_or_url_launch("open mozilla and navigate to facebook")
+        self.assertIsNotNone(launch)
+        assert launch is not None
+        narr, argv = launch
+        self.assertIn("facebook", narr.lower())
+        self.assertIn("https://www.facebook.com", argv)
+
+        # Terminal Focus Guard: if Firefox closes and Terminal gets focus, NEVER type facebook.com into Terminal!
+        agent = DesktopVisionAgent(self.cfg, self.toolkit)
+        agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "lessons.json")
+        fake_ctrl = MagicMock()
+        fake_ctrl.backend = "uinput"
+        fake_ctrl.execute_action.return_value = "Typed"
+        agent._controller = fake_ctrl
+        agent._controller_ready = True
+
+        with (
+            patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Terminal", [])),
+            patch.object(agent.ui_tree, "get_active_window_info", return_value=("gnome-terminal", "level-78@ubuntu: ~")),
+            patch.object(agent, "_capture_frame", return_value=b"\xff\xd8fake"),
+            patch.object(
+                agent,
+                "_query_vision_step",
+                side_effect=[
+                    {"actions": [{"action": "type", "text": "facebook.com", "press_enter": True}], "done": False},
+                    {"action": "done", "summary": "Aborted typing into terminal.", "done": True},
+                ],
+            ),
+            patch("tchiko.desktop_agent.time.sleep", return_value=None),
+        ):
+            agent.run_goal("click address bar in browser and type facebook.com", max_steps=2)
+
+        # Typing into terminal was completely blocked AND a lesson was automatically learned!
+        self.assertEqual(fake_ctrl.execute_action.call_count, 0)
+        lessons = agent.recorder.list_lessons()
+        self.assertTrue(any("Terminal" in l for l in lessons))
 
 
 if __name__ == "__main__":

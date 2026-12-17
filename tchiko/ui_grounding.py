@@ -65,6 +65,40 @@ class DesktopUITree:
     def last_window_title(self) -> str:
         return self._last_window_title
 
+    def get_active_window_info(self) -> Tuple[str, str]:
+        """Return `(app_name, window_title)` of the currently focused desktop window in <5ms."""
+        try:
+            import gi
+
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
+
+            desktop = Atspi.get_desktop(0)
+            if desktop is None:
+                return "", ""
+            for ai in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(ai)
+                if app is None:
+                    continue
+                app_name = (app.get_name() or "").strip()
+                try:
+                    w_cnt = app.get_child_count()
+                except Exception:
+                    continue
+                for wi in range(w_cnt):
+                    win = app.get_child_at_index(wi)
+                    if win is None:
+                        continue
+                    try:
+                        states = win.get_state_set()
+                        if states and states.contains(Atspi.StateType.ACTIVE):
+                            return app_name, (win.get_name() or app_name).strip()
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return "", ""
+
     def get_element(self, element_id: int) -> Optional[UIElement]:
         for el in self._last_elements:
             if el.element_id == int(element_id):
