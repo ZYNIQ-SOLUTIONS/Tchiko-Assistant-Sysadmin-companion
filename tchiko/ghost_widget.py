@@ -2,11 +2,15 @@
 
 Three stacked pieces in one frameless, transparent window:
 
-- **Speech bubble** above the pet: replies stream in live, with reply / copy / open-chat /
-  dismiss controls. It stays open while hovered and fades out on its own otherwise.
-- **The pet** itself: drag to move, click to open the chat window, middle-click for the quick
-  input, scroll to cycle moods, right-click for the menu, double-click for settings.
-- **Quick input** below the pet: type a request and press Enter.
+- **Speech bubble** above the pet: replies stream in live with a live state badge,
+  pointer tail, and reply / copy / open-chat / dismiss controls. Stays open while
+  hovered and fades out on its own otherwise.
+- **The pet** itself: anchored in place on screen even when the speech bubble or
+  dock opens/grows. Drag to move, click to open chat, middle-click for quick input,
+  scroll to cycle moods, right-click for the menu, double-click for settings.
+- **Hover micro-dock & Quick input** below the pet: hovering reveals a compact
+  one-click action pill (Ask / Chat / Doctor / Settings); clicking Ask (or
+  middle-clicking) opens the inline prompt bar.
 
 Styling comes from `tchiko/ui_theme.py`.
 """
@@ -14,8 +18,9 @@ Styling comes from `tchiko/ui_theme.py`.
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -25,6 +30,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 from . import ui_theme as ui
 from .config_manager import ConfigManager
 from .svg_ghost_renderer import EMOTION_LIST, SvgGhostRenderer, THEMES
+from .voice_engine import VOICE_CHOICES
 
 QUICK_ACTIONS = (
     ("System doctor", "/doctor"),
@@ -34,6 +40,44 @@ QUICK_ACTIONS = (
     ("Desktop files", "/files ~/Desktop"),
     ("Memory and notes", "/memory"),
 )
+
+_STATE_META: Dict[str, Tuple[str, str]] = {
+    "idle": ("Ready", "ready"),
+    "happy": ("Ready", "ready"),
+    "excited": ("Excited", "ready"),
+    "thinking": ("Thinking…", "thinking"),
+    "executing": ("Working…", "executing"),
+    "alert": ("Needs attention", "alert"),
+    "roar": ("Alert", "alert"),
+    "sleepy": ("Resting", "muted"),
+}
+
+
+class _BubbleTail(Gtk.Image):
+    """Subtle downward caret connecting the speech bubble to Tchiko's head (no gi-cairo required)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_halign(Gtk.Align.CENTER)
+        w, h = 24, 9
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surface)
+        cx = w / 2.0
+        # Fill triangle matching bubble surface
+        cr.move_to(cx - 8.5, 0.0)
+        cr.line_to(cx + 8.5, 0.0)
+        cr.line_to(cx, 8.0)
+        cr.close_path()
+        cr.set_source_rgba(20 / 255.0, 22 / 255.0, 26 / 255.0, 0.97)
+        cr.fill()
+        # Crisp border strokes on the two angled edges
+        cr.move_to(cx - 8.5, 0.0)
+        cr.line_to(cx, 8.0)
+        cr.line_to(cx + 8.5, 0.0)
+        cr.set_source_rgba(53 / 255.0, 58 / 255.0, 69 / 255.0, 0.95)
+        cr.set_line_width(1.1)
+        cr.stroke()
+        self.set_from_pixbuf(ui.surface_to_pixbuf(surface, w, h))
 
 
 class FloatingGhostWidget(Gtk.Window):
@@ -48,6 +92,7 @@ class FloatingGhostWidget(Gtk.Window):
         on_inline_prompt: Callable[[str], None],
         on_quit: Callable[[], None],
         on_open_remote: Optional[Callable[[], None]] = None,
+        on_toggle_voice: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.config = config
@@ -57,6 +102,8 @@ class FloatingGhostWidget(Gtk.Window):
         self.on_inline_prompt = on_inline_prompt
         self.on_quit = on_quit
         self.on_open_remote = on_open_remote
+        self.on_toggle_voice = on_toggle_voice
+        self._voice_active = False
 
         self.renderer = SvgGhostRenderer()
         self._dragging = False
@@ -70,24 +117,54 @@ class FloatingGhostWidget(Gtk.Window):
         self._shake_energy = 0.0
         self._win_start_x = 0
         self._win_start_y = 0
-        self._width = 190
-        self._height = 190
+        self._anchor_x = 960
+        self._anchor_y = 140
+        self._width = 186
+        self._height = 186
         self._emotion_idx = 0
+        self._agent_state = "idle"
         self._last_bubble_raw = ""
+        self._last_watchdog_trace = ""
         self._bubble_hide_timer: Optional[int] = None
         self._bubble_hovered = False
+        self._dock_hide_timer: Optional[int] = None
+        self._pet_hovered = False
+        self._dock_hovered = False
+        self._last_reanchor_size: Tuple[int, int] = (0, 0)
 
         self._apply_transparent_css()
         self._setup_window_properties()
         self._build_composite_widget()
+        self.connect("size-allocate", self._on_window_size_allocate)
+        self.connect("map-event", self._on_first_map)
         self.config.subscribe(self._on_config_updated)
 
         self._render_frame()
-        self._anim_source_id = GLib.timeout_add(40, self._on_tick)
+        self._anim_source_id = GLib.timeout_add(36, self._on_tick)
 
     def _apply_transparent_css(self) -> None:
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-ghost-win")
+
+    def _get_workarea(self, near_x: int, near_y: int) -> Tuple[int, int, int, int]:
+        """Return (x, y, width, height) of the monitor workarea near (near_x, near_y)."""
+        display = Gdk.Display.get_default()
+        if display is not None:
+            try:
+                mon = display.get_monitor_at_point(near_x, near_y)
+                if mon is not None:
+                    geo = mon.get_workarea()
+                    if geo.width > 200 and geo.height > 200:
+                        return geo.x, geo.y, geo.width, geo.height
+            except Exception:
+                pass
+        screen = self.get_screen()
+        if screen is not None:
+            sw = screen.get_width()
+            sh = screen.get_height()
+            if sw > 200 and sh > 200:
+                return 0, 0, sw, sh
+        return 0, 0, 1920, 1080
 
     def _setup_window_properties(self) -> None:
         ghost_cfg = self.config.data.get("ghost_widget", {})
@@ -111,17 +188,22 @@ class FloatingGhostWidget(Gtk.Window):
 
         pos_x = int(ghost_cfg.get("position_x", 960))
         pos_y = int(ghost_cfg.get("position_y", 140))
-        if screen is not None:
-            sw = screen.get_width()
-            sh = screen.get_height()
-            if sw > 200 and sh > 200:
-                pos_x = max(20, min(pos_x, sw - 260))
-                pos_y = max(40, min(pos_y, sh - 280))
+        wx, wy, ww, wh = self._get_workarea(pos_x, pos_y)
+        pos_x = max(wx + 12, min(pos_x, wx + ww - self._width - 12))
+        pos_y = max(wy + 12, min(pos_y, wy + wh - self._height - 12))
+        self._anchor_x = pos_x
+        self._anchor_y = pos_y
         self.move(pos_x, pos_y)
 
+    def _on_first_map(self, *_args: Any) -> bool:
+        """Gentle greeting bounce when Tchiko first appears on screen."""
+        self.renderer.trigger_boop_squish()
+        self.renderer.set_emotion("happy", duration=1.8)
+        return False
+
     def _build_composite_widget(self) -> None:
-        """Build: [Top Talking Speech Bubble] + [Middle Tchiko SVG Pet] + [Bottom Quick Input Pill]."""
-        self.main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        """Build: [Top Talking Speech Bubble] + [Middle Tchiko SVG Pet] + [Hover Micro-Dock / Quick Input]."""
+        self.main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.main_vbox.get_style_context().add_class("tchiko-ghost-transparent")
         self.main_vbox.set_halign(Gtk.Align.CENTER)
 
@@ -131,18 +213,24 @@ class FloatingGhostWidget(Gtk.Window):
         self.bubble_eb.connect("enter-notify-event", self._on_bubble_enter)
         self.bubble_eb.connect("leave-notify-event", self._on_bubble_leave)
 
-        self.bubble_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        self.bubble_card.get_style_context().add_class("tchiko-bubble")
-        self.bubble_card.set_size_request(330, -1)
+        bubble_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        bubble_wrap.get_style_context().add_class("tchiko-ghost-transparent")
 
-        # Header: status dot, name, then compact icon actions.
-        b_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        dot = Gtk.Box()
-        dot.set_valign(Gtk.Align.CENTER)
-        dot.set_margin_end(5)
-        dot.get_style_context().add_class("tchiko-status-dot")
-        b_hdr.pack_start(dot, False, False, 0)
-        b_hdr.pack_start(ui.label("Tchiko", "bubble-name"), True, True, 0)
+        self.bubble_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.bubble_card.get_style_context().add_class("tchiko-bubble")
+        self.bubble_card.set_size_request(336, -1)
+
+        # Header: live status dot, name + state badge, then compact icon actions.
+        b_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self.bubble_dot = Gtk.Box()
+        self.bubble_dot.set_valign(Gtk.Align.CENTER)
+        self.bubble_dot.set_margin_end(5)
+        self.bubble_dot.get_style_context().add_class("tchiko-status-dot")
+        b_hdr.pack_start(self.bubble_dot, False, False, 0)
+        b_hdr.pack_start(ui.label("Tchiko", "bubble-name"), False, False, 0)
+        self.bubble_state_lbl = ui.label("", "bubble-state")
+        self.bubble_state_lbl.set_margin_start(6)
+        b_hdr.pack_start(self.bubble_state_lbl, True, True, 0)
 
         b_close_btn = ui.icon_button("window-close-symbolic", "Dismiss", pixel_size=13)
         b_close_btn.connect("clicked", lambda *_: self.hide_speech_bubble())
@@ -173,19 +261,33 @@ class FloatingGhostWidget(Gtk.Window):
         self.bubble_label.get_style_context().add_class("bubble-body")
         self.bubble_label.set_line_wrap(True)
         self.bubble_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.bubble_label.set_max_width_chars(42)
+        self.bubble_label.set_max_width_chars(44)
         self.bubble_label.set_margin_end(6)
         self.bubble_label.set_selectable(True)
         self.bubble_scroll.add(self.bubble_label)
         self.bubble_card.pack_start(self.bubble_scroll, False, False, 0)
 
-        self.bubble_eb.add(self.bubble_card)
-        self.bubble_card.show_all()
+        # 1-click Watchdog Auto-Remediation action bar (shown only for watchdog alerts)
+        self.watchdog_action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.watchdog_action_row.set_margin_top(4)
+        self.watchdog_fix_btn = Gtk.Button(label="⚡ Auto-Diagnose & Fix")
+        self.watchdog_fix_btn.get_style_context().add_class("tchiko-primary")
+        self.watchdog_fix_btn.connect("clicked", self._on_watchdog_auto_fix)
+        self.watchdog_action_row.pack_start(self.watchdog_fix_btn, False, False, 0)
+        self.watchdog_action_row.set_no_show_all(True)
+        self.watchdog_action_row.hide()
+        self.bubble_card.pack_start(self.watchdog_action_row, False, False, 0)
+
+        bubble_wrap.pack_start(self.bubble_card, False, False, 0)
+        bubble_wrap.pack_start(_BubbleTail(), False, False, 0)
+
+        self.bubble_eb.add(bubble_wrap)
+        bubble_wrap.show_all()
         self.bubble_eb.set_no_show_all(True)
         self.bubble_eb.hide()
         self.main_vbox.pack_start(self.bubble_eb, False, False, 0)
 
-        # ── 2. MIDDLE: FLUFFY SQUISHY TCHIKO PET SVG ──────────────────────────
+        # ── 2. MIDDLE: BOOPFACE TCHIKO PET ────────────────────────────────────
         self.event_box = Gtk.EventBox()
         self.event_box.set_visible_window(False)
         self.event_box.set_halign(Gtk.Align.CENTER)
@@ -214,7 +316,51 @@ class FloatingGhostWidget(Gtk.Window):
         self.event_box.connect("drag-data-received", self._on_drag_data_received)
         self.main_vbox.pack_start(self.event_box, False, False, 0)
 
-        # ── 3. BOTTOM: FAST INTERACTION QUICK-INPUT BAR (Hidden until Middle-Click) ─
+        # ── 2B. LIVE VOICE STATUS PILL (Visible & clickable to toggle off when active) ──
+        self.voice_pill_btn = Gtk.Button(label="🎙 Listening…")
+        self.voice_pill_btn.set_halign(Gtk.Align.CENTER)
+        self.voice_pill_btn.set_tooltip_text("Live Voice active (lfm3-audio:2b) · Click to turn off")
+        self.voice_pill_btn.get_style_context().add_class("tchiko-voice-pill")
+        self.voice_pill_btn.connect("clicked", self._on_voice_toggle_clicked)
+        self.voice_pill_btn.set_no_show_all(True)
+        self.voice_pill_btn.hide()
+        self.main_vbox.pack_start(self.voice_pill_btn, False, False, 0)
+
+        # ── 3A. HOVER MICRO-DOCK (Compact 1-click actions on hover) ───────────
+        self.hover_dock_eb = Gtk.EventBox()
+        self.hover_dock_eb.set_visible_window(False)
+        self.hover_dock_eb.set_halign(Gtk.Align.CENTER)
+        self.hover_dock_eb.connect("enter-notify-event", self._on_dock_enter)
+        self.hover_dock_eb.connect("leave-notify-event", self._on_dock_leave)
+
+        dock_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        dock_box.get_style_context().add_class("tchiko-hover-dock")
+
+        self.dock_voice_btn = ui.icon_button(
+            "audio-input-microphone-symbolic",
+            "Toggle Live Voice Mode (lfm3-audio:2b)",
+            pixel_size=13,
+        )
+        self.dock_voice_btn.connect("clicked", self._on_voice_toggle_clicked)
+        dock_box.pack_start(self.dock_voice_btn, False, False, 0)
+
+        for ico, tip, cb in (
+            ("mail-reply-sender-symbolic", "Quick ask Tchiko (Middle-click)", lambda *_: self.show_quick_input()),
+            ("view-reveal-symbolic", "Open chat window (Click)", lambda *_: self.on_toggle_chat()),
+            ("utilities-system-monitor-symbolic", "Run System Doctor", lambda *_: self.on_quick_command("/doctor")),
+            ("emblem-system-symbolic", "Settings (Double-click)", lambda *_: self.on_open_settings()),
+        ):
+            btn = ui.icon_button(ico, tip, pixel_size=13)
+            btn.connect("clicked", cb)
+            dock_box.pack_start(btn, False, False, 0)
+
+        self.hover_dock_eb.add(dock_box)
+        dock_box.show_all()
+        self.hover_dock_eb.set_no_show_all(True)
+        self.hover_dock_eb.hide()
+        self.main_vbox.pack_start(self.hover_dock_eb, False, False, 0)
+
+        # ── 3B. FAST INTERACTION QUICK-INPUT BAR ──────────────────────────────
         self.quick_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self.quick_pill.get_style_context().add_class("tchiko-quick-pill")
         self.quick_pill.set_halign(Gtk.Align.CENTER)
@@ -232,6 +378,10 @@ class FloatingGhostWidget(Gtk.Window):
         open_chat_btn.connect("clicked", lambda *_: self.on_toggle_chat())
         self.quick_pill.pack_start(open_chat_btn, False, False, 0)
 
+        close_quick_btn = ui.icon_button("window-close-symbolic", "Close (Esc)", pixel_size=13)
+        close_quick_btn.connect("clicked", lambda *_: self.hide_quick_input())
+        self.quick_pill.pack_start(close_quick_btn, False, False, 0)
+
         send_quick_btn = Gtk.Button()
         send_quick_btn.set_image(ui.icon("go-up-symbolic", 14))
         send_quick_btn.set_always_show_image(True)
@@ -244,14 +394,143 @@ class FloatingGhostWidget(Gtk.Window):
 
         self.quick_entry.show()
         open_chat_btn.show()
+        close_quick_btn.show()
         send_quick_btn.show()
         self.quick_pill.set_no_show_all(True)
         self.quick_pill.hide()
         self.main_vbox.pack_start(self.quick_pill, False, False, 0)
         self.add(self.main_vbox)
+        self._sync_bubble_state_ui()
 
+    # ── Screen anchoring (keeps the pet stationary when bubble/dock toggles) ──
+    def _on_window_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
+        if self._dragging:
+            return
+        size_key = (alloc.width, alloc.height)
+        if size_key == self._last_reanchor_size:
+            return
+        self._last_reanchor_size = size_key
+        GLib.idle_add(self._reanchor_to_pet)
+
+    def _reanchor_to_pet(self) -> bool:
+        if self._dragging or not self.get_realized():
+            return False
+        pet_alloc = self.event_box.get_allocation()
+        win_alloc = self.get_allocation()
+        if pet_alloc.width <= 0 or win_alloc.width <= 0:
+            return False
+
+        target_x = self._anchor_x - pet_alloc.x
+        target_y = self._anchor_y - pet_alloc.y
+
+        wx, wy, ww, wh = self._get_workarea(self._anchor_x, self._anchor_y)
+        min_x = wx + 8
+        max_x = max(min_x, wx + ww - win_alloc.width - 8)
+        min_y = wy + 8
+        max_y = max(min_y, wy + wh - win_alloc.height - 8)
+        clamped_x = max(min_x, min(target_x, max_x))
+        clamped_y = max(min_y, min(target_y, max_y))
+
+        cur_x, cur_y = self.get_position()
+        if abs(cur_x - clamped_x) >= 1 or abs(cur_y - clamped_y) >= 1:
+            self.move(int(clamped_x), int(clamped_y))
+        return False
+
+    # ── Live Voice UI state ───────────────────────────────────────────────────
+    def _on_voice_toggle_clicked(self, *_args: Any) -> None:
+        self.renderer.trigger_boop_squish()
+        if self.on_toggle_voice is not None:
+            self.on_toggle_voice()
+
+    def set_voice_state(self, state: str, detail: str = "") -> None:
+        """Update floating companion live-voice indicator, hover dock highlight, and renderer glow."""
+        GLib.idle_add(self._apply_voice_state, state, detail)
+
+    def _apply_voice_state(self, state: str, detail: str) -> bool:
+        active = state not in ("off", "")
+        self._voice_active = active
+        dock_ctx = self.dock_voice_btn.get_style_context()
+        pill_ctx = self.voice_pill_btn.get_style_context()
+        for cls in ("hearing", "speaking", "error"):
+            pill_ctx.remove_class(cls)
+
+        if active:
+            dock_ctx.add_class("voice-active")
+            self.dock_voice_btn.set_tooltip_text("Live Voice ON · Click to turn off")
+            icons = {
+                "listening": "🎙",
+                "hearing": "🟢",
+                "transcribing": "⏳",
+                "speaking": "🔊",
+                "error": "⚠️",
+            }
+            ico = icons.get(state, "🎙")
+            self.voice_pill_btn.set_label(f"{ico} {detail or state.capitalize()}")
+            if state in ("hearing", "speaking", "error"):
+                pill_ctx.add_class(state)
+            self.voice_pill_btn.set_no_show_all(False)
+            self.voice_pill_btn.show()
+            self.voice_pill_btn.set_no_show_all(True)
+        else:
+            dock_ctx.remove_class("voice-active")
+            self.dock_voice_btn.set_tooltip_text("Toggle Live Voice Mode (lfm3-audio:2b)")
+            if self.voice_pill_btn.get_visible():
+                self.voice_pill_btn.hide()
+                self.resize(1, 1)
+
+        self.renderer.listening = state in ("listening", "hearing")
+        if state == "speaking":
+            self.renderer.speaking = True
+        elif not self.bubble_eb.get_visible():
+            self.renderer.speaking = False
+        return False
+
+    # ── Hover micro-dock ──────────────────────────────────────────────────────
+    def _show_hover_dock(self) -> None:
+        if self._dock_hide_timer is not None:
+            GLib.source_remove(self._dock_hide_timer)
+            self._dock_hide_timer = None
+        if self.quick_pill.get_visible() or self._dragging:
+            return
+        if not self.hover_dock_eb.get_visible():
+            self.hover_dock_eb.set_no_show_all(False)
+            self.hover_dock_eb.show_all()
+            self.hover_dock_eb.set_no_show_all(True)
+
+    def _schedule_dock_hide(self) -> None:
+        if self._dock_hide_timer is not None:
+            GLib.source_remove(self._dock_hide_timer)
+        self._dock_hide_timer = GLib.timeout_add(360, self._maybe_hide_hover_dock)
+
+    def _maybe_hide_hover_dock(self) -> bool:
+        self._dock_hide_timer = None
+        if not self._pet_hovered and not self._dock_hovered:
+            self._hide_hover_dock()
+        return False
+
+    def _hide_hover_dock(self) -> None:
+        if self._dock_hide_timer is not None:
+            GLib.source_remove(self._dock_hide_timer)
+            self._dock_hide_timer = None
+        if self.hover_dock_eb.get_visible():
+            self.hover_dock_eb.hide()
+            self.resize(1, 1)
+
+    def _on_dock_enter(self, *_args: Any) -> bool:
+        self._dock_hovered = True
+        if self._dock_hide_timer is not None:
+            GLib.source_remove(self._dock_hide_timer)
+            self._dock_hide_timer = None
+        return False
+
+    def _on_dock_leave(self, *_args: Any) -> bool:
+        self._dock_hovered = False
+        self._schedule_dock_hide()
+        return False
+
+    # ── Quick input bar ───────────────────────────────────────────────────────
     def toggle_quick_input(self) -> None:
-        """Toggle the quick-input bar below Tchiko (triggered by middle-click / scroll-wheel click)."""
+        """Toggle the quick-input bar below Tchiko (triggered by middle-click or hover dock)."""
         if self.quick_pill.get_visible():
             self.hide_quick_input()
         else:
@@ -259,6 +538,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def show_quick_input(self) -> None:
         """Show and focus the quick-input bar below Tchiko."""
+        self._hide_hover_dock()
         self.quick_pill.set_no_show_all(False)
         self.quick_pill.show_all()
         self.quick_pill.set_no_show_all(True)
@@ -285,11 +565,43 @@ class FloatingGhostWidget(Gtk.Window):
         entry.set_text("")
         self.hide_quick_input()
         self.renderer.trigger_boop_squish()
+        self._agent_state = "thinking"
+        self._sync_bubble_state_ui()
         self.renderer.set_emotion("thinking", duration=6.0)
         self.show_speech_bubble(
             f"<span foreground='{ui.TEXT_SECONDARY}'><i>Thinking…</i></span>", is_markup=True, auto_hide_sec=0
         )
         self.on_inline_prompt(text)
+
+    # ── Speech bubble ─────────────────────────────────────────────────────────
+    def _sync_bubble_state_ui(self) -> None:
+        label_txt, css_cls = _STATE_META.get(self._agent_state, ("Ready", "ready"))
+        ctx = self.bubble_dot.get_style_context()
+        for cls in ("ready", "thinking", "executing", "alert", "muted"):
+            ctx.remove_class(cls)
+        ctx.add_class(css_cls)
+        self.bubble_state_lbl.set_text(f"·  {label_txt}")
+
+    def show_watchdog_alert(self, msg: str, trace: str = "") -> None:
+        """Display a watchdog alert with a 1-click Auto-Diagnose & Fix button."""
+        self._last_watchdog_trace = trace or msg
+        self.set_agent_state("alert")
+        GLib.idle_add(self._apply_watchdog_alert, msg)
+
+    def _apply_watchdog_alert(self, msg: str) -> bool:
+        self._apply_speech_bubble(msg, False, 24)
+        self.watchdog_action_row.set_no_show_all(False)
+        self.watchdog_action_row.show_all()
+        self.watchdog_action_row.set_no_show_all(True)
+        return False
+
+    def _on_watchdog_auto_fix(self, *_args: Any) -> None:
+        trace = self._last_watchdog_trace or self._last_bubble_raw
+        self.watchdog_action_row.hide()
+        self.renderer.set_emotion("thinking", duration=4.0)
+        self.on_inline_prompt(
+            f"Watchdog detected a system anomaly. Diagnose root cause and propose or apply a safe fix:\n```text\n{trace[:2000]}\n```"
+        )
 
     def show_speech_bubble(
         self, text: str, is_markup: bool = False, auto_hide_sec: int = 22
@@ -300,8 +612,12 @@ class FloatingGhostWidget(Gtk.Window):
     def _apply_speech_bubble(self, text: str, is_markup: bool, auto_hide_sec: int) -> bool:
         if not self.config.data.get("ghost_widget", {}).get("show_speech_bubble", True):
             return False
+        self.watchdog_action_row.hide()
         self._last_bubble_raw = text
         self.bubble_label.set_markup(text if is_markup else self._format_bubble_pango(text))
+        self.renderer.speaking = True
+        self._sync_bubble_state_ui()
+
         # Keep the newest text in view while a reply streams in.
         adj = self.bubble_scroll.get_vadjustment()
         GLib.idle_add(lambda: (adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size())), False)[1])
@@ -324,6 +640,7 @@ class FloatingGhostWidget(Gtk.Window):
         if self._bubble_hide_timer is not None:
             GLib.source_remove(self._bubble_hide_timer)
             self._bubble_hide_timer = None
+        self.renderer.speaking = False
         self.bubble_eb.hide()
         self.resize(1, 1)
 
@@ -332,6 +649,7 @@ class FloatingGhostWidget(Gtk.Window):
             # Keep open while the user's cursor is hovering over the bubble
             return True
         self._bubble_hide_timer = None
+        self.renderer.speaking = False
         self.bubble_eb.hide()
         self.resize(1, 1)
         return False
@@ -355,9 +673,9 @@ class FloatingGhostWidget(Gtk.Window):
         """Render a Markdown reply as compact Pango markup for the speech bubble."""
         return ui.streaming_markup(raw_text, compact=True) or " "
 
+    # ── Rendering & state ─────────────────────────────────────────────────────
     def _render_frame(self) -> None:
         ghost_cfg = self.config.data.get("ghost_widget", {})
-        # Render at device resolution so the pet stays sharp on HiDPI displays.
         scale = max(1, self.get_scale_factor())
         pixbuf = self.renderer.render_to_pixbuf(
             width=self._width * scale,
@@ -372,6 +690,8 @@ class FloatingGhostWidget(Gtk.Window):
         GLib.idle_add(self._apply_state, state)
 
     def _apply_state(self, state: str) -> bool:
+        self._agent_state = state
+        self._sync_bubble_state_ui()
         duration = 0.0 if state in ("idle", "thinking", "executing") else 4.2
         self.renderer.set_emotion(state, duration=duration)
         self._render_frame()
@@ -387,31 +707,45 @@ class FloatingGhostWidget(Gtk.Window):
             self.stick()
         else:
             self.unstick()
+
+        # Respect external position reset (e.g. from Settings)
+        cfg_x = int(ghost_cfg.get("position_x", self._anchor_x))
+        cfg_y = int(ghost_cfg.get("position_y", self._anchor_y))
+        if abs(cfg_x - self._anchor_x) > 2 or abs(cfg_y - self._anchor_y) > 2:
+            self._anchor_x = cfg_x
+            self._anchor_y = cfg_y
+            GLib.idle_add(self._reanchor_to_pet)
+
         self._render_frame()
 
     def _on_tick(self) -> bool:
         speed = float(self.config.data.get("ghost_widget", {}).get("animation_speed", 1.0))
         self._shake_energy = max(0.0, self._shake_energy - 1.5)
-        self.renderer.step(0.040, speed=speed)
+        self.renderer.step(0.036, speed=speed)
         self._render_frame()
         return True
 
+    # ── Pointer interactions ──────────────────────────────────────────────────
     def _on_enter_notify(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
+        self._pet_hovered = True
         self.renderer.hovered = True
         self._last_local_x = event.x
         self._last_local_y = event.y
         if self.renderer.state == "sleepy":
-            self.renderer.set_emotion("roar", duration=1.8)
+            self.renderer.set_emotion("happy", duration=2.0)
+        self._show_hover_dock()
         return False
 
     def _on_leave_notify(self, _widget: Gtk.Widget, _event: Gdk.EventCrossing) -> bool:
+        self._pet_hovered = False
         self.renderer.hovered = False
         self.renderer.target_look_x = 0.0
         self.renderer.target_look_y = 0.0
+        self._schedule_dock_hide()
         return False
 
     def _on_scroll_event(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
-        """Scroll wheel on Tchiko cycles through all 10 pet moods."""
+        """Scroll wheel on Tchiko cycles through pet moods."""
         if event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.RIGHT):
             self._emotion_idx = (self._emotion_idx + 1) % len(EMOTION_LIST)
         else:
@@ -444,6 +778,7 @@ class FloatingGhostWidget(Gtk.Window):
             dy = int(event.y_root - self._press_root_y)
             if abs(dx) > 4 or abs(dy) > 4:
                 self._drag_moved = True
+                self._hide_hover_dock()
                 new_x = max(0, self._win_start_x + dx)
                 new_y = max(0, self._win_start_y + dy)
                 self.move(new_x, new_y)
@@ -474,7 +809,6 @@ class FloatingGhostWidget(Gtk.Window):
             self._win_start_y = win_y
             return True
         elif event.button == 2:
-            # Middle-click (scroll-wheel click) toggles the quick input bar below Tchiko
             if event.type == Gdk.EventType.BUTTON_PRESS:
                 self.renderer.set_emotion("happy", duration=2.5)
                 self.toggle_quick_input()
@@ -489,9 +823,12 @@ class FloatingGhostWidget(Gtk.Window):
             self._dragging = False
             if self._drag_moved:
                 win_x, win_y = self.get_position()
+                pet_alloc = self.event_box.get_allocation()
+                self._anchor_x = int(win_x + max(0, pet_alloc.x))
+                self._anchor_y = int(win_y + max(0, pet_alloc.y))
                 ghost_cfg = self.config.data.setdefault("ghost_widget", {})
-                ghost_cfg["position_x"] = int(win_x)
-                ghost_cfg["position_y"] = int(win_y)
+                ghost_cfg["position_x"] = self._anchor_x
+                ghost_cfg["position_y"] = self._anchor_y
                 self.config.save(notify=False)
                 if self.renderer.state not in ("wing_slash", "roar"):
                     self.renderer.set_emotion("happy", duration=2.0)
@@ -517,6 +854,11 @@ class FloatingGhostWidget(Gtk.Window):
             return sub
 
         _item(menu, "Ask Tchiko…", self.toggle_quick_input)
+        if self.on_toggle_voice is not None:
+            voice_item = Gtk.CheckMenuItem(label="Live Voice Mode (lfm3-audio:2b)")
+            voice_item.set_active(self._voice_active)
+            voice_item.connect("toggled", lambda _w: self.on_toggle_voice and self.on_toggle_voice())
+            menu.append(voice_item)
         _item(menu, "Diagnose Clipboard", self._diagnose_clipboard)
         _item(menu, "Open chat window", self.on_toggle_chat)
         menu.append(Gtk.SeparatorMenuItem())
@@ -538,6 +880,15 @@ class FloatingGhostWidget(Gtk.Window):
             coat_item.connect("activate", lambda _w, tk=theme_key: self._set_theme(tk))
             coats.append(coat_item)
 
+        voices_sub = _submenu("Voice")
+        cur_voice = self.config.data.get("voice", {}).get("voice", "female-american-english")
+        for v_key, v_label in VOICE_CHOICES[:14]:
+            v_item = Gtk.CheckMenuItem(label=v_label)
+            v_item.set_draw_as_radio(True)
+            v_item.set_active(v_key == cur_voice)
+            v_item.connect("activate", lambda w, vk=v_key: w.get_active() and self._set_voice(vk))
+            voices_sub.append(v_item)
+
         menu.append(Gtk.SeparatorMenuItem())
         perm_item = Gtk.CheckMenuItem(label="Full system access")
         perm_item.set_active(self.config.is_all_permissions_approved())
@@ -558,6 +909,11 @@ class FloatingGhostWidget(Gtk.Window):
             self.config.data.setdefault("ghost_widget", {})["theme"] = theme_key
             self.config.save(notify=True)
             self.renderer.set_emotion("roar", duration=2.5)
+
+    def _set_voice(self, voice_key: str) -> None:
+        self.config.data.setdefault("voice", {})["voice"] = voice_key
+        self.config.save(notify=True)
+        self.renderer.set_emotion("happy", duration=2.0)
 
     def _diagnose_clipboard(self) -> None:
         """Grab text from the X11/Wayland clipboard and send it to Tchiko for instant diagnosis."""
@@ -591,9 +947,15 @@ class FloatingGhostWidget(Gtk.Window):
             first_path = Path(unquote(urlparse(uris[0]).path))
             self.renderer.trigger_boop_squish()
             if first_path.is_dir():
-                self.on_inline_prompt(f"cd {first_path}")
+                self.on_inline_prompt(
+                    f"cd {first_path} — switch working directory to `{first_path}` and give a concise project summary."
+                )
             elif first_path.suffix.lower() in (".log", ".dmp", ".txt", ".out", ".err"):
                 self.on_inline_prompt(f"Inspect `{first_path}` for errors or crash traces and summarize the root cause.")
+            elif first_path.suffix.lower() in (".sh", ".bash", ".zsh", ".py", ".yaml", ".yml", ".service"):
+                self.on_inline_prompt(
+                    f"Perform a security and reliability audit of `{first_path}`, highlighting any risky patterns or bugs."
+                )
             else:
                 self.on_inline_prompt(f"Inspect `{first_path}` and summarize what it does or any issues.")
             return

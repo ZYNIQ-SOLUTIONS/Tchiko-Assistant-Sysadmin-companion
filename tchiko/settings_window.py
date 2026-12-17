@@ -22,6 +22,7 @@ from gi.repository import Gtk
 from . import ui_theme as ui
 from .config_manager import ConfigManager
 from .svg_ghost_renderer import SvgGhostRenderer
+from .voice_engine import VOICE_CHOICES, VOICE_MODELS
 
 # (config key, icon, title, description)
 CAPABILITIES: List[Tuple[str, str, str, str]] = [
@@ -46,9 +47,10 @@ MODELS = ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-next", "antigravity-defa
 class TchikoSettingsWindow(Gtk.Window):
     """Preferences for access control, the agent and the floating companion."""
 
-    def __init__(self, config: ConfigManager) -> None:
+    def __init__(self, config: ConfigManager, on_test_voice: Optional[Any] = None) -> None:
         super().__init__(title="Tchiko Settings")
         self.config = config
+        self.on_test_voice = on_test_voice
         self._updating_ui = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
@@ -308,12 +310,44 @@ class TchikoSettingsWindow(Gtk.Window):
         self.opacity_value_lbl = ui.label("", "dim", xalign=1.0)
         self.opacity_value_lbl.set_width_chars(6)
         self._row(look, "Opacity", "", self._with_value(self.opacity_scale, self.opacity_value_lbl))
+        self.speed_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.4, 2.0, 0.1)
+        self.speed_scale.set_draw_value(False)
+        self.speed_scale.set_size_request(220, -1)
+        self.speed_scale.connect("value-changed", self._on_field_changed)
+        self.speed_value_lbl = ui.label("", "dim", xalign=1.0)
+        self.speed_value_lbl.set_width_chars(6)
+        self._row(look, "Animation speed", "", self._with_value(self.speed_scale, self.speed_value_lbl))
 
         behave = self._group(page, "Behaviour")
         self.always_top_switch = self._switch()
         self._row(behave, "Always on top", "Keep Tchiko above other windows", self.always_top_switch)
         self.bubble_switch = self._switch()
         self._row(behave, "Speech bubble", "Show replies in a bubble above Tchiko", self.bubble_switch)
+        reset_btn = Gtk.Button(label="Reset position")
+        reset_btn.get_style_context().add_class("tchiko-btn")
+        reset_btn.connect("clicked", self._on_reset_position)
+        self._row(behave, "Screen position", "Snap Tchiko back to the bottom-right corner", reset_btn)
+
+        voice = self._group(page, "Live Voice (Ollama lfm3-audio:2b)")
+        self.voice_enabled_switch = self._switch()
+        self._row(voice, "Live voice mode", "Hands-free continuous listening and spoken replies", self.voice_enabled_switch)
+        self.voice_model_combo = self._combo([(m, m) for m in VOICE_MODELS])
+        self._row(voice, "Audio model", "Local Ollama model used for STT and TTS", self.voice_model_combo)
+        self.voice_preset_combo = self._combo(list(VOICE_CHOICES))
+        voice_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        voice_box.pack_start(self.voice_preset_combo, False, False, 0)
+        if self.on_test_voice is not None:
+            test_v_btn = Gtk.Button(label="Test")
+            test_v_btn.get_style_context().add_class("tchiko-btn")
+            test_v_btn.connect("clicked", lambda *_: self.on_test_voice())
+            voice_box.pack_start(test_v_btn, False, False, 0)
+        self._row(voice, "Voice", "Choose from 40 voices across 20 languages", voice_box)
+        self.voice_ack_switch = self._switch()
+        self._row(voice, "Speak start acknowledgements", "Respond warmly before starting a task", self.voice_ack_switch)
+        self.voice_progress_switch = self._switch()
+        self._row(voice, "Narrate actions in progress", "Give brief spoken updates while running commands and tools", self.voice_progress_switch)
+        self.voice_done_switch = self._switch()
+        self._row(voice, "Speak when finished", "Summarize and speak the result once the task completes", self.voice_done_switch)
         return page
 
     @staticmethod
@@ -368,8 +402,16 @@ class TchikoSettingsWindow(Gtk.Window):
                 self._coat_buttons[coat].set_active(True)
             self.size_scale.set_value(float(ghost_cfg.get("size", 140)))
             self.opacity_scale.set_value(float(ghost_cfg.get("opacity", 0.96)))
+            self.speed_scale.set_value(float(ghost_cfg.get("animation_speed", 1.0)))
             self.always_top_switch.set_active(bool(ghost_cfg.get("always_on_top", True)))
             self.bubble_switch.set_active(bool(ghost_cfg.get("show_speech_bubble", True)))
+            voice_cfg = data.get("voice", {})
+            self.voice_enabled_switch.set_active(bool(voice_cfg.get("enabled", False)))
+            self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "lfm3-audio:2b")))
+            self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
+            self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", True)))
+            self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
+            self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
             self._update_value_labels()
         finally:
             self._updating_ui = False
@@ -377,6 +419,17 @@ class TchikoSettingsWindow(Gtk.Window):
     def _update_value_labels(self) -> None:
         self.size_value_lbl.set_text(f"{int(self.size_scale.get_value())} px")
         self.opacity_value_lbl.set_text(f"{int(round(self.opacity_scale.get_value() * 100))}%")
+        self.speed_value_lbl.set_text(f"{self.speed_scale.get_value():.1f}×")
+
+    def _on_reset_position(self, *_args: Any) -> None:
+        screen = self.get_screen()
+        sw = screen.get_width() if screen is not None and screen.get_width() > 300 else 1440
+        sh = screen.get_height() if screen is not None and screen.get_height() > 300 else 900
+        size = int(self.size_scale.get_value()) + 36
+        ghost_cfg = self.config.data.setdefault("ghost_widget", {})
+        ghost_cfg["position_x"] = max(24, sw - size - 36)
+        ghost_cfg["position_y"] = max(48, sh - size - 64)
+        self.config.save(notify=True)
 
     def _on_master_switch_toggled(self, switch: Gtk.Switch, _gparam: Any) -> None:
         if self._updating_ui:
@@ -416,7 +469,16 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         ghost_cfg["size"] = int(self.size_scale.get_value())
         ghost_cfg["opacity"] = round(float(self.opacity_scale.get_value()), 2)
+        ghost_cfg["animation_speed"] = round(float(self.speed_scale.get_value()), 1)
         ghost_cfg["always_on_top"] = self.always_top_switch.get_active()
         ghost_cfg["show_speech_bubble"] = self.bubble_switch.get_active()
+
+        voice_cfg = self.config.data.setdefault("voice", {})
+        voice_cfg["enabled"] = self.voice_enabled_switch.get_active()
+        voice_cfg["model"] = self.voice_model_combo.get_active_id() or "lfm3-audio:2b"
+        voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"
+        voice_cfg["speak_acknowledgements"] = self.voice_ack_switch.get_active()
+        voice_cfg["speak_progress"] = self.voice_progress_switch.get_active()
+        voice_cfg["speak_completions"] = self.voice_done_switch.get_active()
 
         self.config.save(notify=True)

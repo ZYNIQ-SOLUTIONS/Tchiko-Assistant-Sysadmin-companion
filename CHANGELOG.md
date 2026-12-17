@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Live Voice Interaction (`tchiko/voice_engine.py`)**: Hands-free continuous voice mode powered by local Ollama `lfm3-audio:2b` (`/v1/audio/transcriptions` STT + `/v1/audio/speech` TTS), featuring adaptive RMS VAD, echo suppression, **40 voices across 20 languages**, warm start acknowledgements, live spoken progress briefs during actions, and spoken completion summaries. Toggleable directly from Tchiko's floating companion hover dock, clickable listening pill, right-click menu, chat composer, Settings, and system tray.
+- **Upgraded BoopFace Companion & Desktop UI (`tchiko/svg_ghost_renderer.py`, `tchiko/ghost_widget.py`, `tchiko/ui_theme.py`, `tchiko/assistant_window.py`, `tchiko/settings_window.py`)**: Layered metallic/porcelain chassis with recessed glossy OLED visor, side ear-pods, glowing antenna halo, soft radial ground shadow, cheek blushes, voice equalizer, listening ripple ring, rock-steady pet screen anchoring when the speech bubble opens, Cairo bubble tail, hover micro-dock, centered Chat/Settings windows, animation speed slider, and Reset Position button.
+- **P0 Security Hardening (`tchiko/config_manager.py`, `tchiko/system_tools.py`)**: Hardcoded catastrophic command regex guard, `re:` regex & normalized denylist, non-wildcard allowlist enforcement, workspace path-traversal & read-only protection, automatic secret redaction across tool outputs & sensitive files (`.env`, `~/.ssh/config`), append-only security audit log (`config/audit_log.jsonl`, `/audit-log`), optional `bwrap`/`firejail` sandboxing with `PR_SET_NO_NEW_PRIVS`, and safe supervised fallback + `--validate-config` schema validation.
+- **P1 Sysadmin Toolkit & Real-Time Watchdog (`tchiko/system_tools.py`, `tchiko/watchdog.py`, `tchiko/agent_engine.py`)**: Added Kubernetes diagnostics (`/k8s`, `<k8s>`), log/journald audit/vacuum/rotate (`/logs`, `<logs>`), unified cross-distro `PackageManager` (`apt`/`dnf`/`pacman`/`apk`, `/pkg`, `<pkg>`), native structured tool calling for Gemini `streamGenerateContent` & Ollama `/api/chat`, real-time `journalctl -f` OOM/crash streaming, inode/zombie/TLS monitoring, and 1-click **⚡ Auto-Diagnose & Fix** from watchdog alerts.
+- **P2/P3 Desktop, RC & Ops (`main.py`, `tchiko/remote/`, `tchiko.service`, `docs/`)**: Global summon hotkey (`Super+Shift+T`), `AyatanaAppIndicator3`/`AppIndicator3` system tray, custom/Let's Encrypt TLS cert flags (`--rc-tls-cert`, `--rc-tls-key`), per-IP pairing rate limiting, `revoke_pairing_session()`, systemd user service (`tchiko.service`), and `docs/API.md`, `docs/DEPLOYMENT.md`, `docs/TROUBLESHOOTING.md`.
+
+### Fixed
+- Eliminated `TypeError: Couldn't find foreign struct converter for 'cairo.Context'` on systems without `python3-gi-cairo` by routing Cairo widgets (`_BubbleTail`, `LearningCurveChart`, `RingGauge`, `SvgGhostRenderer`) through `ui_theme.surface_to_pixbuf()`.
+- Fixed `SystemWatchdog` telemetry key lookup (`ram_percent` / `disk_percent`).
+
 ---
 
 ## [2.0.0] - 2026-11-27

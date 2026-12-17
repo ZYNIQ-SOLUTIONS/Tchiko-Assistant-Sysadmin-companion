@@ -104,6 +104,7 @@ class TchikoApplication:
         from tchiko.remote.pair_window import TchikoPairWindow
         from tchiko.remote.service import RemoteControlService
         from tchiko.settings_window import TchikoSettingsWindow
+        from tchiko.voice_engine import TchikoVoiceEngine
         from tchiko.watchdog import SystemWatchdog
 
         self.Gtk = Gtk
@@ -123,7 +124,13 @@ class TchikoApplication:
         )
         self.pair_win = TchikoPairWindow(self.remote_service)
 
-        self.settings_win = TchikoSettingsWindow(self.config)
+        self.voice_engine = TchikoVoiceEngine(
+            config=self.config,
+            on_transcript=self._on_voice_transcript,
+            on_voice_state=self._on_voice_state,
+        )
+
+        self.settings_win = TchikoSettingsWindow(self.config, on_test_voice=self.test_voice)
         self.assistant_win = TchikoAssistantWindow(
             config=self.config,
             toolkit=self.toolkit,
@@ -131,6 +138,9 @@ class TchikoApplication:
             on_open_settings=self.show_settings,
             on_ghost_state=self.set_ghost_state,
             on_open_remote=self.show_remote,
+            on_toggle_voice=self.toggle_voice,
+            on_response_done=self._on_agent_response_done,
+            on_tool_progress=self._on_agent_tool_progress,
         )
         self.ghost_win = FloatingGhostWidget(
             config=self.config,
@@ -140,7 +150,9 @@ class TchikoApplication:
             on_inline_prompt=self.run_inline_prompt,
             on_quit=self.quit,
             on_open_remote=self.show_remote,
+            on_toggle_voice=self.toggle_voice,
         )
+        self.config.subscribe(self._on_voice_config_sync)
 
         # Connect live streaming from AssistantWindow -> FloatingGhostWidget's talking bubble!
         self.assistant_win.set_bubble_listener(self.ghost_win.show_speech_bubble)
@@ -159,30 +171,75 @@ class TchikoApplication:
         except Exception as exc:
             print(f"[Tchiko RC] Warning: failed to auto-start remote server: {exc}", file=sys.stderr)
 
+        # Optional global summon hotkey (Super+Shift+T) via Keybinder3 + AppIndicator3 system tray
+        self._setup_global_hotkey()
+        self._setup_system_tray()
+
         self.ghost_win.show_all()
         self.ghost_win.present()
+        if self.config.data.get("voice", {}).get("enabled", False):
+            self.voice_engine.start_live()
         if open_chat:
-            self.assistant_win.show_all()
+            self.toggle_chat()
         if open_settings:
-            self.settings_win.show_all()
+            self.show_settings()
         if open_remote:
             self.show_remote()
+
+    def _center_window(self, win: object) -> None:
+        """Center a GTK window on the monitor workarea where the companion lives."""
+        from gi.repository import Gdk
+
+        gx, gy = self.ghost_win.get_position()
+        wx, wy, ww, wh = 0, 0, 1920, 1080
+        display = Gdk.Display.get_default()
+        if display is not None:
+            try:
+                mon = display.get_monitor_at_point(gx, gy) or display.get_primary_monitor()
+                if mon is not None:
+                    geo = mon.get_workarea()
+                    if geo.width > 200 and geo.height > 200:
+                        wx, wy, ww, wh = geo.x, geo.y, geo.width, geo.height
+            except Exception:
+                pass
+        else:
+            screen = win.get_screen()
+            if screen is not None and screen.get_width() > 200:
+                ww, wh = screen.get_width(), screen.get_height()
+
+        alloc = win.get_allocation()
+        win_w, win_h = win.get_size()
+        if alloc.width > 100:
+            win_w, win_h = alloc.width, alloc.height
+        elif win_w <= 100 or win_h <= 100:
+            win_w, win_h = win.get_default_size()
+        win_w = max(320, win_w)
+        win_h = max(240, win_h)
+
+        target_x = wx + max(0, (ww - win_w) // 2)
+        target_y = wy + max(0, (wh - win_h) // 2)
+        win.set_position(self.Gtk.WindowPosition.CENTER)
+        win.move(int(target_x), int(target_y))
 
     def toggle_chat(self) -> None:
         if self.assistant_win.get_visible():
             self.assistant_win.hide()
         else:
-            gx, gy = self.ghost_win.get_position()
-            self.assistant_win.move(max(40, gx - 520), max(40, gy))
+            self._center_window(self.assistant_win)
             self.assistant_win.show_all()
+            self._center_window(self.assistant_win)
             self.assistant_win.present()
 
     def show_settings(self) -> None:
+        self._center_window(self.settings_win)
         self.settings_win.show_all()
+        self._center_window(self.settings_win)
         self.settings_win.present()
 
     def show_remote(self) -> None:
+        self._center_window(self.pair_win)
         self.pair_win.show_all()
+        self._center_window(self.pair_win)
         self.pair_win.present()
 
     def _on_remote_status(self, snapshot: dict) -> None:
@@ -204,12 +261,173 @@ class TchikoApplication:
     def set_ghost_state(self, state: str, speech: Optional[str] = None) -> None:
         self.ghost_win.set_agent_state(state, speech)
 
-    def _deliver_watchdog_alert(self, msg: str) -> bool:
-        self.ghost_win.set_agent_state("alert")
-        self.ghost_win.show_speech_bubble(msg, is_markup=False, auto_hide_sec=14)
+    def _setup_global_hotkey(self) -> None:
+        """Register global Super+Shift+T shortcut via Keybinder3 if installed."""
+        try:
+            import gi
+
+            gi.require_version("Keybinder", "3.0")
+            from gi.repository import Keybinder
+
+            Keybinder.init()
+            Keybinder.bind("<Super><Shift>T", lambda _key: self.GLib.idle_add(self._on_global_summon))
+        except Exception:
+            pass
+
+    def _on_global_summon(self) -> bool:
+        if not self.ghost_win.get_visible():
+            self.ghost_win.show_all()
+        self.ghost_win.present()
+        if self.config.data.get("voice", {}).get("enabled", False):
+            self.voice_engine.start_live()
+        self.ghost_win.show_quick_input()
         return False
 
+    def _setup_system_tray(self) -> None:
+        """Add an AppIndicator3 / AyatanaAppIndicator3 top-panel tray icon if available."""
+        self._tray_indicator = None
+        indicator_mod = None
+        for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+            try:
+                import gi
+
+                gi.require_version(ns, "0.1")
+                indicator_mod = __import__(f"gi.repository.{ns}", fromlist=[ns])
+                break
+            except Exception:
+                continue
+        if indicator_mod is None:
+            return
+        try:
+            icon_path = str(PROJECT_ROOT / "assets" / "tchiko-logo.svg")
+            ind = indicator_mod.Indicator.new(
+                "tchiko-assistant",
+                icon_path if os.path.exists(icon_path) else "utilities-terminal-symbolic",
+                indicator_mod.IndicatorCategory.APPLICATION_STATUS,
+            )
+            ind.set_status(indicator_mod.IndicatorStatus.ACTIVE)
+
+            menu = self.Gtk.Menu()
+
+            def _add(label: str, cb: object) -> None:
+                item = self.Gtk.MenuItem(label=label)
+                item.connect("activate", lambda *_: cb())
+                menu.append(item)
+
+            _add("Show / Hide Companion", self._toggle_ghost_visibility)
+            _add("Open Chat Window", self.toggle_chat)
+            _add("Quick Ask (Super+Shift+T)", self._on_global_summon)
+            _add("Toggle Live Voice (lfm3-audio:2b)", self.toggle_voice)
+            menu.append(self.Gtk.SeparatorMenuItem())
+
+            mode_item = self.Gtk.CheckMenuItem(label="Autonomous Mode (Full Access)")
+            mode_item.set_active(self.config.is_all_permissions_approved())
+            mode_item.connect("toggled", lambda w: self.config.set_all_permissions(w.get_active()))
+            menu.append(mode_item)
+
+            _add("Settings…", self.show_settings)
+            _add("Remote Control (Tchiko RC)…", self.show_remote)
+            menu.append(self.Gtk.SeparatorMenuItem())
+            _add("Quit Tchiko", self.quit)
+            menu.show_all()
+            ind.set_menu(menu)
+            self._tray_indicator = ind
+        except Exception:
+            pass
+
+    def _toggle_ghost_visibility(self) -> None:
+        if self.ghost_win.get_visible():
+            self.ghost_win.hide()
+        else:
+            self.ghost_win.show_all()
+            self.ghost_win.present()
+
+    def _deliver_watchdog_alert(self, msg: str) -> bool:
+        trace = getattr(self.watchdog, "last_trace", "") or msg
+        self.ghost_win.show_watchdog_alert(msg, trace)
+        return False
+
+    def toggle_voice(self) -> None:
+        """Activate or deactivate Live Voice Mode from the companion, chat window, or tray."""
+        now_active = self.voice_engine.toggle_live()
+        if now_active:
+            self.voice_engine.speak("Hey! I'm awake and listening. What are we working on today?", blocking=False)
+
+    def test_voice(self) -> None:
+        """Speak a short preview line using the currently selected voice."""
+        self.voice_engine.speak(
+            "Hey there! I'm Tchiko, your Linux companion. Ready to help whenever you say the word!",
+            blocking=False,
+        )
+
+    def _on_agent_tool_progress(self, tool_name: str, tool_args: str) -> None:
+        """Give a brief, friendly spoken update whenever Tchiko runs an action/tool."""
+        if not self.voice_engine.is_active:
+            return
+        if not bool(self.config.data.get("voice", {}).get("speak_progress", True)):
+            return
+        self.voice_engine.narrate_action(tool_name, tool_args)
+
+    def _on_voice_config_sync(self, new_data: dict) -> None:
+        want = bool(new_data.get("voice", {}).get("enabled", False))
+        if want and not self.voice_engine.is_active:
+            self.voice_engine.start_live()
+        elif not want and self.voice_engine.is_active:
+            self.voice_engine.stop_live()
+
+    def _on_voice_state(self, state: str, detail: str) -> None:
+        if hasattr(self, "ghost_win"):
+            self.ghost_win.set_voice_state(state, detail)
+        if hasattr(self, "assistant_win"):
+            self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
+
+    def _on_voice_transcript(self, transcript: str) -> None:
+        """Handle a live spoken command: give a short humanized ack, then start the task."""
+        import threading
+
+        voice_cfg = self.config.data.get("voice", {})
+        speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
+        self.voice_engine.set_agent_busy(True)
+
+        def _deliver() -> None:
+            if speak_ack and self.voice_engine.should_speak_ack(transcript):
+                ack = self.voice_engine.generate_start_ack(transcript)
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*\n\n{ack}", is_markup=False, auto_hide_sec=0
+                )
+                # Speak humanized short acknowledgement, then kick off execution immediately
+                self.voice_engine.speak(ack, blocking=False)
+            else:
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
+                )
+            self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
+
+        threading.Thread(target=_deliver, daemon=True, name="tchiko-voice-dispatch").start()
+
+    def _on_agent_response_done(self, prompt: str, full_reply: str, from_voice: bool) -> None:
+        """Speak a short humanized completion summary when a voice task finishes."""
+        import threading
+
+        self.voice_engine.set_agent_busy(False)
+        voice_cfg = self.config.data.get("voice", {})
+        if not (from_voice or self.voice_engine.is_active):
+            return
+        if not bool(voice_cfg.get("speak_completions", True)):
+            return
+        if not full_reply.strip():
+            return
+
+        def _speak_done() -> None:
+            summary = self.voice_engine.generate_done_summary(prompt, full_reply)
+            if summary:
+                self.voice_engine.speak(summary, blocking=False)
+
+        threading.Thread(target=_speak_done, daemon=True, name="tchiko-voice-done").start()
+
     def quit(self) -> None:
+        if hasattr(self, "voice_engine"):
+            self.voice_engine.stop_live()
         if hasattr(self, "remote_service"):
             self.remote_service.stop()
         if hasattr(self, "watchdog"):
@@ -382,7 +600,40 @@ def main() -> int:
         default=None,
         help="Optional path to write the Tchiko Sigil SVG in --remote mode",
     )
+    parser.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="Validate config/settings.json schema and exit (0 = valid, 1 = invalid)",
+    )
+    parser.add_argument(
+        "--rc-tls-cert",
+        type=str,
+        default=os.environ.get("TCHIKO_RC_TLS_CERT") or None,
+        help="Path to a custom TLS certificate PEM file for Tchiko RC (e.g. Let's Encrypt fullchain.pem)",
+    )
+    parser.add_argument(
+        "--rc-tls-key",
+        type=str,
+        default=os.environ.get("TCHIKO_RC_TLS_KEY") or None,
+        help="Path to a custom TLS private key PEM file for Tchiko RC (e.g. Let's Encrypt privkey.pem)",
+    )
     args = parser.parse_args()
+
+    if args.validate_config:
+        cfg = ConfigManager()
+        errs = cfg.validate_config()
+        if errs:
+            print("❌ Configuration validation failed:", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        print(f"✅ Configuration valid ({cfg.config_path}, version={cfg.data.get('version')})")
+        return 0
+
+    if args.rc_tls_cert:
+        os.environ["TCHIKO_RC_TLS_CERT"] = args.rc_tls_cert
+    if args.rc_tls_key:
+        os.environ["TCHIKO_RC_TLS_KEY"] = args.rc_tls_key
 
     if args.self_test:
         return run_self_test()

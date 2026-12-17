@@ -79,6 +79,9 @@ class TchikoAssistantWindow(Gtk.Window):
         on_open_settings: Callable[[], None],
         on_ghost_state: Callable[[str, Optional[str]], None],
         on_open_remote: Optional[Callable[[], None]] = None,
+        on_toggle_voice: Optional[Callable[[], None]] = None,
+        on_response_done: Optional[Callable[[str, str, bool], None]] = None,
+        on_tool_progress: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         super().__init__(title="Tchiko")
         self.config = config
@@ -87,6 +90,11 @@ class TchikoAssistantWindow(Gtk.Window):
         self.on_open_settings = on_open_settings
         self.on_ghost_state = on_ghost_state
         self.on_open_remote = on_open_remote
+        self.on_toggle_voice = on_toggle_voice
+        self.on_response_done = on_response_done
+        self.on_tool_progress = on_tool_progress
+        self._last_prompt_text = ""
+        self._last_prompt_from_voice = False
 
         self._mini_renderer = SvgGhostRenderer()
         self._bubble_listener: Optional[Callable[[str], None]] = None
@@ -114,8 +122,10 @@ class TchikoAssistantWindow(Gtk.Window):
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
         self.set_default_size(960, 720)
+        self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
         self.connect("delete-event", self._on_delete_event)
+        self.connect("key-press-event", self._on_window_key_press)
 
         self._build_body()
         self._build_headerbar()
@@ -131,6 +141,19 @@ class TchikoAssistantWindow(Gtk.Window):
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
         self.hide()
         return True
+
+    def _on_window_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and event.keyval in (Gdk.KEY_n, Gdk.KEY_l):
+            self._on_new_chat()
+            return True
+        if ctrl and event.keyval == Gdk.KEY_comma:
+            self.on_open_settings()
+            return True
+        if event.keyval == Gdk.KEY_Escape and self.stack.get_visible_child_name() == "chat":
+            self.prompt_entry.grab_focus()
+            return True
+        return False
 
     def _build_headerbar(self) -> None:
         hbar = Gtk.HeaderBar()
@@ -293,6 +316,10 @@ class TchikoAssistantWindow(Gtk.Window):
         self.prompt_entry.connect("focus-out-event", self._on_entry_focus, False)
         self.composer.pack_start(self.prompt_entry, True, True, 0)
 
+        self.voice_btn = ui.icon_button("audio-input-microphone-symbolic", "Toggle Live Voice Mode (lfm3-audio:2b)")
+        self.voice_btn.connect("clicked", lambda *_: self.on_toggle_voice and self.on_toggle_voice())
+        self.composer.pack_start(self.voice_btn, False, False, 0)
+
         mood_btn = ui.icon_button("face-smile-symbolic", "Make Tchiko do a trick")
         mood_btn.connect("clicked", self._on_mood_menu_clicked)
         self.composer.pack_start(mood_btn, False, False, 0)
@@ -371,14 +398,20 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _show_welcome(self) -> None:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_margin_top(34)
+        box.set_margin_top(28)
 
+        avatar_eb = Gtk.EventBox()
+        avatar_eb.set_visible_window(False)
+        avatar_eb.set_halign(Gtk.Align.CENTER)
+        avatar_eb.set_tooltip_text("Click to boop Tchiko!")
         self._welcome_avatar = Gtk.Image()
         self._welcome_avatar.set_halign(Gtk.Align.CENTER)
-        box.pack_start(self._welcome_avatar, False, False, 0)
+        avatar_eb.add(self._welcome_avatar)
+        avatar_eb.connect("button-press-event", self._on_welcome_avatar_boop)
+        box.pack_start(avatar_eb, False, False, 0)
 
         title = ui.label("What needs doing?", "display", xalign=0.5)
-        title.set_margin_top(6)
+        title.set_margin_top(4)
         sub = Gtk.Label(xalign=0.5)
         sub.set_justify(Gtk.Justification.CENTER)
         sub.set_line_wrap(True)
@@ -389,16 +422,30 @@ class TchikoAssistantWindow(Gtk.Window):
         box.pack_start(title, False, False, 0)
         box.pack_start(sub, False, False, 0)
 
-        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
         grid.set_margin_top(22)
         for idx, (icon_name, s_title, s_desc, s_prompt) in enumerate(STARTERS):
             grid.attach(self._tile(icon_name, s_title, s_desc, s_prompt), idx % 2, idx // 2, 1, 1)
         box.pack_start(grid, False, False, 0)
 
+        shortcut_hint = Gtk.Label(xalign=0.5)
+        shortcut_hint.set_margin_top(14)
+        shortcut_hint.set_markup(
+            f"<span size='small' foreground='{ui.TEXT_MUTED}'>"
+            f"<b>Ctrl+N</b> new chat   ·   <b>Ctrl+,</b> settings   ·   Drag files onto Tchiko to inspect</span>"
+        )
+        box.pack_start(shortcut_hint, False, False, 0)
+
         self._welcome = box
         self.feed_box.pack_start(box, False, False, 0)
         box.show_all()
         self._update_avatars()
+
+    def _on_welcome_avatar_boop(self, *_args: Any) -> bool:
+        self._mini_renderer.trigger_boop_squish()
+        self._mini_renderer.set_emotion("excited", duration=2.4)
+        self.on_ghost_state("excited", None)
+        return True
 
     def _hide_welcome(self) -> None:
         if self._welcome is not None:
@@ -650,11 +697,21 @@ class TchikoAssistantWindow(Gtk.Window):
         """Register the callback that mirrors replies into the companion's speech bubble."""
         self._bubble_listener = callback
 
-    def submit_inline_prompt(self, prompt: str) -> None:
-        """Run a prompt typed into the companion's quick-input bar."""
+    def set_voice_active(self, active: bool) -> None:
+        """Highlight the chat composer's microphone button when Live Voice is active."""
+        ctx = self.voice_btn.get_style_context()
+        if active:
+            ctx.add_class("voice-active")
+            self.voice_btn.set_tooltip_text("Live Voice ON (lfm3-audio:2b) · Click to turn off")
+        else:
+            ctx.remove_class("voice-active")
+            self.voice_btn.set_tooltip_text("Toggle Live Voice Mode (lfm3-audio:2b)")
+
+    def submit_inline_prompt(self, prompt: str, from_voice: bool = False) -> None:
+        """Run a prompt typed into the companion's quick-input bar or spoken via live voice."""
         cmd = prompt.strip()
         if cmd:
-            self._dispatch_prompt(cmd)
+            self._dispatch_prompt(cmd, from_voice=from_voice)
 
     def submit_external_command(self, cmd: str) -> None:
         """Bring the chat forward and run a command."""
@@ -686,12 +743,14 @@ class TchikoAssistantWindow(Gtk.Window):
         if self._bubble_listener is not None:
             self._bubble_listener(text)
 
-    def _dispatch_prompt(self, prompt: str) -> None:
+    def _dispatch_prompt(self, prompt: str, from_voice: bool = False) -> None:
         if self._busy:
             self._mirror_to_bubble("Still working on the last request — I'll take this one right after.")
             self.prompt_entry.set_text(prompt)
             return
         self._busy = True
+        self._last_prompt_text = prompt
+        self._last_prompt_from_voice = bool(from_voice)
         self._sync_send_state()
         self._hide_welcome()
 
@@ -895,6 +954,11 @@ class TchikoAssistantWindow(Gtk.Window):
         self._append_activity("tool", f"{name}  {args}")
         self._set_chip(f"Running {name}…")
         self._set_status("executing", f"Running {name}…")
+        if self.on_tool_progress is not None:
+            try:
+                self.on_tool_progress(name, args)
+            except Exception:
+                pass
         if not self._stream_tokens:
             self._mirror_to_bubble(f"*Running `{name}`…*")
         return False
@@ -964,6 +1028,11 @@ class TchikoAssistantWindow(Gtk.Window):
         self._busy = False
         self._sync_send_state()
         self._refresh_cwd()
+        if self.on_response_done is not None:
+            try:
+                self.on_response_done(self._last_prompt_text, full_raw, self._last_prompt_from_voice)
+            except Exception:
+                pass
         if has_clarification:
             self._mini_renderer.set_emotion("thinking", duration=4.0)
             self._set_status("thinking", "Waiting for your answer")

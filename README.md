@@ -20,7 +20,7 @@
   [![License: MIT](https://img.shields.io/badge/License-MIT-ffffff?style=for-the-badge)](LICENSE)
   [![Open Source Helpers](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion/badges/users.svg)](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion)
 
-  **[Architecture Specification (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** • **[Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)** • **[Security Policy (`SECURITY.md`)](SECURITY.md)** • **[Web Workbench (`landing/index.html`)](landing/index.html)**
+  **[Architecture Specification (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** • **[API Reference (`docs/API.md`)](docs/API.md)** • **[Deployment (`docs/DEPLOYMENT.md`)](docs/DEPLOYMENT.md)** • **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** • **[Security Policy (`SECURITY.md`)](SECURITY.md)**
 </div>
 
 ---
