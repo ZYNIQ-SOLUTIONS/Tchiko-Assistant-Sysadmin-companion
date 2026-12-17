@@ -48,25 +48,39 @@ def _maturity_css(maturity: str) -> str:
     }.get(maturity, "draft")
 
 
-class LearningCurveChart(Gtk.DrawingArea):
-    """PyCairo dual-metric learning curve: cumulative Experiences (crimson) + success rate (emerald)."""
+class LearningCurveChart(Gtk.Image):
+    """PyCairo dual-metric learning curve rendered via ImageSurface -> GdkPixbuf (no gi-cairo required)."""
 
     def __init__(self) -> None:
         super().__init__()
         self._points: List[Dict[str, Any]] = []
         self._by_maturity: Dict[str, int] = {}
-        self.set_size_request(-1, 152)
-        self.connect("draw", self._on_draw)
+        self._last_width: int = 0
+        self._chart_h: int = 152
+        self.set_size_request(-1, self._chart_h)
+        self.connect("size-allocate", self._on_size_allocate)
 
     def set_metrics(self, metrics: Dict[str, Any]) -> None:
         self._points = list(metrics.get("curve_points") or [])
         self._by_maturity = dict(metrics.get("by_maturity") or {})
-        self.queue_draw()
+        self._render()
 
-    def _on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
-        alloc = self.get_allocation()
-        w = max(120, alloc.width)
-        h = max(100, alloc.height)
+    def _on_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
+        w = max(240, alloc.width)
+        if abs(w - self._last_width) >= 8:
+            self._last_width = w
+            GLib.idle_add(self._render)
+
+    def _render(self) -> bool:
+        w = max(240, self._last_width or self.get_allocation().width or 680)
+        h = self._chart_h
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surface)
+        self._draw_chart(cr, w, h)
+        self.set_from_pixbuf(ui.surface_to_pixbuf(surface, w, h))
+        return False
+
+    def _draw_chart(self, cr: cairo.Context, w: int, h: int) -> None:
 
         # Background fill
         r, g, b = _hex_to_rgb(ui.SURFACE)
@@ -129,7 +143,7 @@ class LearningCurveChart(Gtk.DrawingArea):
             cr.set_font_size(10.5)
             cr.move_to(pad_l + 12.0, pad_t + plot_h * 0.5)
             cr.show_text("Run or learn an Experience to populate the learning curve.")
-            return False
+            return
 
         max_cum = max(1, max(int(p.get("cumulative", 0)) for p in pts))
         # Left axis labels (tool count)
@@ -198,8 +212,6 @@ class LearningCurveChart(Gtk.DrawingArea):
             draw_x = max(pad_l, min(pad_l + plot_w - ext.width, x - ext.width / 2.0))
             cr.move_to(draw_x, h - 7.0)
             cr.show_text(lbl)
-
-        return False
 
 
 class ExperiencesView(Gtk.Box):

@@ -145,7 +145,7 @@ headerbar.tchiko-titlebar button.titlebutton:hover {{ background-color: @t_hover
 .tchiko-segmented {{
     background-color: @t_surface;
     border: 1px solid @t_border;
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 3px;
 }}
 .tchiko-segmented button {{
@@ -153,7 +153,7 @@ headerbar.tchiko-titlebar button.titlebutton:hover {{ background-color: @t_hover
     background-color: transparent;
     border: none;
     box-shadow: none;
-    border-radius: 4px;
+    border-radius: 6px;
     padding: 4px 14px;
     min-height: 22px;
     color: @t_text2;
@@ -163,11 +163,11 @@ headerbar.tchiko-titlebar button.titlebutton:hover {{ background-color: @t_hover
     letter-spacing: 0.3px;
     transition: background-color 140ms ease, color 140ms ease;
 }}
-.tchiko-segmented button:hover {{ color: @t_text; }}
+.tchiko-segmented button:hover {{ color: @t_text; background-color: alpha(@t_text, 0.04); }}
 .tchiko-segmented button:checked {{
     background-color: @t_hover;
     color: @t_text;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+    box-shadow: inset 0 1px 0 alpha(#ffffff, 0.06), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
 
 /* ── Buttons ──────────────────────────────────────────────────────────── */
@@ -259,53 +259,61 @@ button.tchiko-pill.review {{ color: @t_warning; border-color: alpha(@t_warning, 
 .tchiko-card {{
     background-color: @t_surface;
     border: 1px solid @t_border;
-    border-radius: 6px;
+    border-radius: 10px;
+    box-shadow: inset 0 1px 0 alpha(#ffffff, 0.03);
 }}
 .tchiko-card-pad {{ padding: 14px 16px; }}
 button.tchiko-tile {{
     background-image: none;
-    box-shadow: none;
+    box-shadow: inset 0 1px 0 alpha(#ffffff, 0.03);
     background-color: @t_surface;
     border: 1px solid @t_border;
-    border-radius: 6px;
-    padding: 12px 14px;
+    border-radius: 10px;
+    padding: 13px 15px;
     color: @t_text;
-    transition: background-color 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }}
-button.tchiko-tile:hover {{ background-color: @t_raised; border-color: @t_border_strong; }}
+button.tchiko-tile:hover {{
+    background-color: @t_raised;
+    border-color: alpha(@t_accent, 0.42);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}}
 button.tchiko-tile:active {{ background-color: @t_hover; }}
 .tchiko-tile-icon {{
-    background-color: alpha(@t_accent, 0.12);
+    background-color: alpha(@t_accent, 0.13);
     color: {ACCENT_TEXT};
-    border-radius: 4px;
-    padding: 7px;
+    border-radius: 7px;
+    padding: 8px;
 }}
 
 /* ── Chat feed ────────────────────────────────────────────────────────── */
 .tchiko-user-bubble {{
     background-color: @t_raised;
-    border: 1px solid @t_border;
-    border-radius: 6px;
-    padding: 9px 14px;
+    border: 1px solid @t_border_strong;
+    border-radius: 14px 14px 4px 14px;
+    padding: 10px 15px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }}
 .tchiko-activity-chip {{
     background-color: @t_surface;
     border: 1px solid @t_border;
-    border-radius: 4px;
-    padding: 3px 10px 3px 8px;
+    border-radius: 999px;
+    padding: 4px 12px 4px 9px;
     font-family: {FONT_MONO};
 }}
 .tchiko-activity-chip label {{ color: @t_text2; font-size: 8.5pt; font-family: {FONT_MONO}; }}
 .tchiko-code-card {{
-    background-color: #07080a;
+    background-color: #08090d;
     border: 1px solid @t_border;
-    border-radius: 5px;
+    border-radius: 8px;
 }}
 .tchiko-code-head {{
+    background-color: #101218;
     border-bottom: 1px solid @t_border;
-    padding: 3px 6px 3px 12px;
+    border-radius: 8px 8px 0 0;
+    padding: 4px 8px 4px 12px;
 }}
-.tchiko-code-body {{ padding: 10px 12px; }}
+.tchiko-code-body {{ padding: 11px 13px; }}
 .tchiko-code-text, .tchiko-root .tchiko-code-text {{
     font-family: {FONT_MONO};
     font-size: 9.3pt;
@@ -316,13 +324,14 @@ button.tchiko-tile:active {{ background-color: @t_hover; }}
 .tchiko-composer {{
     background-color: @t_surface;
     border: 1px solid @t_border_strong;
-    border-radius: 6px;
-    padding: 5px 6px 5px 8px;
+    border-radius: 12px;
+    padding: 6px 7px 6px 9px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
     transition: border-color 160ms ease, box-shadow 160ms ease;
 }}
 .tchiko-composer.focused {{
-    border-color: alpha(@t_accent, 0.75);
-    box-shadow: 0 0 0 2px alpha(@t_accent, 0.18);
+    border-color: alpha(@t_accent, 0.78);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28), 0 0 0 3px alpha(@t_accent, 0.16);
 }}
 entry.tchiko-entry {{
     background-image: none;
@@ -595,33 +604,98 @@ window.tchiko-ghost-win, .tchiko-ghost-transparent, .tchiko-ghost-box {{
     background-color: rgba(20, 22, 26, 0.97);
     border: 1px solid {BORDER_STRONG};
     border-radius: 16px;
-    padding: 8px 8px 11px 12px;
-    margin: 4px 14px 2px 14px;
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.50);
+    padding: 9px 9px 12px 13px;
+    margin: 6px 14px 0px 14px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     color: {TEXT};
 }}
 .tchiko-bubble label {{ color: {TEXT}; }}
-.tchiko-bubble .bubble-name {{ font-weight: 700; font-size: 9pt; }}
+.tchiko-bubble .bubble-name {{ font-weight: 700; font-size: 9.2pt; }}
+.tchiko-bubble .bubble-state {{ font-size: 8.2pt; color: {TEXT_MUTED}; font-family: {FONT_MONO}; }}
 .tchiko-bubble .bubble-body {{ font-size: 9.6pt; }}
-.tchiko-bubble button.tchiko-icon-btn {{ padding: 3px; min-width: 18px; min-height: 18px; color: {TEXT_MUTED}; }}
+.tchiko-bubble button.tchiko-icon-btn {{ padding: 3px; min-width: 18px; min-height: 18px; color: {TEXT_MUTED}; border-radius: 6px; }}
 .tchiko-bubble button.tchiko-icon-btn:hover {{ color: {TEXT}; background-color: {SURFACE_HOVER}; }}
 .tchiko-status-dot {{
-    background-color: {ACCENT};
+    background-color: {SUCCESS};
     border-radius: 999px;
     min-width: 7px;
     min-height: 7px;
 }}
+.tchiko-status-dot.ready {{ background-color: {SUCCESS}; }}
+.tchiko-status-dot.thinking {{ background-color: {WARNING}; }}
+.tchiko-status-dot.executing {{ background-color: {ACCENT}; }}
+.tchiko-status-dot.alert {{ background-color: {ACCENT}; box-shadow: 0 0 6px alpha({ACCENT}, 0.8); }}
+.tchiko-status-dot.muted {{ background-color: {TEXT_MUTED}; }}
+
+.tchiko-hover-dock {{
+    background-color: rgba(20, 22, 26, 0.94);
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 999px;
+    padding: 3px 6px;
+    margin: 0px 12px 8px 12px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}}
+.tchiko-hover-dock button.tchiko-icon-btn {{
+    color: {TEXT_SECONDARY};
+    padding: 5px;
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 999px;
+}}
+.tchiko-hover-dock button.tchiko-icon-btn:hover {{
+    color: #ffffff;
+    background-color: alpha({ACCENT}, 0.22);
+}}
+.tchiko-hover-dock button.voice-active,
+.tchiko-composer button.voice-active {{
+    color: #ffffff;
+    background-color: alpha({SUCCESS}, 0.26);
+    border: 1px solid alpha({SUCCESS}, 0.65);
+}}
+button.tchiko-voice-pill {{
+    background-image: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.46);
+    background-color: rgba(20, 22, 26, 0.95);
+    color: {SUCCESS};
+    border: 1px solid alpha({SUCCESS}, 0.55);
+    border-radius: 999px;
+    padding: 3px 11px;
+    margin: 0px 10px 6px 10px;
+    font-family: {FONT_MONO};
+    font-size: 8.2pt;
+    font-weight: 700;
+}}
+button.tchiko-voice-pill:hover {{
+    background-color: rgba(34, 38, 46, 0.98);
+    border-color: {ACCENT};
+    color: {ACCENT_TEXT};
+}}
+button.tchiko-voice-pill.hearing {{
+    color: #ffffff;
+    border-color: {SUCCESS};
+    background-color: alpha({SUCCESS}, 0.28);
+}}
+button.tchiko-voice-pill.speaking {{
+    color: {ACCENT_TEXT};
+    border-color: alpha({ACCENT}, 0.70);
+    background-color: alpha({ACCENT}, 0.16);
+}}
+button.tchiko-voice-pill.error {{
+    color: {WARNING};
+    border-color: alpha({WARNING}, 0.65);
+}}
+
 .tchiko-quick-pill {{
     background-color: rgba(20, 22, 26, 0.97);
-    border: 1px solid alpha({ACCENT}, 0.60);
+    border: 1px solid alpha({ACCENT}, 0.65);
     border-radius: 999px;
-    padding: 3px 4px 3px 12px;
+    padding: 4px 5px 4px 13px;
     margin: 2px 14px 12px 14px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45), 0 0 0 3px alpha({ACCENT}, 0.12);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.50), 0 0 0 3px alpha({ACCENT}, 0.14);
 }}
-.tchiko-quick-pill button.tchiko-icon-btn {{ color: {TEXT_MUTED}; padding: 4px; }}
+.tchiko-quick-pill button.tchiko-icon-btn {{ color: {TEXT_MUTED}; padding: 4px; border-radius: 999px; }}
 .tchiko-quick-pill button.tchiko-icon-btn:hover {{ color: {TEXT}; background-color: {SURFACE_HOVER}; }}
-.tchiko-quick-pill button.tchiko-send {{ min-width: 26px; min-height: 26px; }}
+.tchiko-quick-pill button.tchiko-send {{ min-width: 26px; min-height: 26px; border-radius: 999px; }}
 .tchiko-quick-pill entry.tchiko-entry {{ font-size: 9.8pt; padding: 3px 4px; min-height: 22px; }}
 """
 
@@ -705,6 +779,34 @@ def level_color(fraction: float) -> str:
     return SUCCESS
 
 
+_GI_CAIRO_OK: Optional[bool] = None
+
+
+def surface_to_pixbuf(surface, width: int, height: int):
+    """Convert a Cairo ARGB32 ImageSurface to a GdkPixbuf.Pixbuf without requiring python3-gi-cairo."""
+    global _GI_CAIRO_OK
+    import io
+
+    from gi.repository import GdkPixbuf
+
+    surface.flush()
+    if _GI_CAIRO_OK is not False:
+        try:
+            pb = Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height)
+            if pb is not None:
+                _GI_CAIRO_OK = True
+                return pb
+        except Exception:
+            _GI_CAIRO_OK = False
+
+    buf = io.BytesIO()
+    surface.write_to_png(buf)
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.write(buf.getvalue())
+    loader.close()
+    return loader.get_pixbuf()
+
+
 def set_hidpi_pixbuf(image: Gtk.Image, pixbuf, logical_size: int) -> None:
     """Show `pixbuf` at `logical_size` px, using all of its pixels on HiDPI screens.
 
@@ -745,9 +847,18 @@ class RingGauge(Gtk.Image):
         cr.stroke()
 
         if shown > 0.004:
-            cr.set_source_rgb(*_hex_rgb(level_color(shown)))
+            rgb = _hex_rgb(level_color(shown))
             start = -math.pi / 2.0
-            cr.arc(cx, cy, radius, start, start + 2 * math.pi * shown)
+            end = start + 2 * math.pi * shown
+            # Soft outer glow arc
+            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.22)
+            cr.set_line_width(stroke * 1.9)
+            cr.arc(cx, cy, radius, start, end)
+            cr.stroke()
+            # Crisp main arc
+            cr.set_source_rgb(*rgb)
+            cr.set_line_width(stroke)
+            cr.arc(cx, cy, radius, start, end)
             cr.stroke()
 
         text = f"{int(round(shown * 100))}%"
@@ -758,12 +869,7 @@ class RingGauge(Gtk.Image):
         cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
         cr.show_text(text)
 
-        buf = io.BytesIO()
-        surface.write_to_png(buf)
-        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
-        loader.write(buf.getvalue())
-        loader.close()
-        set_hidpi_pixbuf(self, loader.get_pixbuf(), self._size)
+        set_hidpi_pixbuf(self, surface_to_pixbuf(surface, px, px), self._size)
 
 
 # ── Markdown ─────────────────────────────────────────────────────────────────
