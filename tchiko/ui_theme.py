@@ -471,6 +471,28 @@ entry.tchiko-search {{
 }}
 entry.tchiko-search:focus {{ border-color: alpha(@t_accent, 0.70); }}
 
+/* ── Chat history collapsible sidebar ─────────────────────────────────── */
+.tchiko-chat-sidebar {{
+    background-color: @t_surface;
+    border-right: 1px solid @t_border;
+    padding: 10px 8px;
+}}
+list.tchiko-session-list {{ background-color: transparent; }}
+list.tchiko-session-list row {{
+    background-color: transparent;
+    border-radius: 7px;
+    padding: 7px 8px;
+    margin: 2px 0;
+    border-left: 2px solid transparent;
+}}
+list.tchiko-session-list row:hover {{ background-color: @t_hover; }}
+list.tchiko-session-list row:selected {{
+    background-color: alpha(@t_accent, 0.12);
+    border-left: 2px solid @t_accent;
+}}
+.tchiko-session-title {{ font-size: 9.2pt; font-weight: 600; color: @t_text; }}
+.tchiko-session-meta {{ font-size: 7.8pt; color: @t_muted; font-family: {FONT_MONO}; }}
+
 /* ── Settings ─────────────────────────────────────────────────────────── */
 .tchiko-sidebar {{
     background-color: @t_surface;

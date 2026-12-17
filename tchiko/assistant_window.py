@@ -155,6 +155,9 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _on_window_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and event.keyval == Gdk.KEY_b:
+            self._toggle_history_sidebar()
+            return True
         if ctrl and event.keyval in (Gdk.KEY_n, Gdk.KEY_l):
             self._on_new_chat()
             return True
@@ -172,6 +175,9 @@ class TchikoAssistantWindow(Gtk.Window):
         hbar.get_style_context().add_class("tchiko-titlebar")
 
         brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
+        self.sidebar_toggle_btn = ui.icon_button("open-menu-symbolic", "Toggle chat history sidebar (Ctrl+B)", pixel_size=15)
+        self.sidebar_toggle_btn.connect("clicked", lambda *_: self._toggle_history_sidebar())
+        brand.pack_start(self.sidebar_toggle_btn, False, False, 0)
         self.mini_avatar_img = Gtk.Image()
         brand.pack_start(self.mini_avatar_img, False, False, 0)
         name_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -252,7 +258,9 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _on_stack_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
         """Keep chat content in a readable centred column however wide the window is."""
-        margin = max(22, (alloc.width - 780) // 2)
+        sidebar_w = 226 if (hasattr(self, "history_revealer") and self.history_revealer.get_reveal_child()) else 0
+        avail = max(320, alloc.width - sidebar_w)
+        margin = max(20, (avail - 760) // 2)
         if margin == self._side_margin:
             return
         self._side_margin = margin
@@ -265,8 +273,60 @@ class TchikoAssistantWindow(Gtk.Window):
 
         GLib.idle_add(_apply)
 
+    def _toggle_history_sidebar(self) -> None:
+        revealed = self.history_revealer.get_reveal_child()
+        self.history_revealer.set_reveal_child(not revealed)
+        self._side_margin = -1
+        if not revealed:
+            self._refresh_sessions_sidebar()
+
     # ── Chat page ────────────────────────────────────────────────────────────
     def _build_chat_page(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        # Collapsible left sidebar with previous chats & per-session Mem0 counts
+        self.history_revealer = Gtk.Revealer()
+        self.history_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_RIGHT)
+        self.history_revealer.set_transition_duration(170)
+        self.history_revealer.set_reveal_child(True)
+
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar.get_style_context().add_class("tchiko-chat-sidebar")
+        sidebar.set_size_request(224, -1)
+
+        sb_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sb_head.set_margin_start(4)
+        sb_head.pack_start(ui.label("CHATS", "caption"), True, True, 0)
+        sb_new = ui.icon_button("list-add-symbolic", "New chat (Ctrl+N)", pixel_size=14)
+        sb_new.connect("clicked", self._on_new_chat)
+        sb_head.pack_end(sb_new, False, False, 0)
+        sidebar.pack_start(sb_head, False, False, 0)
+
+        self.session_search = Gtk.Entry()
+        self.session_search.set_placeholder_text("Filter chats…")
+        self.session_search.get_style_context().add_class("tchiko-search")
+        self.session_search.connect("changed", lambda *_: self._refresh_sessions_sidebar())
+        sidebar.pack_start(self.session_search, False, False, 0)
+
+        sb_scroll = Gtk.ScrolledWindow()
+        sb_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sb_scroll.get_style_context().add_class("tchiko-scroll")
+        self.session_list = Gtk.ListBox()
+        self.session_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.session_list.get_style_context().add_class("tchiko-session-list")
+        self.session_list.connect("row-selected", self._on_session_row_selected)
+        self._reloading_sessions = False
+        sb_scroll.add(self.session_list)
+        sidebar.pack_start(sb_scroll, True, True, 0)
+
+        mem_badge = ui.label(f"Mem0 · {self.engine.sessions.backend_name}", "muted", xalign=0.0)
+        mem_badge.set_margin_start(4)
+        mem_badge.set_margin_top(2)
+        sidebar.pack_end(mem_badge, False, False, 0)
+
+        self.history_revealer.add(sidebar)
+        outer.pack_start(self.history_revealer, False, False, 0)
+
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
         self.chat_scroll = Gtk.ScrolledWindow()
@@ -364,7 +424,112 @@ class TchikoAssistantWindow(Gtk.Window):
 
         self._sync_send_state()
         self._refresh_cwd()
-        return page
+        outer.pack_start(page, True, True, 0)
+        self._refresh_sessions_sidebar()
+        return outer
+
+    # ── Chat history sidebar helpers ─────────────────────────────────────────
+    def _refresh_sessions_sidebar(self) -> None:
+        if not hasattr(self, "session_list"):
+            return
+        self._reloading_sessions = True
+        try:
+            for child in list(self.session_list.get_children()):
+                self.session_list.remove(child)
+            query = self.session_search.get_text() if hasattr(self, "session_search") else ""
+            sessions = self.engine.sessions.list_sessions(query=query, limit=40)
+            active_id = self.engine.active_session_id
+            to_select: Optional[Gtk.ListBoxRow] = None
+            now = time.time()
+            for s in sessions:
+                row = Gtk.ListBoxRow()
+                row._session_id = s.session_id
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                txt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+
+                title_lbl = ui.label(s.title or "New chat", "tchiko-session-title")
+                title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                title_lbl.set_max_width_chars(21)
+
+                age_sec = max(0, int(now - s.updated_at))
+                if age_sec < 60:
+                    age = "now"
+                elif age_sec < 3600:
+                    age = f"{age_sec // 60}m"
+                elif age_sec < 86400:
+                    age = f"{age_sec // 3600}h"
+                else:
+                    age = f"{age_sec // 86400}d"
+                meta_lbl = ui.label(f"{age} · {s.message_count}msg · 🧠 {s.memory_count}", "tchiko-session-meta")
+                txt_box.pack_start(title_lbl, False, False, 0)
+                txt_box.pack_start(meta_lbl, False, False, 0)
+                box.pack_start(txt_box, True, True, 0)
+
+                del_btn = ui.icon_button("window-close-symbolic", "Delete chat", pixel_size=11)
+                del_btn.connect("clicked", lambda _b, sid=s.session_id: self._on_delete_session(sid))
+                box.pack_end(del_btn, False, False, 0)
+
+                row.add(box)
+                self.session_list.add(row)
+                if s.session_id == active_id:
+                    to_select = row
+            self.session_list.show_all()
+            if to_select is not None:
+                self.session_list.select_row(to_select)
+        finally:
+            self._reloading_sessions = False
+
+    def _on_session_row_selected(self, _lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+        if self._reloading_sessions or row is None:
+            return
+        sid = getattr(row, "_session_id", "")
+        if not sid or sid == self.engine.active_session_id:
+            return
+        if self._active_tasks:
+            return
+        msgs = self.engine.switch_session(sid)
+        self._render_saved_session(msgs)
+        self._refresh_cwd()
+
+    def _on_delete_session(self, sid: str) -> None:
+        if self._active_tasks:
+            return
+        was_active = sid == self.engine.active_session_id
+        self.engine.sessions.delete_session(sid)
+        if was_active:
+            nxt = self.engine.sessions.ensure_session(None, cwd=str(self.engine.memory.get("cwd") or "~"))
+            msgs = self.engine.switch_session(nxt.session_id)
+            self._render_saved_session(msgs)
+        self._refresh_sessions_sidebar()
+
+    def _render_saved_session(self, msgs: List[Dict[str, Any]]) -> None:
+        for child in list(self.feed_box.get_children()):
+            self.feed_box.remove(child)
+        self._welcome = None
+        if not msgs:
+            self._show_welcome()
+            return
+        for m in msgs:
+            role = m.get("role")
+            content_txt = str(m.get("content") or "")
+            if role == "user":
+                self._append_user_bubble(content_txt)
+            else:
+                ts_str = datetime.fromtimestamp(float(m.get("ts") or time.time())).strftime("%H:%M")
+                reply = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                head = Gtk.Label(xalign=0.0)
+                head.set_markup(
+                    f"<span foreground='{ui.ACCENT}'>●</span>  <b>Tchiko</b>"
+                    f"<span size='small' foreground='{ui.TEXT_MUTED}'>   {ts_str}</span>"
+                )
+                reply.pack_start(head, False, False, 0)
+                body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                body._raw_text = content_txt
+                self._render_reply(body, content_txt)
+                reply.pack_start(body, False, False, 0)
+                self.feed_box.pack_start(reply, False, False, 0)
+                reply.show_all()
+        self._scroll_feed_to_bottom(force=True)
 
     def _on_entry_focus(self, _w: Gtk.Widget, _e: Any, focused: bool) -> bool:
         ctx = self.composer.get_style_context()
@@ -739,6 +904,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self._welcome = None
         self.engine.reset_conversation()
         self._show_welcome()
+        self._refresh_sessions_sidebar()
         self.stack.set_visible_child_name("chat")
         self.prompt_entry.grab_focus()
 
@@ -1056,6 +1222,7 @@ class TchikoAssistantWindow(Gtk.Window):
             self._mirror_to_bubble(full_raw)
         self._sync_send_state()
         self._refresh_cwd()
+        GLib.timeout_add(350, lambda: (self._refresh_sessions_sidebar(), False)[1])
         if self.on_response_done is not None:
             try:
                 self.on_response_done(task.prompt, full_raw, task.from_voice)

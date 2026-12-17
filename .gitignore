@@ -26,6 +26,7 @@ htmlcov/
 config/agent_memory.json
 config/action_ledger.json
 config/audit_log.jsonl
+config/chat_sessions.db
 config/desktop_macros.json
 config/rc_pair.json
 config/snapshots/

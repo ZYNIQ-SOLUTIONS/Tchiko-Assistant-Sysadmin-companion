@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent_loop import ResilientAgentLoop
+from .chat_sessions import CHAT_DB_PATH, PerSessionMem0Store
 from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
 from .conversation import (
     ConversationAnalyzer,
@@ -141,6 +142,13 @@ class TchikoAgentEngine:
         _local_agy = os.path.expanduser("~/.local/bin/agy")
         self.agy_bin = shutil.which("agy") or (_local_agy if os.path.exists(_local_agy) else None)
         self.memory: Dict[str, Any] = self._load_memory()
+        self.sessions = PerSessionMem0Store(db_path=CHAT_DB_PATH)
+        sess = self.sessions.ensure_session(
+            self.memory.get("active_session_id"),
+            cwd=str(self.memory.get("cwd") or Path.home()),
+        )
+        self.active_session_id: str = sess.session_id
+        self.memory["active_session_id"] = self.active_session_id
         self._memory_lock = threading.RLock()
         self._task_semaphore = threading.Semaphore(4)  # up to 4 concurrent parallel tasks
         self._active_tasks: Dict[int, Dict[str, Any]] = {}
@@ -227,6 +235,19 @@ class TchikoAgentEngine:
                         for t in earlier
                     )
                 )
+        # Inject per-session Mem0 memories for the active chat window
+        try:
+            recent_user = ""
+            for turn in reversed(self.memory.get("history", [])):
+                if turn.get("role") == "user":
+                    recent_user = str(turn.get("content") or "")
+                    break
+            recalled = self.sessions.search_memories(self.active_session_id, recent_user or "recent context", limit=5)
+            if recalled:
+                mem_lines = "\n".join(f"- {f}" for f in recalled)
+                parts.append(f"## Chat Session Memory (Mem0 · {self.sessions.backend_name})\n{mem_lines}")
+        except Exception:
+            pass
         parts.append(OPERATING_RULES)
         return "\n\n".join(parts)
 
@@ -243,14 +264,45 @@ class TchikoAgentEngine:
         """Emergency stop for any active Visual Desktop Control session."""
         self.desktop_agent.cancel()
 
+    def new_session(self, title: str = "New chat") -> str:
+        """Create a fresh chat session with its own isolated Mem0 memory."""
+        cwd = str(self.memory.get("cwd") or Path.home())
+        sess = self.sessions.create_session(title=title, cwd=cwd)
+        with self._memory_lock:
+            self.active_session_id = sess.session_id
+            self.memory["active_session_id"] = sess.session_id
+            self.memory["agy_conversation_id"] = ""
+            self.memory["agy_conversation_ts"] = 0
+            self.memory["history"] = []
+            self.memory["pending_task"] = None
+            self.memory["last_suggested_command"] = ""
+            self._save_memory()
+        return sess.session_id
+
+    def switch_session(self, session_id: str) -> List[Dict[str, Any]]:
+        """Switch to a previous chat session, restoring its transcript, cwd, and Mem0 memory scope."""
+        sess = self.sessions.get_session(session_id)
+        if sess is None:
+            return []
+        msgs = self.sessions.get_messages(session_id)
+        with self._memory_lock:
+            self.active_session_id = session_id
+            self.memory["active_session_id"] = session_id
+            if sess.cwd and os.path.isdir(sess.cwd):
+                self.memory["cwd"] = sess.cwd
+            self.memory["agy_conversation_id"] = ""
+            self.memory["agy_conversation_ts"] = 0
+            self.memory["pending_task"] = None
+            self.memory["history"] = [
+                {"role": m["role"], "content": m["content"][:1200], "ts": int(m["ts"])}
+                for m in msgs[-24:]
+            ]
+            self._save_memory()
+        return msgs
+
     def reset_conversation(self) -> None:
-        """Forget the running conversation (agent session + chat turns + pending clarification); saved notes are kept."""
-        self.memory["agy_conversation_id"] = ""
-        self.memory["agy_conversation_ts"] = 0
-        self.memory["history"] = []
-        self.memory["pending_task"] = None
-        self.memory["last_suggested_command"] = ""
-        self._save_memory()
+        """Start a fresh chat session (previous chat & its Mem0 memory remain saved in the sidebar)."""
+        self.new_session()
 
     def _resolve_user_path(self, raw_path: str) -> str:
         """Expand `~` and `$VARS`, and anchor relative paths to the agent's working directory."""
@@ -370,15 +422,25 @@ class TchikoAgentEngine:
         """Run prompt handling on a background thread with streaming UI callbacks."""
 
         def _worker() -> None:
+            sid_for_task = self.active_session_id
             with self._memory_lock:
                 self._task_seq += 1
                 tid = self._task_seq
                 self._active_tasks[tid] = {"prompt": prompt.strip()[:120], "started": time.monotonic()}
             try:
                 user_text = prompt.strip()
+                self.sessions.append_message(sid_for_task, "user", user_text)
 
                 def _wrapped_complete(final_text: str) -> None:
                     self.record_turn("assistant", final_text)
+                    self.sessions.append_message(sid_for_task, "assistant", final_text)
+                    # Store distilled per-session Mem0 memory off-thread (0ms added latency)
+                    threading.Thread(
+                        target=self.sessions.add_turn_memory,
+                        args=(sid_for_task, user_text, final_text),
+                        daemon=True,
+                        name="tchiko-mem0-add",
+                    ).start()
                     suggested = extract_suggested_command(final_text)
                     if suggested:
                         with self._memory_lock:
