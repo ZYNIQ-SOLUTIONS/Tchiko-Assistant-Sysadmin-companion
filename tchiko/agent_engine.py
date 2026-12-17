@@ -2176,7 +2176,12 @@ class TchikoAgentEngine:
             if tk == "screen":
                 q = act.get("question") or "Describe what is on my screen and highlight any errors or issues."
                 on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
-                return tk, await asyncio.to_thread(self.toolkit.analyze_screen, q)
+                live_jpg = (
+                    self.desktop_agent.screen_stream.get_latest_jpeg(wait_sec=0.3)
+                    if self.desktop_agent.screen_stream.is_running
+                    else None
+                )
+                return tk, await asyncio.to_thread(self.toolkit.analyze_screen, q, live_jpg)
             if tk == "desktop":
                 g = act.get("goal") or ""
                 on_tool_call("desktop_control", f"{{'goal': {g!r}}}")
@@ -2704,7 +2709,12 @@ class TchikoAgentEngine:
             on_thought("Capturing your screen and analyzing it with local Ollama vision...")
             on_state_change("executing")
             on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
-            res = await asyncio.to_thread(self.toolkit.analyze_screen, q)
+            live_jpg = (
+                self.desktop_agent.screen_stream.get_latest_jpeg(wait_sec=0.3)
+                if self.desktop_agent.screen_stream.is_running
+                else None
+            )
+            res = await asyncio.to_thread(self.toolkit.analyze_screen, q, live_jpg)
             await self._stream_markdown(res.output, on_token)
             on_state_change("happy" if res.ok else "alert")
             on_complete(res.output)

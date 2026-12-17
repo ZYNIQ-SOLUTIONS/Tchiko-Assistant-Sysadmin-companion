@@ -1423,8 +1423,12 @@ class LinuxSystemToolkit:
             except OSError:
                 pass
 
-    def analyze_screen(self, question: str = "Describe what is on my screen and highlight any errors or issues.") -> ToolResult:
-        """Capture the desktop screen and analyze it using a local Ollama vision model (`gemma4:e4b` / `lfm3-omni:2b`)."""
+    def analyze_screen(
+        self,
+        question: str = "Describe what is on my screen and highlight any errors or issues.",
+        live_jpeg: Optional[bytes] = None,
+    ) -> ToolResult:
+        """Capture the desktop screen (PipeWire live stream -> silent JPEG -> Wayland Portal) and analyze with Ollama vision."""
         import base64
         import urllib.request
 
@@ -1436,18 +1440,43 @@ class LinuxSystemToolkit:
                 exit_code=126,
             )
 
-        png = self.capture_screen_png()
-        if not png:
+        from .desktop_agent import (
+            _is_frame_informative,
+            capture_silent_jpeg,
+            capture_wayland_portal_png,
+            resize_to_jpeg,
+        )
+
+        img_bytes: Optional[bytes] = None
+        if live_jpeg and _is_frame_informative(live_jpeg):
+            img_bytes = live_jpeg
+        if img_bytes is None:
+            img_bytes = capture_silent_jpeg(max_width=1280, quality=78)
+        if img_bytes is None:
+            # On GNOME Wayland, X11 x11grab sees black — use the official Wayland Portal Screenshot!
+            portal_png = capture_wayland_portal_png(timeout_sec=8.0)
+            if portal_png and _is_frame_informative(portal_png):
+                img_bytes = resize_to_jpeg(portal_png, max_width=1280, quality=78)
+        if img_bytes is None:
+            raw_png = self.capture_screen_png()
+            if raw_png and _is_frame_informative(raw_png):
+                img_bytes = resize_to_jpeg(raw_png, max_width=1280, quality=78)
+
+        if not img_bytes:
             return ToolResult(
                 ok=False,
-                title="Screen Capture Failed",
-                output="Could not capture screen (checked gnome-screenshot, grim, scrot, ffmpeg x11grab).",
+                title="Screen Capture Blocked (Wayland)",
+                output=(
+                    "⚠️ Could not capture a visible Wayland screen frame (X11 grab returned blank).\n"
+                    "Click the **camera icon** on Tchiko's hover bar to enable **Live PipeWire Screen Stream**, "
+                    "or approve the GNOME Screen Share / Screenshot prompt."
+                ),
                 exit_code=1,
             )
 
         base_url = ollama_base_urls()[0].rstrip("/")
         # Pick best available vision model on local Ollama
-        chosen_model = "gemma4:e4b"
+        chosen_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         try:
             with urllib.request.urlopen(f"{base_url}/api/tags", timeout=3) as resp:
                 models = json.loads(resp.read().decode("utf-8")).get("models", [])
@@ -1455,20 +1484,21 @@ class LinuxSystemToolkit:
                     m["name"] for m in models
                     if "vision" in (m.get("capabilities") or [])
                 ]
-                for pref in ("gemma4:e4b", "lfm3-omni:2b", "gemma4:e4b-128k", "llama3.2-vision:11b"):
-                    if pref in vision_names:
-                        chosen_model = pref
-                        break
-                else:
-                    if vision_names:
-                        chosen_model = vision_names[0]
+                if not chosen_model or (vision_names and chosen_model not in vision_names):
+                    for pref in ("lfm3-vl:2b", "lfm3-omni:2b", "gemma4:e4b", "gemma4:e4b-128k", "llama3.2-vision:11b"):
+                        if pref in vision_names:
+                            chosen_model = pref
+                            break
+                    else:
+                        chosen_model = vision_names[0] if vision_names else "lfm3-omni:2b"
         except Exception:
-            pass
+            chosen_model = chosen_model or "lfm3-omni:2b"
 
-        b64_img = base64.b64encode(png).decode("ascii")
+        b64_img = base64.b64encode(img_bytes).decode("ascii")
         payload = {
             "model": chosen_model,
             "stream": False,
+            "keep_alive": "15m",
             "messages": [
                 {
                     "role": "user",

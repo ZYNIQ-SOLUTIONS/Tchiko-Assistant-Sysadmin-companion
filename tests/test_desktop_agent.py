@@ -154,6 +154,7 @@ class TestDesktopVisionAgent(unittest.TestCase):
         }
         with (
             patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Firefox", els)),
+            patch.object(agent.ui_tree, "get_active_window_info", return_value=("firefox", "Mozilla Firefox")),
             patch.object(agent, "_query_vision_step", return_value=burst_reply) as mock_q,
             patch("tchiko.desktop_agent.time.sleep", return_value=None),
         ):
