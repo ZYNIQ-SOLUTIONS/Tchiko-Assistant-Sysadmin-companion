@@ -7,6 +7,9 @@ notifications — strictly enforcing the user's Tchiko Settings permission state
 
 from __future__ import annotations
 
+import ctypes
+from datetime import datetime, timezone
+import getpass
 import hashlib
 import json
 import os
@@ -18,9 +21,57 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from .config_manager import ConfigManager, ollama_base_urls
+from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
+
+AUDIT_LOG_PATH = PROJECT_ROOT / "config" / "audit_log.jsonl"
+
+# Patterns for redacting secrets before tool outputs ever reach the UI, logs, or LLM context.
+SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)((?:api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)\s*[:=]\s*['\"]?)([^\s'\"`#]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
+)
+
+_SENSITIVE_FILENAMES = {
+    ".env", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys",
+}
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub API keys, tokens, passwords, and private keys from tool output."""
+    if not text:
+        return text
+    out = text
+    for pat, repl in SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def is_sensitive_file(path: Path) -> bool:
+    """Return True if `path` is a known credential/secret/SSH config file."""
+    name = path.name.lower()
+    if name in _SENSITIVE_FILENAMES or name.startswith(".env.") or name.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    parts_lower = [p.lower() for p in path.parts]
+    if ".ssh" in parts_lower and name in ("config", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"):
+        return True
+    if "credentials" in name or "secret" in name:
+        return True
+    return False
+
+
+def _set_no_new_privs() -> None:
+    """Linux preexec_fn setting PR_SET_NO_NEW_PRIVS (38) so child processes cannot gain setuid privileges."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(38, 1, 0, 0, 0)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -38,8 +89,111 @@ class ToolResult:
 class LinuxSystemToolkit:
     """Provides full Ubuntu Linux system interaction gated by ConfigManager."""
 
-    def __init__(self, config: ConfigManager) -> None:
+    def __init__(self, config: ConfigManager, audit_log_path: Optional[Path] = None) -> None:
         self.config = config
+        self.audit_log_path = audit_log_path or AUDIT_LOG_PATH
+
+    def _append_audit_entry(
+        self,
+        action: str,
+        target: str,
+        *,
+        exit_code: int = 0,
+        duration_ms: int = 0,
+        ok: bool = True,
+        risk_tier: str = "",
+        sandboxed: bool = False,
+        detail: str = "",
+    ) -> None:
+        """Append a structured audit record to `config/audit_log.jsonl` (0600)."""
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "user": getpass.getuser(),
+            "action": action,
+            "target": redact_secrets(target)[:500],
+            "ok": bool(ok),
+            "exit_code": int(exit_code),
+            "duration_ms": int(duration_ms),
+            "risk_tier": risk_tier,
+            "sandboxed": bool(sandboxed),
+            "detail": redact_secrets(detail)[:300],
+        }
+        try:
+            self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.audit_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            try:
+                os.chmod(self.audit_log_path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            pass
+
+    def get_audit_log(self, limit: int = 25) -> ToolResult:
+        """Return the most recent entries from the append-only audit log."""
+        if not self.audit_log_path.exists():
+            return ToolResult(ok=True, title="Audit Log", output="No audit entries recorded yet.")
+        try:
+            lines = [ln for ln in self.audit_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            recent = lines[-max(1, int(limit)):]
+            rows: List[str] = []
+            for raw in reversed(recent):
+                try:
+                    ev = json.loads(raw)
+                    icon = "✅" if ev.get("ok") else "❌"
+                    ts = str(ev.get("ts", ""))[:19].replace("T", " ")
+                    sb = " [sandbox]" if ev.get("sandboxed") else ""
+                    rows.append(
+                        f"- {icon} `{ts}` **{ev.get('action')}**{sb} (`{ev.get('risk_tier') or 'info'}`, "
+                        f"rc={ev.get('exit_code')}, {ev.get('duration_ms')}ms): `{ev.get('target', '')[:120]}`"
+                    )
+                except Exception:
+                    continue
+            body = "\n".join(rows) if rows else "Audit log is empty."
+            return ToolResult(
+                ok=True,
+                title=f"Audit Log (last {len(rows)} of {len(lines)})",
+                output=f"### 🛡️ Security Audit Log (`{self.audit_log_path.name}`)\n{body}",
+            )
+        except Exception as exc:
+            return ToolResult(ok=False, title="Audit Log Error", output=str(exc))
+
+    def _build_exec_argv(
+        self, command: str, work_dir: str, read_only: bool = False
+    ) -> Tuple[List[str], bool]:
+        """Return (argv, is_sandboxed). Uses bwrap or firejail when terminal_sandbox or read_only is active."""
+        perms = self.config.data.get("permissions", {})
+        want_sandbox = bool(read_only or perms.get("terminal_sandbox", False) or perms.get("tool_execution_policy") == "proceed-in-sandbox")
+        tier, _ = self.config.classify_command(command)
+
+        if want_sandbox and (read_only or tier == "SAFE_READONLY"):
+            bwrap = shutil.which("bwrap")
+            if bwrap:
+                argv = [
+                    bwrap,
+                    "--ro-bind", "/", "/",
+                    "--dev", "/dev",
+                    "--proc", "/proc",
+                    "--tmpfs", "/tmp",
+                    "--chdir", work_dir,
+                    "--unshare-pid",
+                    "--die-with-parent",
+                    "--new-session",
+                    "/bin/bash", "-lc", command,
+                ]
+                return argv, True
+            firejail = shutil.which("firejail")
+            if firejail:
+                argv = [
+                    firejail,
+                    "--quiet",
+                    "--noprofile",
+                    "--read-only=/",
+                    "/bin/bash", "-lc", command,
+                ]
+                return argv, True
+
+        return ["/bin/bash", "-lc", command], False
 
     def run_shell_command(
         self,
@@ -47,11 +201,17 @@ class LinuxSystemToolkit:
         cwd: Optional[str] = None,
         timeout: int = 30,
         bypass_check: bool = False,
+        read_only: bool = False,
+        redact: bool = True,
     ) -> ToolResult:
-        """Execute a bash command on the Ubuntu host if permitted by Tchiko Settings."""
+        """Execute a bash command on the Ubuntu host with policy enforcement, optional sandboxing, secret redaction, and audit logging."""
+        tier, _ = self.config.classify_command(command)
         if not bypass_check:
             allowed, reason = self.config.is_command_allowed(command)
             if not allowed:
+                self._append_audit_entry(
+                    "bash_blocked", command, exit_code=126, ok=False, risk_tier=tier, detail=reason
+                )
                 return ToolResult(
                     ok=False,
                     title="Permission Denied by Tchiko Settings",
@@ -64,14 +224,22 @@ class LinuxSystemToolkit:
         if not os.path.isdir(work_dir):
             work_dir = str(Path.home())
 
+        argv, is_sandboxed = self._build_exec_argv(command, work_dir, read_only=read_only)
+        use_no_new_privs = (
+            platform.system() == "Linux"
+            and tier != "PRIVILEGED_DESTRUCTIVE"
+            and not is_sandboxed
+        )
+
         start_t = time.monotonic()
         try:
             proc = subprocess.run(
-                ["/bin/bash", "-lc", command],
+                argv,
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                preexec_fn=_set_no_new_privs if use_no_new_privs else None,
             )
             elapsed = int((time.monotonic() - start_t) * 1000)
             stdout = (proc.stdout or "").strip()
@@ -81,7 +249,18 @@ class LinuxSystemToolkit:
                 combined = f"{stdout}\n[stderr]\n{stderr}".strip() if stdout else f"[stderr]\n{stderr}"
             if not combined:
                 combined = f"(Command completed successfully with exit code {proc.returncode})"
+            if redact:
+                combined = redact_secrets(combined)
 
+            self._append_audit_entry(
+                "bash",
+                command,
+                exit_code=proc.returncode,
+                duration_ms=elapsed,
+                ok=(proc.returncode == 0),
+                risk_tier=tier,
+                sandboxed=is_sandboxed,
+            )
             return ToolResult(
                 ok=(proc.returncode == 0),
                 title=f"Executed: {command[:60]}",
@@ -92,6 +271,9 @@ class LinuxSystemToolkit:
             )
         except subprocess.TimeoutExpired:
             elapsed = int((time.monotonic() - start_t) * 1000)
+            self._append_audit_entry(
+                "bash_timeout", command, exit_code=124, duration_ms=elapsed, ok=False, risk_tier=tier, sandboxed=is_sandboxed
+            )
             return ToolResult(
                 ok=False,
                 title="Command Timed Out",
@@ -101,10 +283,11 @@ class LinuxSystemToolkit:
                 duration_ms=elapsed,
             )
         except Exception as exc:
+            self._append_audit_entry("bash_error", command, exit_code=1, ok=False, risk_tier=tier, detail=str(exc))
             return ToolResult(
                 ok=False,
                 title="Execution Error",
-                output=str(exc),
+                output=redact_secrets(str(exc)),
                 command=command,
                 exit_code=1,
             )
@@ -294,6 +477,9 @@ class LinuxSystemToolkit:
                 title="Filesystem Access Disabled",
                 output="🔒 Enable 'Filesystem Read/Write' or 'Grant All System Permissions' in Tchiko Settings.",
             )
+        path_ok, path_reason = self.config.is_path_allowed(path_str, write=False)
+        if not path_ok:
+            return ToolResult(ok=False, title="Path Blocked", output=f"🔒 {path_reason}", exit_code=126)
         target = Path(os.path.expanduser(os.path.expandvars(path_str.strip()))).resolve()
         if not target.exists():
             return ToolResult(ok=False, title="File Not Found", output=f"File does not exist: {target}")
@@ -301,12 +487,21 @@ class LinuxSystemToolkit:
             return self.list_directory(str(target))
         try:
             raw = target.read_text(encoding="utf-8", errors="replace")
+            sensitive = is_sensitive_file(target)
+            if sensitive:
+                # Redact secret values and private keys in credential / .env / ~/.ssh files
+                raw = redact_secrets(raw)
+                raw = re.sub(r"(?m)^([A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+)$", r"\1[REDACTED]", raw)
+                raw = re.sub(r"(?im)^(\s*IdentityFile\s+)(.+)$", r"\1[REDACTED_PATH]", raw)
+            else:
+                raw = redact_secrets(raw)
             all_lines = raw.splitlines()
             total = len(all_lines)
             s = max(1, int(start_line))
             e = min(total, max(s, int(end_line)))
             numbered = [f"{idx}: {all_lines[idx - 1][:300]}" for idx in range(s, e + 1)]
-            header = f"📄 {target} (lines {s}-{e} of {total}, {len(raw):,} bytes)"
+            redacted_tag = " [secrets redacted]" if sensitive else ""
+            header = f"📄 {target} (lines {s}-{e} of {total}, {len(raw):,} bytes){redacted_tag}"
             return ToolResult(
                 ok=True,
                 title=f"Viewed: {target.name} (L{s}-L{e})",
@@ -346,12 +541,12 @@ class LinuxSystemToolkit:
                 return ToolResult(
                     ok=True,
                     title=f"Grep: {pattern}",
-                    output="\n".join(snippets[:max_matches]),
+                    output=redact_secrets("\n".join(snippets[:max_matches])),
                 )
         return ToolResult(
             ok=True,
             title=f"Grep: {pattern} in {Path(target).name}",
-            output=res.output[:4000],
+            output=redact_secrets(res.output[:4000]),
         )
 
     def patch_file_content(
@@ -368,6 +563,9 @@ class LinuxSystemToolkit:
                 title="Filesystem Access Disabled",
                 output="🔒 Enable 'Filesystem Read/Write' in Tchiko Settings.",
             )
+        path_ok, path_reason = self.config.is_path_allowed(path_str, write=True)
+        if not path_ok:
+            return ToolResult(ok=False, title="Path Blocked", output=f"🔒 {path_reason}", exit_code=126)
         target = Path(os.path.expanduser(os.path.expandvars(path_str.strip()))).resolve()
         if not target.exists() or not target.is_file():
             return ToolResult(ok=False, title="Patch Failed", output=f"File not found: {target}")
@@ -411,6 +609,9 @@ class LinuxSystemToolkit:
                 title="Filesystem Access Disabled",
                 output="🔒 Enable 'Filesystem Read/Write' in Tchiko Settings.",
             )
+        path_ok, path_reason = self.config.is_path_allowed(path_str, write=True)
+        if not path_ok:
+            return ToolResult(ok=False, title="Path Blocked", output=f"🔒 {path_reason}", exit_code=126)
         target = Path(os.path.expanduser(os.path.expandvars(path_str.strip()))).resolve()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -835,6 +1036,13 @@ class LinuxSystemToolkit:
             }
         )
         self._save_ledger(entries)
+        self._append_audit_entry(
+            f"file_{operation}",
+            str(target),
+            ok=True,
+            risk_tier="MUTATING_LOCAL",
+            detail=f"tx={tx_id}",
+        )
         return tx_id
 
     def list_transactions(self, limit: int = 10) -> ToolResult:
@@ -1058,6 +1266,188 @@ class LinuxSystemToolkit:
             ),
             command="git status -sb",
         )
+
+    # ── P1: Kubernetes Diagnostics ───────────────────────────────────────────
+    def diagnose_kubernetes(self, namespace: str = "") -> ToolResult:
+        """Inspect Kubernetes cluster health: context, nodes, pods, warning events, quotas, and CRDs."""
+        if not self.config.can_execute_capability("bash_execution"):
+            return ToolResult(
+                ok=False,
+                title="Kubernetes Audit Blocked",
+                output="Permission denied: `bash_execution` is disabled in Tchiko Settings.",
+                exit_code=126,
+            )
+        if not shutil.which("kubectl"):
+            return ToolResult(
+                ok=False,
+                title="kubectl Not Installed",
+                output="`kubectl` is not installed or not on PATH. Install kubectl and configure `~/.kube/config`.",
+                exit_code=127,
+            )
+
+        ns = re.sub(r"[^a-zA-Z0-9._-]", "", namespace.strip())
+        ns_flag = f"-n {shlex.quote(ns)}" if ns else "-A"
+        ctx = self.run_shell_command("kubectl config current-context 2>&1", timeout=6, read_only=True)
+        nodes = self.run_shell_command("kubectl get nodes -o wide 2>&1 | head -n 30", timeout=10, read_only=True)
+        pods = self.run_shell_command(f"kubectl get pods {ns_flag} -o wide 2>&1 | head -n 45", timeout=10, read_only=True)
+        events = self.run_shell_command(
+            f"kubectl get events {ns_flag} --field-selector type!=Normal --sort-by='.lastTimestamp' 2>&1 | tail -n 20",
+            timeout=10,
+            read_only=True,
+        )
+        quotas = self.run_shell_command(f"kubectl get resourcequota {ns_flag} 2>&1 | head -n 20", timeout=8, read_only=True)
+        crds = self.run_shell_command("kubectl get crd --no-headers 2>&1 | wc -l", timeout=8, read_only=True)
+
+        return ToolResult(
+            ok=True,
+            title=f"Kubernetes Diagnostics ({ns or 'all namespaces'})",
+            output=(
+                f"### ☸️ Kubernetes Cluster Audit (`{ctx.output.strip()}`)\n"
+                f"**Nodes:**\n```text\n{nodes.output}\n```\n\n"
+                f"**Pods ({ns or 'all namespaces'}):**\n```text\n{pods.output}\n```\n\n"
+                f"**Recent Warning Events:**\n```text\n{events.output}\n```\n\n"
+                f"**Resource Quotas:**\n```text\n{quotas.output}\n```\n\n"
+                f"**Installed CRDs:** `{crds.output.strip()}`"
+            ),
+            command=f"kubectl get pods {ns_flag}",
+        )
+
+    # ── P1: Log Rotation & Journald Management ───────────────────────────────
+    def audit_log_sizes(self) -> ToolResult:
+        """Audit `/var/log` disk usage and systemd journald size to prevent disk exhaustion."""
+        j_usage = (
+            self.run_shell_command("journalctl --disk-usage 2>&1", timeout=8, read_only=True).output
+            if shutil.which("journalctl")
+            else "journalctl not available"
+        )
+        var_log = self.run_shell_command(
+            "du -sh /var/log/* 2>/dev/null | sort -hr | head -n 15", timeout=10, read_only=True
+        ).output
+        return ToolResult(
+            ok=True,
+            title="Log & Journald Disk Audit",
+            output=(
+                "### 📜 Log & Journald Size Audit\n"
+                f"**Systemd Journal:** `{j_usage.strip()}`\n\n"
+                f"**Largest entries in `/var/log`:**\n```text\n{var_log}\n```"
+            ),
+            command="journalctl --disk-usage",
+        )
+
+    def vacuum_journald(
+        self, max_size: str = "500M", max_age: str = "", dry_run: bool = True
+    ) -> ToolResult:
+        """Reclaim systemd journald disk space via `--vacuum-size` or `--vacuum-time`."""
+        if not shutil.which("journalctl"):
+            return ToolResult(ok=False, title="journalctl Not Found", output="systemd journalctl is not available.", exit_code=127)
+        if not self.config.can_execute_capability("process_management"):
+            return ToolResult(ok=False, title="Permission Denied", output="🔒 Enable 'Process Management' in Tchiko Settings.", exit_code=126)
+
+        safe_size = re.sub(r"[^0-9A-Za-z.]", "", max_size.strip()) or "500M"
+        safe_age = re.sub(r"[^0-9A-Za-z.]", "", max_age.strip())
+        flag = f"--vacuum-time={safe_age}" if safe_age else f"--vacuum-size={safe_size}"
+        if dry_run:
+            usage = self.run_shell_command("journalctl --disk-usage 2>&1", timeout=6, read_only=True).output
+            return ToolResult(
+                ok=True,
+                title="Journald Vacuum (Dry Run)",
+                output=f"**Current usage:** `{usage.strip()}`\n**Dry-run command:** `journalctl {flag}`\nRun with `dry_run=False` to reclaim space.",
+                command=f"journalctl {flag}",
+            )
+        return self.run_shell_command(f"journalctl {flag}", timeout=20)
+
+    def rotate_logs(self, config_path: str = "/etc/logrotate.conf", dry_run: bool = True) -> ToolResult:
+        """Run logrotate in debug (dry-run) or force mode."""
+        if not shutil.which("logrotate"):
+            return ToolResult(ok=False, title="logrotate Not Found", output="`logrotate` is not installed.", exit_code=127)
+        if not self.config.can_execute_capability("process_management"):
+            return ToolResult(ok=False, title="Permission Denied", output="🔒 Enable 'Process Management' in Tchiko Settings.", exit_code=126)
+        cfg = shlex.quote(config_path.strip() or "/etc/logrotate.conf")
+        flag = "-d" if dry_run else "-f"
+        return self.run_shell_command(f"logrotate {flag} {cfg} 2>&1 | tail -n 60", timeout=20, read_only=dry_run)
+
+    @property
+    def packages(self) -> "PackageManager":
+        """Unified cross-distro package manager abstraction (`apt`/`dnf`/`pacman`/`apk`)."""
+        return PackageManager(self)
+
+
+class PackageManager:
+    """Unified cross-distro package manager (apt, dnf, pacman, apk) with dry-run support."""
+
+    def __init__(self, toolkit: LinuxSystemToolkit) -> None:
+        self.toolkit = toolkit
+        self.backend = self.detect_backend()
+
+    @staticmethod
+    def detect_backend() -> str:
+        for mgr in ("apt-get", "dnf", "pacman", "apk"):
+            if shutil.which(mgr):
+                return "apt" if mgr == "apt-get" else mgr
+        return "unknown"
+
+    @staticmethod
+    def _clean_pkg(name: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9.+:@/_-]", "", name.strip())
+
+    def search(self, query: str) -> ToolResult:
+        q = shlex.quote(self._clean_pkg(query))
+        cmds = {
+            "apt": f"apt-cache search {q} | head -n 25",
+            "dnf": f"dnf search -q {q} | head -n 25",
+            "pacman": f"pacman -Ss {q} | head -n 30",
+            "apk": f"apk search {q} | head -n 25",
+        }
+        cmd = cmds.get(self.backend)
+        if not cmd:
+            return ToolResult(ok=False, title="Unknown Package Manager", output="No supported package manager (apt/dnf/pacman/apk) detected.", exit_code=127)
+        return self.toolkit.run_shell_command(cmd, timeout=20, read_only=True)
+
+    def install(self, package: str, dry_run: bool = True) -> ToolResult:
+        if not self.toolkit.config.can_execute_capability("package_management"):
+            return ToolResult(ok=False, title="Package Management Disabled", output="🔒 Enable 'Package Management' in Tchiko Settings.", exit_code=126)
+        pkg = shlex.quote(self._clean_pkg(package))
+        if not pkg or pkg == "''":
+            return ToolResult(ok=False, title="Invalid Package Name", output="Provide a valid package name.")
+        cmds = {
+            "apt": f"apt-get install {'-s' if dry_run else '-y'} {pkg}",
+            "dnf": f"dnf install {'--assumeno' if dry_run else '-y'} {pkg}",
+            "pacman": f"pacman -S {'--print' if dry_run else '--noconfirm'} {pkg}",
+            "apk": f"apk add {'--simulate' if dry_run else ''} {pkg}",
+        }
+        cmd = cmds.get(self.backend)
+        if not cmd:
+            return ToolResult(ok=False, title="Unknown Package Manager", output="No supported package manager detected.", exit_code=127)
+        return self.toolkit.run_shell_command(cmd, timeout=60, read_only=dry_run)
+
+    def remove(self, package: str, dry_run: bool = True) -> ToolResult:
+        if not self.toolkit.config.can_execute_capability("package_management"):
+            return ToolResult(ok=False, title="Package Management Disabled", output="🔒 Enable 'Package Management' in Tchiko Settings.", exit_code=126)
+        pkg = shlex.quote(self._clean_pkg(package))
+        cmds = {
+            "apt": f"apt-get remove {'-s' if dry_run else '-y'} {pkg}",
+            "dnf": f"dnf remove {'--assumeno' if dry_run else '-y'} {pkg}",
+            "pacman": f"pacman -R {'--print' if dry_run else '--noconfirm'} {pkg}",
+            "apk": f"apk del {'--simulate' if dry_run else ''} {pkg}",
+        }
+        cmd = cmds.get(self.backend)
+        if not cmd:
+            return ToolResult(ok=False, title="Unknown Package Manager", output="No supported package manager detected.", exit_code=127)
+        return self.toolkit.run_shell_command(cmd, timeout=60, read_only=dry_run)
+
+    def update(self, dry_run: bool = True) -> ToolResult:
+        if not self.toolkit.config.can_execute_capability("package_management"):
+            return ToolResult(ok=False, title="Package Management Disabled", output="🔒 Enable 'Package Management' in Tchiko Settings.", exit_code=126)
+        cmds = {
+            "apt": "apt list --upgradable 2>/dev/null | head -n 40" if dry_run else "apt-get update && apt-get upgrade -y",
+            "dnf": "dnf check-update 2>&1 | head -n 40" if dry_run else "dnf upgrade -y",
+            "pacman": "pacman -Qu 2>&1 | head -n 40" if dry_run else "pacman -Syu --noconfirm",
+            "apk": "apk version -l '<' 2>&1 | head -n 40" if dry_run else "apk upgrade",
+        }
+        cmd = cmds.get(self.backend)
+        if not cmd:
+            return ToolResult(ok=False, title="Unknown Package Manager", output="No supported package manager detected.", exit_code=127)
+        return self.toolkit.run_shell_command(cmd, timeout=90, read_only=dry_run)
 
 
 

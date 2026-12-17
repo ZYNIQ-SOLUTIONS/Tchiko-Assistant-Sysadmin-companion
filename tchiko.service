@@ -1,0 +1,16 @@
+[Unit]
+Description=Tchiko Assistant — Floating Linux Sysadmin Companion
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/Tchiko-Assistant-Sysadmin-companion
+ExecStart=%h/Desktop/Tchiko-Assistant-Sysadmin-companion/run_tchiko.sh
+Restart=on-failure
+RestartSec=4
+Environment=PYTHONUNBUFFERED=1
+Environment=GDK_BACKEND=x11,wayland
+
+[Install]
+WantedBy=graphical-session.target

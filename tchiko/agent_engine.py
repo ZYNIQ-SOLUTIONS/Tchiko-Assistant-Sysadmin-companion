@@ -1815,6 +1815,44 @@ class TchikoAgentEngine:
         ):
             actions.append({"tool": "git", "path": (m.group(1) or ".").strip()})
 
+        # 11b. <k8s namespace="..." />
+        for m in re.finditer(
+            r'<k8s(?:\s+namespace=["\']([^"\']*)["\'])?\s*/?>',
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            actions.append({"tool": "k8s", "namespace": (m.group(1) or "").strip()})
+
+        # 11c. <logs action="audit|vacuum|rotate" max_size="500M" dry_run="true" />
+        for m in re.finditer(
+            r'<logs(?:\s+action=["\']([^"\']*)["\'])?(?:\s+max_size=["\']([^"\']*)["\'])?(?:\s+dry_run=["\']([^"\']*)["\'])?\s*/?>',
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            actions.append(
+                {
+                    "tool": "logs",
+                    "action": (m.group(1) or "audit").strip().lower(),
+                    "max_size": (m.group(2) or "500M").strip(),
+                    "dry_run": (m.group(3) or "true").strip().lower() != "false",
+                }
+            )
+
+        # 11d. <pkg action="search|install|remove|update" name="..." dry_run="true" />
+        for m in re.finditer(
+            r'<pkg\s+action=["\']([^"\']+)["\'](?:\s+name=["\']([^"\']*)["\'])?(?:\s+dry_run=["\']([^"\']*)["\'])?\s*/?>',
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            actions.append(
+                {
+                    "tool": "pkg",
+                    "action": m.group(1).strip().lower(),
+                    "name": (m.group(2) or "").strip(),
+                    "dry_run": (m.group(3) or "true").strip().lower() != "false",
+                }
+            )
+
         # 12. <experience name="slug" params='{"k":"v"}' /> or <experience name="slug">{...}</experience>
         for m in re.finditer(
             r'<experience\s+name=["\']([^"\']+)["\'](?:\s+params=(?:"([^"]*)"|\'([^\']*)\'))?\s*(?:/>|>(.*?)</experience>)',
@@ -1980,6 +2018,33 @@ class TchikoAgentEngine:
                 path = self._resolve_user_path(act["path"])
                 on_tool_call("inspect_git_repo", f"{{'path': {path!r}}}")
                 return tk, await asyncio.to_thread(self.toolkit.inspect_git_repo, path)
+            if tk == "k8s":
+                ns = act.get("namespace", "")
+                on_tool_call("diagnose_kubernetes", f"{{'namespace': {ns!r}}}")
+                return tk, await asyncio.to_thread(self.toolkit.diagnose_kubernetes, ns)
+            if tk == "logs":
+                sub_act = act.get("action", "audit")
+                on_tool_call("manage_logs", f"{{'action': {sub_act!r}}}")
+                if sub_act == "vacuum":
+                    return tk, await asyncio.to_thread(
+                        self.toolkit.vacuum_journald, act.get("max_size", "500M"), "", bool(act.get("dry_run", True))
+                    )
+                if sub_act == "rotate":
+                    return tk, await asyncio.to_thread(self.toolkit.rotate_logs, "/etc/logrotate.conf", bool(act.get("dry_run", True)))
+                return tk, await asyncio.to_thread(self.toolkit.audit_log_sizes)
+            if tk == "pkg":
+                sub_act = act.get("action", "search")
+                pkg_name = act.get("name", "")
+                dry = bool(act.get("dry_run", True))
+                on_tool_call("package_manager", f"{{'action': {sub_act!r}, 'name': {pkg_name!r}, 'dry_run': {dry}}}")
+                pm = self.toolkit.packages
+                if sub_act == "install":
+                    return tk, await asyncio.to_thread(pm.install, pkg_name, dry)
+                if sub_act == "remove":
+                    return tk, await asyncio.to_thread(pm.remove, pkg_name, dry)
+                if sub_act == "update":
+                    return tk, await asyncio.to_thread(pm.update, dry)
+                return tk, await asyncio.to_thread(pm.search, pkg_name)
             if tk == "experience":
                 exp_slug = act["name"]
                 exp_params = act.get("params") or {}
@@ -2127,15 +2192,87 @@ class TchikoAgentEngine:
         return True
 
     @staticmethod
-    def _call_gemini_rest(api_key: str, sys_prompt: str, messages: List[Dict[str, str]]) -> Optional[str]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-        payload = {
+    def _native_tool_declarations() -> List[Dict[str, Any]]:
+        """OpenAI/Ollama & Gemini compatible native function-calling tool schemas."""
+        return [
+            {
+                "name": "bash",
+                "description": "Execute a Linux bash command on the host machine.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string", "description": "Shell command to run"}},
+                    "required": ["command"],
+                },
+            },
+            {
+                "name": "view_file",
+                "description": "Read a slice of a file with line numbers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start": {"type": "integer"},
+                        "end": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+            },
+            {
+                "name": "grep",
+                "description": "Search files for a text pattern.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                    "required": ["pattern"],
+                },
+            },
+            {
+                "name": "diagnose_kubernetes",
+                "description": "Inspect Kubernetes nodes, pods, warning events, quotas, and CRDs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"namespace": {"type": "string"}},
+                },
+            },
+        ]
+
+    @staticmethod
+    def _native_call_to_tag(name: str, args: Dict[str, Any]) -> str:
+        """Convert a native Gemini/Ollama functionCall object into Tchiko's canonical ReAct tag."""
+        n = str(name or "").strip().lower()
+        if n == "bash" and args.get("command"):
+            return f"<bash>{args['command']}</bash>"
+        if n == "view_file" and args.get("path"):
+            s = int(args.get("start", 1) or 1)
+            e = int(args.get("end", 120) or 120)
+            return f'<view_file path="{args["path"]}" start="{s}" end="{e}" />'
+        if n == "grep" and args.get("pattern"):
+            p = args.get("path", ".")
+            return f'<grep pattern="{args["pattern"]}" path="{p}" />'
+        if n in ("diagnose_kubernetes", "k8s"):
+            ns = args.get("namespace", "")
+            return f'<k8s namespace="{ns}" />'
+        return ""
+
+    @classmethod
+    def _call_gemini_rest(
+        cls,
+        api_key: str,
+        sys_prompt: str,
+        messages: List[Dict[str, str]],
+        use_native_tools: bool = True,
+    ) -> Optional[str]:
+        """Call Gemini REST `streamGenerateContent` with native function calling support."""
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key={api_key}"
+        payload: Dict[str, Any] = {
             "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": [
                 {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
                 for m in messages
             ],
         }
+        if use_native_tools:
+            payload["tools"] = [{"functionDeclarations": cls._native_tool_declarations()}]
         try:
             req = urllib.request.Request(
                 url,
@@ -2143,9 +2280,29 @@ class TchikoAgentEngine:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            out_parts: List[str] = []
             with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["candidates"][0]["content"]["parts"][0]["text"]
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    chunk_str = line[5:].strip()
+                    if not chunk_str or chunk_str == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(chunk_str)
+                    except Exception:
+                        continue
+                    for cand in chunk.get("candidates", []):
+                        for part in cand.get("content", {}).get("parts", []):
+                            if "text" in part and part["text"]:
+                                out_parts.append(part["text"])
+                            elif "functionCall" in part:
+                                fc = part["functionCall"]
+                                tag = cls._native_call_to_tag(fc.get("name", ""), fc.get("args") or {})
+                                if tag:
+                                    out_parts.append("\n" + tag + "\n")
+            return "".join(out_parts) or None
         except Exception:
             return None
 
@@ -2184,21 +2341,28 @@ class TchikoAgentEngine:
             return str(best["name"])
         return str(min(chat, key=lambda m: int(m.get("size", 0) or 0))["name"])
 
-    @staticmethod
+    @classmethod
     def _call_local_ollama(
+        cls,
         base_url: str,
         model_name: str,
         sys_prompt: str,
         messages: List[Dict[str, str]],
         on_chunk: Optional[Callable[[str], None]] = None,
+        use_native_tools: bool = False,
     ) -> Optional[str]:
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model_name,
             "stream": True,
             # Ollama's default context window silently truncates the briefing plus tool results.
             "options": {"num_ctx": 16384},
             "messages": [{"role": "system", "content": sys_prompt}] + messages,
         }
+        if use_native_tools:
+            payload["tools"] = [
+                {"type": "function", "function": decl}
+                for decl in cls._native_tool_declarations()
+            ]
         try:
             req = urllib.request.Request(
                 f"{base_url}/api/chat",
@@ -2217,11 +2381,23 @@ class TchikoAgentEngine:
                         c_data = json.loads(line)
                     except Exception:
                         continue
-                    delta = c_data.get("message", {}).get("content", "")
+                    msg = c_data.get("message", {}) or {}
+                    delta = msg.get("content", "")
                     if delta:
                         chunks.append(delta)
                         if on_chunk is not None:
                             on_chunk(delta)
+                    for tc in msg.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        args = fn.get("arguments") or {}
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {}
+                        tag = cls._native_call_to_tag(fn.get("name", ""), args)
+                        if tag:
+                            chunks.append("\n" + tag + "\n")
                     if c_data.get("done"):
                         break
             return "".join(chunks) or None
@@ -2267,6 +2443,10 @@ class TchikoAgentEngine:
                 "  - `/gpu` — Check NVIDIA/AMD GPU VRAM & local Ollama/vLLM servers\n"
                 "  - `/tls <host>` — Audit DNS resolution & TLS certificate expiry\n"
                 "  - `/git [path]` — Inspect Git branch, status, commits & remotes\n"
+                "  - `/k8s [namespace]` — Inspect Kubernetes nodes, pods, events, quotas & CRDs\n"
+                "  - `/logs [audit|vacuum|rotate]` — Audit `/var/log` & journald sizes or vacuum/rotate\n"
+                "  - `/pkg <search|install|remove|update> [name]` — Cross-distro package manager (dry-run by default)\n"
+                "  - `/audit-log [limit]` — View append-only security audit log of shell & file actions\n"
                 "  - `/skills [name]` — List or inspect loaded `skills/*.md` runbooks\n"
                 "  - `/undo` / `/rollback [id|list]` — Roll back file patches or writes\n"
                 "  - `/memory` — Inspect or clear Tchiko's persistent memory & notes\n"
@@ -2296,6 +2476,70 @@ class TchikoAgentEngine:
             out = self.experiences.format_experiences_index()
             await self._stream_markdown(out, on_token)
             on_state_change("idle")
+            on_complete(out)
+            return True
+
+        if lower == "/audit-log" or lower.startswith("/audit-log "):
+            lim_str = prompt.strip()[len("/audit-log"):].strip()
+            limit = int(lim_str) if lim_str.isdigit() else 25
+            res = self.toolkit.get_audit_log(limit=limit)
+            await self._stream_markdown(res.output, on_token)
+            on_state_change("idle")
+            on_complete(res.output)
+            return True
+
+        if lower == "/k8s" or lower.startswith("/k8s "):
+            ns = prompt.strip()[4:].strip()
+            on_thought(f"Auditing Kubernetes cluster ({ns or 'all namespaces'})...")
+            on_state_change("executing")
+            on_tool_call("diagnose_kubernetes", f"{{'namespace': {ns!r}}}")
+            res = await asyncio.to_thread(self.toolkit.diagnose_kubernetes, ns)
+            await self._stream_markdown(res.output, on_token)
+            on_state_change("happy" if res.ok else "alert")
+            on_complete(res.output)
+            return True
+
+        if lower == "/logs" or lower.startswith("/logs "):
+            arg = prompt.strip()[5:].strip().lower()
+            on_state_change("executing")
+            if arg.startswith("vacuum"):
+                parts = arg.split()
+                size = parts[1] if len(parts) > 1 and parts[1] != "--apply" else "500M"
+                dry = "--apply" not in parts
+                on_tool_call("vacuum_journald", f"{{'max_size': {size!r}, 'dry_run': {dry}}}")
+                res = await asyncio.to_thread(self.toolkit.vacuum_journald, size, "", dry)
+            elif arg.startswith("rotate"):
+                dry = "--apply" not in arg
+                on_tool_call("rotate_logs", f"{{'dry_run': {dry}}}")
+                res = await asyncio.to_thread(self.toolkit.rotate_logs, "/etc/logrotate.conf", dry)
+            else:
+                on_tool_call("audit_log_sizes", "{}")
+                res = await asyncio.to_thread(self.toolkit.audit_log_sizes)
+            await self._stream_markdown(res.output, on_token)
+            on_state_change("happy" if res.ok else "alert")
+            on_complete(res.output)
+            return True
+
+        if lower.startswith("/pkg "):
+            parts = prompt.strip()[5:].strip().split()
+            sub = parts[0].lower() if parts else "search"
+            dry = "--apply" not in parts
+            clean_args = [p for p in parts[1:] if p != "--apply"]
+            pkg_name = clean_args[0] if clean_args else ""
+            pm = self.toolkit.packages
+            on_state_change("executing")
+            on_tool_call("package_manager", f"{{'backend': {pm.backend!r}, 'action': {sub!r}, 'pkg': {pkg_name!r}, 'dry_run': {dry}}}")
+            if sub == "install":
+                res = await asyncio.to_thread(pm.install, pkg_name, dry)
+            elif sub == "remove":
+                res = await asyncio.to_thread(pm.remove, pkg_name, dry)
+            elif sub == "update":
+                res = await asyncio.to_thread(pm.update, dry)
+            else:
+                res = await asyncio.to_thread(pm.search, pkg_name)
+            out = f"### 📦 Package Manager (`{pm.backend}`)\n```text\n{res.output}\n```"
+            await self._stream_markdown(out, on_token)
+            on_state_change("happy" if res.ok else "alert")
             on_complete(out)
             return True
 

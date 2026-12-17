@@ -281,6 +281,12 @@ class RemoteControlService:
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(self._disconnect_active_async(reason), loop)
 
+    def revoke_pairing_session(self) -> None:
+        """Immediately invalidate any active one-time pairing sigil without unpairing an existing device."""
+        with self._lock:
+            self._pairing = None
+        self._emit_status()
+
     def revoke_pairing(self) -> None:
         """Revoke the paired device credential and terminate any active remote connection."""
         with self._lock:
@@ -362,13 +368,44 @@ class RemoteControlService:
             return
         asyncio.run_coroutine_threadsafe(self._send_encrypted(active, message), loop)
 
-    # ── Rate limiting ────────────────────────────────────────────────────────
+    # ── Rate limiting & device fingerprinting ────────────────────────────────
+    @staticmethod
+    def compute_device_fingerprint(device_name: str, peer_pubkey_hex: str) -> str:
+        """Compute a stable 16-char hex device fingerprint from device name + public key."""
+        import hashlib
+
+        raw = f"{device_name.strip().lower()}::{peer_pubkey_hex.strip().lower()}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
     def _is_rate_limited(self, ip: str) -> bool:
         now = time.monotonic()
         with self._lock:
             times = [t for t in self._auth_failures.get(ip, []) if now - t < RATE_WINDOW_SEC]
             self._auth_failures[ip] = times
             return len(times) >= RATE_MAX_FAILURES
+
+    def _is_pairing_rate_limited(self, ip: str, max_attempts: int = 6) -> bool:
+        """Dedicated tighter per-IP rate limit for pairing handshakes (default 6 / 60s)."""
+        now = time.monotonic()
+        with self._lock:
+            attempts = getattr(self, "_pairing_attempts", None)
+            if attempts is None:
+                attempts = {}
+                self._pairing_attempts = attempts
+            times = [t for t in attempts.get(ip, []) if now - t < RATE_WINDOW_SEC]
+            attempts[ip] = times
+            return len(times) >= max_attempts
+
+    def _record_pairing_attempt(self, ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            attempts = getattr(self, "_pairing_attempts", None)
+            if attempts is None:
+                attempts = {}
+                self._pairing_attempts = attempts
+            times = [t for t in attempts.get(ip, []) if now - t < RATE_WINDOW_SEC]
+            times.append(now)
+            attempts[ip] = times
 
     def _record_failure(self, ip: str) -> None:
         now = time.monotonic()

@@ -89,13 +89,49 @@ def _explicit_sans() -> List[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def ensure_tls_cert(cert_dir: Path, extra_ips: Optional[List[str]] = None) -> Tuple[Path, Path]:
-    """Ensure a valid local self-signed TLS certificate exists for localhost + LAN IPs.
+def provision_acme_cert(domain: str, email: str, mode: str = "standalone") -> Tuple[bool, str]:
+    """Provision or renew a Let's Encrypt TLS certificate via `certbot` if installed."""
+    import shutil
 
-    When `TCHIKO_RC_SANS` is set (e.g. by the container entrypoint from the public URL), those
-    names replace the auto-detected interface IPs, so the certificate matches the address
-    clients actually use and is not reissued when a container's bridge IP changes.
+    if not shutil.which("certbot"):
+        return False, "certbot is not installed. Install it via your package manager (e.g. `sudo apt install certbot`)."
+    clean_domain = "".join(c for c in domain.strip() if c.isalnum() or c in ".-")
+    if not clean_domain:
+        return False, "Provide a valid domain name."
+    cmd = [
+        "certbot",
+        "certonly",
+        "--non-interactive",
+        "--agree-tos",
+        "--email",
+        email.strip(),
+        f"--{mode}",
+        "-d",
+        clean_domain,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or "certbot failed").strip()
+    live_dir = Path("/etc/letsencrypt/live") / clean_domain
+    return True, f"Certificate ready: {live_dir / 'fullchain.pem'} & {live_dir / 'privkey.pem'}"
+
+
+def ensure_tls_cert(
+    cert_dir: Path,
+    extra_ips: Optional[List[str]] = None,
+    custom_cert: Optional[Path] = None,
+    custom_key: Optional[Path] = None,
+) -> Tuple[Path, Path]:
+    """Ensure a valid TLS certificate exists (custom/ACME PEM if configured, else local self-signed).
+
+    Supports custom or Let's Encrypt certificates via `custom_cert`/`custom_key` or the
+    `TCHIKO_RC_TLS_CERT` and `TCHIKO_RC_TLS_KEY` environment variables.
     """
+    env_cert = custom_cert or (Path(os.environ["TCHIKO_RC_TLS_CERT"]) if os.environ.get("TCHIKO_RC_TLS_CERT") else None)
+    env_key = custom_key or (Path(os.environ["TCHIKO_RC_TLS_KEY"]) if os.environ.get("TCHIKO_RC_TLS_KEY") else None)
+    if env_cert and env_key and env_cert.exists() and env_key.exists():
+        return env_cert, env_key
+
     cert_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(cert_dir, 0o700)

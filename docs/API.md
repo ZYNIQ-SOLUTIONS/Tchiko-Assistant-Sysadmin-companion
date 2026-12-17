@@ -1,0 +1,23 @@
+# Tchiko Assistant — Python API Reference
+
+## `tchiko.config_manager`
+- `ConfigManager(config_path=CONFIG_PATH)`: Thread-safe loader/saver with atomic replacement, schema validation (`validate_config()`), and version migration (`migrate_config()`).
+- `ConfigManager.classify_command(command) -> (tier, reason)`: Classifies shell commands into `SAFE_READONLY`, `MUTATING_LOCAL`, or `PRIVILEGED_DESTRUCTIVE`.
+- `ConfigManager.is_command_allowed(command) -> (allowed, reason)`: Enforces hardcoded catastrophic regex guards, regex/normalized denylist, allowlist, strict read-only mode, and capability toggles.
+- `ConfigManager.is_path_allowed(path_str, write=False) -> (allowed, reason)`: Prevents path traversal outside workspace when `non_workspace_file_access == "deny"`, blocks writes to protected system paths, and enforces read-only mode.
+
+## `tchiko.system_tools`
+- `redact_secrets(text) -> str`: Redacts API keys, bearer tokens, private key PEM blocks, passwords, and basic-auth URL credentials.
+- `LinuxSystemToolkit(config, audit_log_path=None)`:
+  - `run_shell_command(command, cwd=None, timeout=30, bypass_check=False, read_only=False, redact=True)` — Executes shell commands with optional `bwrap`/`firejail` sandboxing, Linux `PR_SET_NO_NEW_PRIVS`, secret redaction, and append-only audit logging (`config/audit_log.jsonl`).
+  - `get_audit_log(limit=25)` — Returns formatted recent audit log entries.
+  - `diagnose_kubernetes(namespace="")` — Audits cluster context, nodes, pods, warning events, quotas, and CRDs.
+  - `audit_log_sizes()`, `vacuum_journald(max_size="500M", max_age="", dry_run=True)`, `rotate_logs(config_path="/etc/logrotate.conf", dry_run=True)` — Log & journald disk hygiene.
+  - `packages -> PackageManager` — Unified cross-distro package manager (`apt`, `dnf`, `pacman`, `apk`) with `search()`, `install(dry_run=True)`, `remove(dry_run=True)`, and `update(dry_run=True)`.
+
+## `tchiko.watchdog`
+- `SystemWatchdog(toolkit, on_anomaly, ...)`: Periodic + real-time `journalctl -f -p err..emerg -o json` anomaly detector monitoring RAM, disk, inodes, defunct/zombie processes, failed systemd units, and optional TLS expiry.
+
+## `tchiko.remote.server` & `tchiko.remote.service`
+- `ensure_tls_cert(cert_dir, extra_ips=None, custom_cert=None, custom_key=None)` & `provision_acme_cert(domain, email)` — Custom/Let's Encrypt and self-signed TLS management.
+- `RemoteControlService.revoke_pairing_session()` & `compute_device_fingerprint(device_name, peer_pubkey_hex)` — Session revocation, device fingerprinting, and per-IP pairing rate limiting.

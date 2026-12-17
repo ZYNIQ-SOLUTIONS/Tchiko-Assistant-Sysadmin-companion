@@ -8,12 +8,30 @@ preferences stay in sync across all windows.
 from __future__ import annotations
 
 import copy
+import getpass
 import json
+import logging
 import os
 import re
 import shlex
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_log = logging.getLogger("tchiko.config")
+
+# Regex patterns that are ALWAYS blocked regardless of allowlist to prevent catastrophic host damage.
+HARDCODED_DANGEROUS_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (r"(?:^|[;&|\s])rm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(?:--no-preserve-root\s+)?/\s*(?:$|[;&|])", "Recursive deletion of root filesystem"),
+    (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "Shell fork bomb"),
+    (r"\bdd\b[^;&|]*\bof=/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z])\b", "Raw block-device overwrite via dd"),
+    (r"(?:^|[;&|\s])mkfs(?:\.[a-z0-9]+)?\s+/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z])", "Filesystem format on raw block device"),
+    (r">\s*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z])\b", "Direct write redirection to block device"),
+    (r"\bchmod\s+(?:-R\s+)?0?777\s+/\s*(?:$|[;&|])", "Recursive world-writable root chmod"),
+)
+
+VALID_TOOL_POLICIES = ("always-proceed", "request-review", "proceed-in-sandbox", "strict")
+VALID_ACCESS_POLICIES = ("allow", "ask", "deny")
+CURRENT_CONFIG_VERSION = "2.0.0"
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -118,6 +136,15 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "max_loop_steps": 14,
         "auto_rollback_on_failure": False,
     },
+    "voice": {
+        "enabled": False,
+        "model": "lfm3-audio:2b",
+        "voice": "female-american-english",
+        "speak_acknowledgements": True,
+        "speak_progress": True,
+        "speak_completions": True,
+        "vad_sensitivity": 1.0,
+    },
 }
 
 
@@ -131,17 +158,80 @@ class ConfigManager:
         self.load()
 
     def load(self) -> Dict[str, Any]:
-        """Load configuration from disk, merging missing keys with defaults."""
+        """Load configuration from disk, merging missing keys with defaults and migrating versions."""
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         if self.config_path.exists():
             try:
                 loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("settings.json root must be a JSON object")
                 self._deep_merge(self.data, loaded)
-            except Exception:
-                pass
+                self.migrate_config()
+            except Exception as exc:
+                # Never silently fall back to permissive defaults on a corrupted/truncated config!
+                _log.warning("Failed to parse %s (%s); falling back to safe supervised defaults.", self.config_path, exc)
+                self.data = copy.deepcopy(DEFAULT_SETTINGS)
+                self.data["permissions"]["approve_all_system_permissions"] = False
+                self.data["permissions"]["tool_execution_policy"] = "request-review"
+                self.data["permissions"]["terminal_sandbox"] = True
         else:
             self.save(notify=False)
         return self.data
+
+    def migrate_config(self) -> bool:
+        """Upgrade older config schemas to CURRENT_CONFIG_VERSION. Returns True if modified."""
+        changed = False
+        ver = str(self.data.get("version") or "1.0.0")
+        if ver != CURRENT_CONFIG_VERSION:
+            self.data["version"] = CURRENT_CONFIG_VERSION
+            changed = True
+        # Ensure newly added nested keys exist
+        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice"):
+            if not isinstance(self.data.get(section), dict):
+                self.data[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
+                changed = True
+        return changed
+
+    def validate_config(self) -> List[str]:
+        """Validate settings schema and return a list of human-readable error strings (empty = valid)."""
+        errors: List[str] = []
+        if not isinstance(self.data, dict):
+            return ["Root configuration must be a JSON object."]
+
+        perms = self.data.get("permissions")
+        if not isinstance(perms, dict):
+            errors.append("Missing or invalid 'permissions' object.")
+        else:
+            pol = perms.get("tool_execution_policy")
+            if pol not in VALID_TOOL_POLICIES:
+                errors.append(f"permissions.tool_execution_policy must be one of {VALID_TOOL_POLICIES}, got {pol!r}.")
+            for k in ("non_workspace_file_access", "internet_access_policy"):
+                v = perms.get(k)
+                if v not in VALID_ACCESS_POLICIES:
+                    errors.append(f"permissions.{k} must be one of {VALID_ACCESS_POLICIES}, got {v!r}.")
+            for k in ("command_allowlist", "command_denylist"):
+                if not isinstance(perms.get(k, []), list):
+                    errors.append(f"permissions.{k} must be a list of strings.")
+
+        ghost = self.data.get("ghost_widget")
+        if isinstance(ghost, dict):
+            size = ghost.get("size", 140)
+            if not isinstance(size, (int, float)) or not (48 <= size <= 400):
+                errors.append(f"ghost_widget.size must be between 48 and 400, got {size!r}.")
+            opacity = ghost.get("opacity", 0.96)
+            if not isinstance(opacity, (int, float)) or not (0.2 <= opacity <= 1.0):
+                errors.append(f"ghost_widget.opacity must be between 0.2 and 1.0, got {opacity!r}.")
+            speed = ghost.get("animation_speed", 1.0)
+            if not isinstance(speed, (int, float)) or not (0.1 <= speed <= 5.0):
+                errors.append(f"ghost_widget.animation_speed must be between 0.1 and 5.0, got {speed!r}.")
+
+        learning = self.data.get("learning")
+        if isinstance(learning, dict):
+            steps = learning.get("max_loop_steps", 14)
+            if not isinstance(steps, int) or not (1 <= steps <= 50):
+                errors.append(f"learning.max_loop_steps must be an int between 1 and 50, got {steps!r}.")
+
+        return errors
 
     def save(self, notify: bool = True) -> None:
         """Persist configuration to `config/settings.json` and `antigravity.yaml`."""
@@ -287,14 +377,107 @@ class ConfigManager:
             return "SAFE_READONLY", "All pipeline segments are read-only diagnostics"
         return "MUTATING_LOCAL", "Command performs local state or file modifications"
 
-    def is_command_allowed(self, command: str) -> tuple[bool, str]:
-        """Validate a shell command against permissions and denylist."""
+    @staticmethod
+    def _normalize_command(command: str) -> str:
+        """Collapse whitespace and strip trivial shell escape obfuscation (e.g. `r\\m`, `''`)."""
+        s = re.sub(r"\\([a-zA-Z0-9_/-])", r"\1", command)
+        s = re.sub(r"''|\"\"", "", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+
+    def is_path_allowed(self, path_str: str, write: bool = False) -> Tuple[bool, str]:
+        """Prevent path traversal and enforce workspace / read-only / critical-file policies."""
         perms = self.data.get("permissions", {})
-        denylist = perms.get("command_denylist", [])
+        if write and (perms.get("tool_execution_policy") == "strict" or perms.get("read_only_mode", False)):
+            return False, "Read-only mode is active; file modifications are blocked."
+
+        raw = os.path.expanduser(os.path.expandvars(path_str.strip()))
+        try:
+            resolved = Path(raw).resolve()
+        except Exception as exc:
+            return False, f"Invalid path '{path_str}': {exc}"
+
+        # Block writes to critical credential/system files unless explicitly overridden
+        if write:
+            protected = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers")
+            if any(str(resolved) == p or str(resolved).startswith("/boot/") for p in protected):
+                return False, f"Writing to protected system path '{resolved}' is blocked."
+
+        if perms.get("approve_all_system_permissions", False):
+            return True, "Allowed by full permissions"
+
+        non_ws = perms.get("non_workspace_file_access", "allow")
+        if non_ws == "deny":
+            ws_raw = self.data.get("agent", {}).get("workspace_dir") or str(Path.home())
+            ws = Path(os.path.expanduser(ws_raw)).resolve()
+            try:
+                resolved.relative_to(ws)
+            except ValueError:
+                return False, f"Path traversal outside workspace '{ws}' is blocked by non_workspace_file_access=deny."
+
+        return True, "Path allowed"
+
+    def is_command_allowed(self, command: str) -> tuple[bool, str]:
+        """Validate a shell command against hardcoded safety regexes, denylist, allowlist, and capabilities."""
+        perms = self.data.get("permissions", {})
         cmd_stripped = command.strip()
+        cmd_norm = self._normalize_command(cmd_stripped)
+
+        # 1. User-configured denylist (supports `re:<regex>` and normalized substring)
+        denylist = perms.get("command_denylist", [])
         for denied in denylist:
-            if denied and denied in cmd_stripped:
+            if not denied:
+                continue
+            rule = str(denied).strip()
+            if rule.startswith("re:"):
+                try:
+                    if re.search(rule[3:], cmd_norm, flags=re.IGNORECASE):
+                        return False, f"Command blocked by denylist regex: '{rule}'"
+                except re.error:
+                    pass
+                continue
+            norm_rule = self._normalize_command(rule)
+            if rule in cmd_stripped or norm_rule in cmd_norm:
                 return False, f"Command blocked by denylist rule: '{denied}'"
+
+        # 2. Hardcoded catastrophic command guard (always enforced)
+        for pat, desc in HARDCODED_DANGEROUS_PATTERNS:
+            if re.search(pat, cmd_norm, flags=re.IGNORECASE):
+                return False, f"Command blocked by safety policy ({desc})"
+
+        # 3. Allowlist enforcement when not wildcard "*"
+        allowlist = perms.get("command_allowlist", ["*"])
+        if allowlist and "*" not in allowlist:
+            segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd_norm) if s.strip()]
+            for seg in segments:
+                try:
+                    tokens = shlex.split(seg)
+                except ValueError:
+                    return False, "Command blocked: unbalanced shell quotes"
+                if not tokens:
+                    continue
+                head = os.path.basename(tokens[0])
+                matched = False
+                for entry in allowlist:
+                    e = str(entry).strip()
+                    if e.startswith("re:"):
+                        try:
+                            if re.search(e[3:], seg, flags=re.IGNORECASE):
+                                matched = True
+                                break
+                        except re.error:
+                            pass
+                    elif head == e or seg.startswith(e + " ") or seg == e:
+                        matched = True
+                        break
+                if not matched:
+                    return False, f"Command '{head}' is not in command_allowlist"
+
+        # 4. Read-only strict mode blocks mutating commands
+        if perms.get("tool_execution_policy") == "strict" or perms.get("read_only_mode", False):
+            tier, _ = self.classify_command(cmd_norm)
+            if tier != "SAFE_READONLY":
+                return False, "Read-only strict policy blocks mutating shell commands."
 
         if perms.get("approve_all_system_permissions", False):
             return True, "Approved via Master System Permissions"
