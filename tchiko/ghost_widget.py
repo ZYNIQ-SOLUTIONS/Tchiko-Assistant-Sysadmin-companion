@@ -94,6 +94,7 @@ class FloatingGhostWidget(Gtk.Window):
         on_open_remote: Optional[Callable[[], None]] = None,
         on_toggle_voice: Optional[Callable[[], None]] = None,
         on_stop_desktop: Optional[Callable[[], None]] = None,
+        on_toggle_live_vision: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.config = config
@@ -105,7 +106,9 @@ class FloatingGhostWidget(Gtk.Window):
         self.on_open_remote = on_open_remote
         self.on_toggle_voice = on_toggle_voice
         self.on_stop_desktop = on_stop_desktop
+        self.on_toggle_live_vision = on_toggle_live_vision
         self._voice_active = False
+        self._live_vision_active = False
 
         self.renderer = SvgGhostRenderer()
         self._dragging = False
@@ -356,6 +359,14 @@ class FloatingGhostWidget(Gtk.Window):
         self.dock_voice_btn.connect("clicked", self._on_voice_toggle_clicked)
         dock_box.pack_start(self.dock_voice_btn, False, False, 0)
 
+        self.dock_vision_btn = ui.icon_button(
+            "camera-video-symbolic",
+            "Toggle Live PipeWire Screen Vision (zero screenshots)",
+            pixel_size=13,
+        )
+        self.dock_vision_btn.connect("clicked", lambda *_: self.on_toggle_live_vision and self.on_toggle_live_vision())
+        dock_box.pack_start(self.dock_vision_btn, False, False, 0)
+
         for ico, tip, cb in (
             ("mail-reply-sender-symbolic", "Quick ask Tchiko (Middle-click)", lambda *_: self.show_quick_input()),
             ("view-reveal-symbolic", "Open chat window (Click)", lambda *_: self.on_toggle_chat()),
@@ -446,6 +457,21 @@ class FloatingGhostWidget(Gtk.Window):
         cur_x, cur_y = self.get_position()
         if abs(cur_x - clamped_x) >= 1 or abs(cur_y - clamped_y) >= 1:
             self.move(int(clamped_x), int(clamped_y))
+        return False
+
+    def set_live_vision_active(self, active: bool, detail: str = "") -> None:
+        """Highlight the Live Vision camera button on Tchiko's hover dock when PipeWire stream is active."""
+        GLib.idle_add(self._apply_live_vision_active, active, detail)
+
+    def _apply_live_vision_active(self, active: bool, detail: str) -> bool:
+        self._live_vision_active = active
+        ctx = self.dock_vision_btn.get_style_context()
+        if active:
+            ctx.add_class("voice-active")
+            self.dock_vision_btn.set_tooltip_text(f"Live PipeWire Vision ON ({detail}) · Click to stop")
+        else:
+            ctx.remove_class("voice-active")
+            self.dock_vision_btn.set_tooltip_text("Toggle Live PipeWire Screen Vision (zero screenshots)")
         return False
 
     def set_desktop_control_active(self, active: bool, label: str = "") -> None:
@@ -887,6 +913,11 @@ class FloatingGhostWidget(Gtk.Window):
             voice_item.connect("toggled", lambda _w: self.on_toggle_voice and self.on_toggle_voice())
             menu.append(voice_item)
         _item(menu, "Diagnose Clipboard", self._diagnose_clipboard)
+        if self.on_toggle_live_vision is not None:
+            lv_item = Gtk.CheckMenuItem(label="Live Screen Stream (PipeWire)")
+            lv_item.set_active(self._live_vision_active)
+            lv_item.connect("toggled", lambda _w: self.on_toggle_live_vision and self.on_toggle_live_vision())
+            menu.append(lv_item)
         _item(menu, "Look at my screen (Vision)", lambda: self.on_inline_prompt("/screen"))
         _item(menu, "Desktop Control (Visual)…", self._prompt_desktop_control)
         _item(menu, "Open chat window", self.on_toggle_chat)

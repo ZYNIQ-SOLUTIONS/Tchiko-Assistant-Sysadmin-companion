@@ -431,7 +431,7 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
             self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
             dc_cfg = data.get("desktop_control", {})
-            self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "lfm3-omni:2b")))
+            self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "lfm3-vl:2b")))
             self.vision_steps_scale.set_value(float(dc_cfg.get("max_steps", 10)))
             self._update_value_labels()
         finally:

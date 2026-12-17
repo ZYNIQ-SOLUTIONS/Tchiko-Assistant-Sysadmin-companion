@@ -36,11 +36,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
+from .screen_stream import LiveScreenStream
 from .system_tools import LinuxSystemToolkit, ToolResult
+from .ui_grounding import DesktopUITree
 
 MACROS_PATH = PROJECT_ROOT / "config" / "desktop_macros.json"
 
 VISION_MODELS = (
+    "lfm3-vl:2b",
     "lfm3-omni:2b",
     "gemma4:e4b",
     "qwen3.8:27b-mtp-q4_K_M",
@@ -659,38 +662,46 @@ def parse_vision_action_json(raw_text: str) -> Optional[Dict[str, Any]]:
 _VISION_SYSTEM_PROMPT = """You are Tchiko, a fast human-like Linux desktop agent controlling the real mouse & keyboard.
 Coordinates are normalized 0..1000 (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
 
+When an AT-SPI UI element list is provided (e.g. `[2] entry "Search" (460,66)`), prefer targeting by `"target_id"` for 0px accuracy!
+If you only received the AT-SPI text tree and need to see the live video frame to locate an element, return `{"need_vision": true, "narration": "Looking at the screen."}`.
+
 Output ONLY one compact JSON object:
 {
   "narration": "short friendly spoken brief under 12 words",
   "actions": [
-    {"action": "click", "x": 450, "y": 65},
+    {"action": "click", "target_id": 2},
     {"action": "type", "text": "ubuntu 25.10", "press_enter": true}
   ],
+  "need_vision": false,
   "done": false,
   "summary": ""
 }
 
-Supported actions inside "actions" (you may chain 1 to 4 actions in one turn!):
-- {"action": "click"|"double_click"|"right_click"|"move", "x": 0..1000, "y": 0..1000}
+Supported actions inside "actions" (chain 1 to 4 actions in one turn!):
+- {"action": "click"|"double_click"|"right_click"|"move", "target_id": 2} OR {"action": "click", "x": 0..1000, "y": 0..1000}
 - {"action": "type", "text": "...", "press_enter": true|false}
-- {"action": "hotkey", "keys": ["ctrl", "l"]}  (keys: ctrl, alt, shift, super, enter, tab, esc, backspace, up, down, left, right, f1..f12, a..z)
-- {"action": "scroll", "scroll_y": -5}  (negative = down, positive = up)
+- {"action": "hotkey", "keys": ["ctrl", "l"]}
+- {"action": "scroll", "scroll_y": -5}
 - {"action": "drag", "x": 100, "y": 100, "x2": 500, "y2": 500}
-- {"action": "wait", "seconds": 0.5}
+- {"action": "wait", "seconds": 0.4}
 
 Rules:
-- Chain obvious steps in one turn (e.g. click address bar + type URL + press_enter) for human speed!
-- Set "done": true with "summary" as soon as the goal is achieved on screen.
+- Chain obvious deterministic steps in one turn (click input + type + press_enter) for human speed.
+- Set "done": true with "summary" as soon as the goal is achieved.
 """
 
 
 class DesktopVisionAgent:
-    """Fast closed-loop Observe → lfm3-omni:2b Multi-Action Think → Narrate → Act controller."""
+    """3-Tier AT-SPI-First + Live PipeWire Vision + Persistent uinput controller (`lfm3-vl:2b`)."""
 
     def __init__(self, config: ConfigManager, toolkit: LinuxSystemToolkit) -> None:
         self.config = config
         self.toolkit = toolkit
         self.recorder = DesktopActionRecorder()
+        self.ui_tree = DesktopUITree()
+        self.screen_stream = LiveScreenStream(max_width=960, jpeg_quality=72)
+        self._controller = DesktopInputController()
+        self._controller_ready = False
         self._cancel_event = threading.Event()
         self._active = False
         self._lock = threading.Lock()
@@ -699,52 +710,104 @@ class DesktopVisionAgent:
     def is_active(self) -> bool:
         return self._active
 
+    @property
+    def is_live_vision_running(self) -> bool:
+        return self.screen_stream.is_running
+
+    def arm_live_vision(self) -> Tuple[bool, str]:
+        """Start the persistent PipeWire ScreenCast live stream and open persistent `/dev/uinput`."""
+        self._ensure_persistent_controller()
+        return self.screen_stream.start()
+
+    def disarm_live_vision(self) -> None:
+        """Stop the persistent PipeWire ScreenCast live stream."""
+        self.screen_stream.stop()
+
+    def toggle_live_vision(self) -> Tuple[bool, str]:
+        if self.screen_stream.is_running:
+            self.disarm_live_vision()
+            return False, "Live Vision stopped"
+        return self.arm_live_vision()
+
+    def shutdown(self) -> None:
+        """Cleanly close persistent stream and `/dev/uinput` on application exit."""
+        self._cancel_event.set()
+        self.screen_stream.stop()
+        self._controller.close()
+        self._controller_ready = False
+
+    def _ensure_persistent_controller(self) -> Tuple[bool, str]:
+        if self._controller_ready and self._controller.backend != "none":
+            return True, self._controller.backend
+        ok, info = self._controller.ensure_ready()
+        self._controller_ready = ok
+        return ok, info
+
     def cancel(self) -> None:
         """Emergency kill-switch: immediately abort any running visual desktop control loop."""
         self._cancel_event.set()
 
     def _pick_vision_model(self) -> str:
         cfg_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
-        if cfg_model:
-            return cfg_model
         base_url = ollama_base_urls()[0].rstrip("/")
+        v_names: List[str] = []
         try:
             with urllib.request.urlopen(f"{base_url}/api/tags", timeout=2.0) as resp:
                 models = json.loads(resp.read().decode("utf-8")).get("models", [])
                 v_names = [m["name"] for m in models if "vision" in (m.get("capabilities") or [])]
-                for pref in ("lfm3-omni:2b", "gemma4:e4b", "gemma4:e4b-128k", "qwen3.8:27b-mtp-q4_K_M", "llama3.2-vision:11b"):
-                    if pref in v_names:
-                        return pref
-                if v_names:
-                    return v_names[0]
         except Exception:
             pass
-        return "lfm3-omni:2b"
+        if cfg_model and (not v_names or cfg_model in v_names):
+            return cfg_model
+        for pref in ("lfm3-vl:2b", "lfm3-omni:2b", "gemma4:e4b", "gemma4:e4b-128k", "qwen3.8:27b-mtp-q4_K_M", "llama3.2-vision:11b"):
+            if pref in v_names:
+                return pref
+        return v_names[0] if v_names else (cfg_model or "lfm3-vl:2b")
 
     def _capture_frame(self) -> Optional[bytes]:
-        # 1. Try silent zero-popup capture first (~120ms JPEG)
+        # 1. Instant (<1ms) live PipeWire video frame from RAM if Live Vision is armed (zero popups!)
+        if self.screen_stream.is_running:
+            live = self.screen_stream.get_latest_jpeg(wait_sec=0.5)
+            if live:
+                return live
+        # 2. Silent in-memory JPEG capture (~120ms, zero popups)
         jpg = capture_silent_jpeg(max_width=960, quality=72)
         if jpg:
             return jpg
-        # 2. Fallback to Wayland Portal Screenshot -> compact JPEG only if silent capture unavailable
+        # 3. Last-resort fallback: Wayland Portal Screenshot -> compact JPEG
         png = capture_wayland_portal_png() or self.toolkit.capture_screen_png(max_width=960)
         return resize_to_jpeg(png, max_width=960, quality=72) if png else None
 
     def _query_vision_step(
-        self, model: str, goal: str, jpg_bytes: bytes, history_lines: List[str], step_idx: int, max_steps: int
+        self,
+        model: str,
+        goal: str,
+        jpg_bytes: Optional[bytes],
+        atspi_text: str,
+        history_lines: List[str],
+        step_idx: int,
+        max_steps: int,
     ) -> Optional[Dict[str, Any]]:
         base_url = ollama_base_urls()[0].rstrip("/")
-        b64 = base64.b64encode(jpg_bytes).decode("ascii")
         hist_txt = "\n".join(history_lines[-5:]) if history_lines else "(none)"
-        user_msg = f"Goal: {goal}\nStep {step_idx}/{max_steps}\nDone so far:\n{hist_txt}\nNext JSON:"
+        user_msg = (
+            f"Goal: {goal}\n"
+            f"Step {step_idx}/{max_steps}\n"
+            f"AT-SPI UI Elements:\n{atspi_text}\n"
+            f"Done so far:\n{hist_txt}\n"
+            f"Next JSON:"
+        )
+        msg_obj: Dict[str, Any] = {"role": "user", "content": user_msg}
+        if jpg_bytes:
+            msg_obj["images"] = [base64.b64encode(jpg_bytes).decode("ascii")]
         payload = {
             "model": model,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"temperature": 0.15, "num_predict": 220},
+            "options": {"temperature": 0.0, "num_predict": 220},
             "messages": [
                 {"role": "system", "content": _VISION_SYSTEM_PROMPT},
-                {"role": "user", "content": user_msg, "images": [b64]},
+                msg_obj,
             ],
         }
         req = urllib.request.Request(
@@ -761,6 +824,18 @@ class DesktopVisionAgent:
         except Exception:
             return None
 
+    def _resolve_target_action(self, act: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve `target_id` from the AT-SPI2 UI tree to exact 0px-drift normalized coordinates."""
+        tid = act.get("target_id")
+        if tid is not None:
+            el = self.ui_tree.get_element(int(tid))
+            if el is not None:
+                resolved = dict(act)
+                resolved["x"] = el.x
+                resolved["y"] = el.y
+                return resolved
+        return act
+
     def run_goal(
         self,
         goal: str,
@@ -768,7 +843,7 @@ class DesktopVisionAgent:
         on_active_change: Optional[Callable[[bool, str], None]] = None,
         max_steps: Optional[int] = None,
     ) -> ToolResult:
-        """Execute a visual desktop goal — instant for direct commands, multi-action lfm3-omni:2b loop otherwise."""
+        """Execute a desktop goal using the 3-tier hierarchy: Instant -> AT-SPI -> Live Vision."""
         if not self.config.can_execute_capability("desktop_automation"):
             return ToolResult(
                 ok=False,
@@ -777,93 +852,98 @@ class DesktopVisionAgent:
                 exit_code=126,
             )
 
-        controller = DesktopInputController()
-        ok_drv, drv_info = controller.ensure_ready()
+        ok_drv, drv_info = self._ensure_persistent_controller()
         if not ok_drv:
             return ToolResult(ok=False, title="Input Driver Unavailable", output=f"⚠️ {drv_info}", exit_code=1)
 
+        controller = self._controller
         start_t = time.monotonic()
 
-        # ── Fast Path 1: Instant zero-vision direct desktop command (<20ms) ──
+        # ── Tier 1A: Instant zero-vision direct desktop command (<20ms) ──────
         instant = try_instant_desktop_action(goal)
         if instant is not None:
             narr, acts = instant
-            try:
-                if on_step:
-                    on_step(1, acts[0]["action"], narr)
-                descs = [controller.execute_action(a) for a in acts]
-                elapsed = int((time.monotonic() - start_t) * 1000)
-                self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
-                return ToolResult(
-                    ok=True,
-                    title=f"Instant Desktop Action ({drv_info})",
-                    output=f"🖱️ {narr} ({', '.join(descs)} · {elapsed}ms)",
-                    command=f"desktop_instant:{goal[:60]}",
-                    duration_ms=elapsed,
-                )
-            finally:
-                controller.close()
+            if on_step:
+                on_step(1, acts[0]["action"], narr)
+            descs = [controller.execute_action(a) for a in acts]
+            elapsed = int((time.monotonic() - start_t) * 1000)
+            self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
+            return ToolResult(
+                ok=True,
+                title=f"Instant Desktop Action ({drv_info})",
+                output=f"🖱️ {narr} ({', '.join(descs)} · {elapsed}ms)",
+                command=f"desktop_instant:{goal[:60]}",
+                duration_ms=elapsed,
+            )
 
-        # ── Fast Path 2: Replay recorded macro if exact workflow was saved ───
+        # ── Tier 1B: Replay recorded macro if exact workflow was saved ───────
         saved_macro = self.recorder.find_match(goal)
         if saved_macro and saved_macro.get("actions"):
-            try:
-                if on_step:
-                    on_step(1, "replay", f"Replaying saved workflow for {goal[:40]}.")
-                descs = []
-                for a in saved_macro["actions"]:
-                    descs.append(controller.execute_action(a))
-                    time.sleep(0.08)
-                elapsed = int((time.monotonic() - start_t) * 1000)
-                self.recorder.record(goal, saved_macro["actions"])
-                return ToolResult(
-                    ok=True,
-                    title=f"Replayed Desktop Macro ({len(descs)} actions)",
-                    output=f"⚡ Replayed your saved desktop actions in {elapsed}ms:\n" + "\n".join(f"- {d}" for d in descs),
-                    command=f"desktop_macro:{goal[:60]}",
-                    duration_ms=elapsed,
-                )
-            finally:
-                controller.close()
+            if on_step:
+                on_step(1, "replay", f"Replaying saved workflow for {goal[:40]}.")
+            descs = []
+            for a in saved_macro["actions"]:
+                descs.append(controller.execute_action(a))
+                time.sleep(0.06)
+            elapsed = int((time.monotonic() - start_t) * 1000)
+            self.recorder.record(goal, saved_macro["actions"])
+            return ToolResult(
+                ok=True,
+                title=f"Replayed Desktop Macro ({len(descs)} actions)",
+                output=f"⚡ Replayed your saved desktop actions in {elapsed}ms:\n" + "\n".join(f"- {d}" for d in descs),
+                command=f"desktop_macro:{goal[:60]}",
+                duration_ms=elapsed,
+            )
 
-        # ── Live Vision Loop (lfm3-omni:2b + Multi-Action Bursts) ────────────
+        # ── Tier 2 (AT-SPI First) + Tier 3 (Live PipeWire Vision) Loop ───────
         steps_limit = int(max_steps or self.config.data.get("desktop_control", {}).get("max_steps", 10) or 10)
         model = self._pick_vision_model()
         history: List[str] = []
         recorded_actions: List[Dict[str, Any]] = []
         self._cancel_event.clear()
+        force_vision_next = False
 
         with self._lock:
             self._active = True
         if on_active_change:
             try:
-                on_active_change(True, f"Live Vision ({model})")
+                mode_tag = "Live PipeWire" if self.screen_stream.is_running else "AT-SPI + Vision"
+                on_active_change(True, f"{mode_tag} ({model})")
             except Exception:
                 pass
 
         final_summary = ""
         try:
+            sw, sh = get_screen_size()
             for step_i in range(1, steps_limit + 1):
                 if self._cancel_event.is_set():
                     final_summary = "Stopped desktop control at your request."
                     break
 
-                frame = self._capture_frame()
-                if not frame:
-                    return ToolResult(
-                        ok=False,
-                        title="Screen Capture Failed",
-                        output="Could not capture live desktop frame.",
-                        exit_code=1,
-                    )
+                # Tier 2: Read AT-SPI2 semantic tree first (<15ms, 0 vision tokens!)
+                win_title, ui_elements = self.ui_tree.snapshot_active_window(sw, sh)
+                atspi_text = self.ui_tree.format_tree_for_prompt(win_title, ui_elements)
 
-                resp = self._query_vision_step(model, goal, frame, history, step_i, steps_limit)
+                # Attach live vision frame ONLY when needed (AT-SPI sparse, requested, or live stream active on step 1)
+                frame: Optional[bytes] = None
+                if force_vision_next or len(ui_elements) < 4:
+                    frame = self._capture_frame()
+                    force_vision_next = False
+                elif self.screen_stream.is_running:
+                    # Live PipeWire stream is <1ms from RAM — zero popup cost
+                    frame = self.screen_stream.get_latest_jpeg(wait_sec=0.1)
+
+                resp = self._query_vision_step(model, goal, frame, atspi_text, history, step_i, steps_limit)
                 if not resp:
-                    history.append(f"Step {step_i}: retrying vision frame")
+                    force_vision_next = True
+                    history.append(f"Step {step_i}: retrying with live vision frame")
+                    continue
+
+                if resp.get("need_vision") and frame is None:
+                    force_vision_next = True
                     continue
 
                 narration = str(resp.get("narration") or resp.get("thought") or "").strip()
-                # Support both multi-action `"actions": [...]` and single `"action": "..."`
                 batch: List[Dict[str, Any]] = []
                 if isinstance(resp.get("actions"), list):
                     batch = [a for a in resp["actions"] if isinstance(a, dict) and a.get("action")]
@@ -876,20 +956,22 @@ class DesktopVisionAgent:
                     except Exception:
                         pass
 
-                for act in batch[:4]:
+                before_frame = self.screen_stream.get_latest_jpeg(wait_sec=0.05) if self.screen_stream.is_running else None
+                for raw_act in batch[:4]:
                     if self._cancel_event.is_set():
                         break
-                    kind = str(act.get("action") or "").strip().lower()
+                    kind = str(raw_act.get("action") or "").strip().lower()
                     if kind == "done":
                         resp["done"] = True
                         break
+                    act = self._resolve_target_action(raw_act)
                     exec_desc = controller.execute_action(act)
                     recorded_actions.append(act)
                     self.toolkit._append_audit_entry(
                         f"desktop_{kind}", exec_desc, ok=True, risk_tier="MUTATING_LOCAL", detail=f"model={model} step={step_i}"
                     )
                     history.append(f"Step {step_i}: {exec_desc}")
-                    time.sleep(0.06)
+                    time.sleep(0.05)
 
                 if resp.get("done") or str(resp.get("action") or "").lower() == "done":
                     final_summary = str(resp.get("summary") or narration or "Done!").strip()
@@ -899,7 +981,11 @@ class DesktopVisionAgent:
                         self.recorder.record(goal, recorded_actions)
                     break
 
-                time.sleep(0.22)  # Short UI settle before next live frame
+                # Reactive frame-diff settle when PipeWire stream is active, else short 0.2s pause
+                if self.screen_stream.is_running and before_frame is not None:
+                    self.screen_stream.wait_for_ui_change(before_frame, timeout_sec=1.1)
+                else:
+                    time.sleep(0.20)
             else:
                 final_summary = f"Reached step limit ({steps_limit}) while working on: {goal}"
 
@@ -907,13 +993,12 @@ class DesktopVisionAgent:
             steps_md = "\n".join(f"- {h}" for h in history)
             return ToolResult(
                 ok=not self._cancel_event.is_set(),
-                title=f"Live Visual Control ({model} · {elapsed}ms)",
-                output=f"### 🖱️ Live Visual Desktop Control (`{model}` · `{elapsed}ms`)\n**Result:** {final_summary}\n\n**Actions:**\n{steps_md}",
+                title=f"Live Desktop Control ({model} · {elapsed}ms)",
+                output=f"### 🖱️ Live Desktop Control (`{model}` · `{elapsed}ms`)\n**Result:** {final_summary}\n\n**Actions:**\n{steps_md}",
                 command=f"desktop_control:{goal[:80]}",
                 duration_ms=elapsed,
             )
         finally:
-            controller.close()
             with self._lock:
                 self._active = False
             if on_active_change:

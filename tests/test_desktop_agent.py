@@ -17,7 +17,9 @@ from tchiko.desktop_agent import (
     parse_vision_action_json,
     try_instant_desktop_action,
 )
+from tchiko.screen_stream import compute_frame_diff
 from tchiko.system_tools import LinuxSystemToolkit
+from tchiko.ui_grounding import DesktopUITree, UIElement
 
 
 class TestDesktopVisionAgent(unittest.TestCase):
@@ -59,8 +61,11 @@ class TestDesktopVisionAgent(unittest.TestCase):
         agent = DesktopVisionAgent(self.cfg, self.toolkit)
         agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "macros_loop.json")
         fake_ctrl = MagicMock()
+        fake_ctrl.backend = "uinput"
         fake_ctrl.ensure_ready.return_value = (True, "mock-uinput")
         fake_ctrl.execute_action.return_value = "Clicked at (960, 540)"
+        agent._controller = fake_ctrl
+        agent._controller_ready = True
 
         steps_seen: list[tuple[int, str, str]] = []
         active_states: list[bool] = []
@@ -70,7 +75,7 @@ class TestDesktopVisionAgent(unittest.TestCase):
         ]
 
         with (
-            patch("tchiko.desktop_agent.DesktopInputController", return_value=fake_ctrl),
+            patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Settings", [])),
             patch.object(agent, "_capture_frame", return_value=b"\x89PNG\r\n\x1a\nfakedata"),
             patch.object(agent, "_query_vision_step", side_effect=responses),
             patch("tchiko.desktop_agent.time.sleep", return_value=None),
@@ -122,29 +127,49 @@ class TestDesktopVisionAgent(unittest.TestCase):
         agent = DesktopVisionAgent(self.cfg, self.toolkit)
         agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "macros2.json")
         fake_ctrl = MagicMock()
+        fake_ctrl.backend = "uinput"
         fake_ctrl.ensure_ready.return_value = (True, "mock-uinput")
         fake_ctrl.execute_action.side_effect = ["Clicked", "Typed", "Pressed enter"]
+        agent._controller = fake_ctrl
+        agent._controller_ready = True
+
+        # Populate AT-SPI tree with 4 elements to verify Tier 2 target_id resolution (0 image tokens!)
+        els = [
+            UIElement(1, "push button", "Back", 40, 60, 76, 64, 30, 30),
+            UIElement(2, "entry", "Search", 450, 60, 864, 64, 400, 34),
+            UIElement(3, "push button", "New Tab", 140, 24, 268, 25, 28, 28),
+            UIElement(4, "push button", "Menu", 960, 60, 1843, 64, 30, 30),
+        ]
+        agent.ui_tree._last_elements = els
 
         burst_reply = {
             "narration": "Clicking search and typing ubuntu.",
             "actions": [
-                {"action": "click", "x": 450, "y": 60},
+                {"action": "click", "target_id": 2},
                 {"action": "type", "text": "ubuntu", "press_enter": True},
             ],
             "done": True,
             "summary": "Searched for Ubuntu.",
         }
         with (
-            patch("tchiko.desktop_agent.DesktopInputController", return_value=fake_ctrl),
-            patch.object(agent, "_capture_frame", return_value=b"\xff\xd8\xff\xe0fakejpeg"),
-            patch.object(agent, "_query_vision_step", return_value=burst_reply),
+            patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Firefox", els)),
+            patch.object(agent, "_query_vision_step", return_value=burst_reply) as mock_q,
             patch("tchiko.desktop_agent.time.sleep", return_value=None),
         ):
             res = agent.run_goal("search for ubuntu in browser")
 
         self.assertTrue(res.ok)
         self.assertEqual(fake_ctrl.execute_action.call_count, 2)
+        # Verified target_id=2 resolved to exact AT-SPI coordinates (450, 60) with zero image tokens!
+        first_act = fake_ctrl.execute_action.call_args_list[0][0][0]
+        self.assertEqual((first_act["x"], first_act["y"]), (450, 60))
+        self.assertIsNone(mock_q.call_args[0][2])  # jpg_bytes was None (AT-SPI-first!)
         self.assertIsNotNone(agent.recorder.find_match("search for ubuntu in browser"))
+
+    def test_atspi_formatting_and_frame_diff(self) -> None:
+        txt = DesktopUITree.format_tree_for_prompt("Firefox", [UIElement(1, "entry", "URL", 500, 60, 960, 65, 400, 30)])
+        self.assertIn('[1] entry "URL" (500,60)', txt)
+        self.assertEqual(compute_frame_diff(b"same", b"same"), 0.0)
 
 
 if __name__ == "__main__":

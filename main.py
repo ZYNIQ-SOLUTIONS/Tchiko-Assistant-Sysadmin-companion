@@ -152,7 +152,9 @@ class TchikoApplication:
             on_open_remote=self.show_remote,
             on_toggle_voice=self.toggle_voice,
             on_stop_desktop=self.engine.stop_desktop_control,
+            on_toggle_live_vision=self.toggle_live_vision,
         )
+        self.engine.desktop_agent.screen_stream.on_state_change = self.ghost_win.set_live_vision_active
         self.engine.set_desktop_callbacks(
             on_active=self.ghost_win.set_desktop_control_active,
             on_narrate=self._on_desktop_step_narrate,
@@ -373,6 +375,23 @@ class TchikoApplication:
             return
         self.voice_engine.narrate_action(tool_name, tool_args)
 
+    def toggle_live_vision(self) -> None:
+        """Start or stop the persistent PipeWire ScreenCast live vision stream off-thread."""
+        import threading
+
+        def _worker() -> None:
+            ok, msg = self.engine.desktop_agent.toggle_live_vision()
+            if ok:
+                self.ghost_win.show_speech_bubble(
+                    "👁️ **Live PipeWire Vision active** — zero screenshot popups, ready for instant cursor control!",
+                    is_markup=False,
+                    auto_hide_sec=6,
+                )
+            else:
+                self.ghost_win.show_speech_bubble(f"👁️ {msg}", is_markup=False, auto_hide_sec=5)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-live-vision").start()
+
     def _on_desktop_step_narrate(self, narration: str) -> None:
         """Show and speak each live visual desktop control step."""
         self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
@@ -437,6 +456,8 @@ class TchikoApplication:
         threading.Thread(target=_speak_done, daemon=True, name="tchiko-voice-done").start()
 
     def quit(self) -> None:
+        if hasattr(self, "engine") and hasattr(self.engine, "desktop_agent"):
+            self.engine.desktop_agent.shutdown()
         if hasattr(self, "voice_engine"):
             self.voice_engine.stop_live()
         if hasattr(self, "remote_service"):

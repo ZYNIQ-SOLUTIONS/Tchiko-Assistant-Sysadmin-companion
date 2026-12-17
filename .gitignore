@@ -28,6 +28,7 @@ config/action_ledger.json
 config/audit_log.jsonl
 config/chat_sessions.db
 config/desktop_macros.json
+config/screencast_token.txt
 config/rc_pair.json
 config/snapshots/
 config/tchiko_sigil.svg
