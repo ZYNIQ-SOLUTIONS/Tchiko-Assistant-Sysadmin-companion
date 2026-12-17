@@ -506,6 +506,7 @@ class TchikoRCApp {
     });
     $('btn-send').addEventListener('click', () => this._submitComposer());
     this._syncSend = syncSend;
+    this._initRcVoice();
 
     // Activity clear & client-side filter chips
     $('btn-clear-activity').addEventListener('click', () => {
@@ -925,6 +926,10 @@ class TchikoRCApp {
         break;
       case 'reply_complete':
         this._finishStreamingReply(msg);
+        if (this._rcVoiceReplyPending && msg.text) {
+          this._rcVoiceReplyPending = false;
+          this._speakRcReply(msg.text);
+        }
         break;
       case 'agent_state':
         this._applyAgentState(msg.state, msg.mood);
@@ -1786,6 +1791,91 @@ class TchikoRCApp {
     list.append(row);
     while (list.children.length > 300) list.firstElementChild.remove();
     this._applyActivityFilter();
+  }
+
+  _initRcVoice() {
+    const btn = $('btn-voice-rc');
+    if (!btn) return;
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    this._rcVoiceReplyPending = false;
+    this._rcListening = false;
+
+    if (!SpeechRec) {
+      btn.title = 'Voice input unavailable in this browser';
+      btn.style.opacity = '0.45';
+      btn.addEventListener('click', () => {
+        showToast('SpeechRecognition is not supported in this browser (try Chrome / Safari over HTTPS).', 'warn');
+      });
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.lang = navigator.language || 'en-US';
+    rec.interimResults = true;
+    rec.continuous = false;
+
+    rec.onstart = () => {
+      this._rcListening = true;
+      btn.classList.add('voice-active');
+      showToast('Listening… speak your command', 'info');
+    };
+    rec.onend = () => {
+      this._rcListening = false;
+      btn.classList.remove('voice-active');
+    };
+    rec.onerror = (ev) => {
+      this._rcListening = false;
+      btn.classList.remove('voice-active');
+      if (ev.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
+        showToast(`Voice error: ${ev.error}`, 'error');
+      }
+    };
+    rec.onresult = (ev) => {
+      let finalTxt = '';
+      let interimTxt = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const t = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) finalTxt += t;
+        else interimTxt += t;
+      }
+      const input = $('prompt-input');
+      input.value = (finalTxt || interimTxt).trim();
+      this._syncSend?.();
+      if (finalTxt.trim()) {
+        this._rcVoiceReplyPending = true;
+        this._submitComposer();
+      }
+    };
+
+    btn.addEventListener('click', () => {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+      if (this._rcListening) {
+        rec.stop();
+      } else {
+        try {
+          rec.start();
+        } catch (_) {}
+      }
+    });
+  }
+
+  _speakRcReply(rawText) {
+    if (!window.speechSynthesis) return;
+    const clean = String(rawText || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/[#*_~>\[\]]/g, '')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 320);
+    if (!clean) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(clean);
+      utt.rate = 1.04;
+      window.speechSynthesis.speak(utt);
+    } catch (_) {}
   }
 }
 

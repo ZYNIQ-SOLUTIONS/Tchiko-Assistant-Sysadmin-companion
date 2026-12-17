@@ -15,6 +15,7 @@ from tchiko.voice_engine import (
     VOICE_CHOICES,
     TchikoVoiceEngine,
     compute_pcm16_rms,
+    has_wake_word,
     normalize_transcript,
     pcm16_to_wav_bytes,
     prepare_speech_text,
@@ -87,6 +88,12 @@ class TestVoiceEngineUnit(unittest.TestCase):
         self.assertIn("nginx.conf", b2)
         b3 = TchikoVoiceEngine.describe_action_brief("diagnose_kubernetes", "{'namespace': 'prod'}")
         self.assertIn("prod", b3)
+        b4 = TchikoVoiceEngine.describe_action_brief("analyze_screen", "{}")
+        self.assertIn("screen", b4.lower())
+
+        self.assertTrue(has_wake_word("Hey Tchiko install obsidian"))
+        self.assertTrue(has_wake_word("hey tico check disk"))
+        self.assertFalse(has_wake_word("random background chatter"))
 
     @unittest.skipUnless(_ollama_has_lfm3_audio(), "Local Ollama lfm3-audio:2b not running")
     def test_live_lfm3_audio_tts_stt_and_humanized_flow(self) -> None:

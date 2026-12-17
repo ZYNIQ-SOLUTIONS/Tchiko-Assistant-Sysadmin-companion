@@ -140,6 +140,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "enabled": False,
         "model": "lfm3-audio:2b",
         "voice": "female-american-english",
+        "wake_word_only": False,
+        "barge_in": True,
         "speak_acknowledgements": True,
         "speak_progress": True,
         "speak_completions": True,

@@ -344,6 +344,10 @@ class TchikoSettingsWindow(Gtk.Window):
         self._row(voice, "Voice", "Choose from 40 voices across 20 languages", voice_box)
         self.voice_ack_switch = self._switch()
         self._row(voice, "Speak start acknowledgements", "Respond warmly before starting a task", self.voice_ack_switch)
+        self.voice_wake_switch = self._switch()
+        self._row(voice, "Require wake word (\"Hey Tchiko\")", "Ignore background speech until you say Tchiko (15s follow-up window)", self.voice_wake_switch)
+        self.voice_barge_switch = self._switch()
+        self._row(voice, "Instant barge-in", "Interrupt Tchiko mid-sentence by speaking clearly", self.voice_barge_switch)
         self.voice_progress_switch = self._switch()
         self._row(voice, "Narrate actions in progress", "Give brief spoken updates while running commands and tools", self.voice_progress_switch)
         self.voice_done_switch = self._switch()
@@ -410,6 +414,8 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "lfm3-audio:2b")))
             self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
             self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", True)))
+            self.voice_wake_switch.set_active(bool(voice_cfg.get("wake_word_only", False)))
+            self.voice_barge_switch.set_active(bool(voice_cfg.get("barge_in", True)))
             self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
             self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
             self._update_value_labels()
@@ -478,6 +484,8 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "lfm3-audio:2b"
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"
         voice_cfg["speak_acknowledgements"] = self.voice_ack_switch.get_active()
+        voice_cfg["wake_word_only"] = self.voice_wake_switch.get_active()
+        voice_cfg["barge_in"] = self.voice_barge_switch.get_active()
         voice_cfg["speak_progress"] = self.voice_progress_switch.get_active()
         voice_cfg["speak_completions"] = self.voice_done_switch.get_active()
 

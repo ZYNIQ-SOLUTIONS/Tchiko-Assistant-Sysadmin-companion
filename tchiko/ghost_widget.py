@@ -860,6 +860,7 @@ class FloatingGhostWidget(Gtk.Window):
             voice_item.connect("toggled", lambda _w: self.on_toggle_voice and self.on_toggle_voice())
             menu.append(voice_item)
         _item(menu, "Diagnose Clipboard", self._diagnose_clipboard)
+        _item(menu, "Look at my screen (Vision)", lambda: self.on_inline_prompt("/screen"))
         _item(menu, "Open chat window", self.on_toggle_chat)
         menu.append(Gtk.SeparatorMenuItem())
 

@@ -3088,3 +3088,11 @@ label.pref-row:hover {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Live voice active mic highlight in Tchiko RC composer */
+.composer-tool-btn.voice-active {
+  color: #ffffff;
+  background: rgba(62, 207, 142, 0.28);
+  border: 1px solid rgba(62, 207, 142, 0.72);
+  box-shadow: 0 0 12px rgba(62, 207, 142, 0.35);
+}

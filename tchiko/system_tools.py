@@ -1366,6 +1366,120 @@ class LinuxSystemToolkit:
         flag = "-d" if dry_run else "-f"
         return self.run_shell_command(f"logrotate {flag} {cfg} 2>&1 | tail -n 60", timeout=20, read_only=dry_run)
 
+    # ── P2: Screen Vision Capture & Analysis (Ollama Vision) ──────────────────
+    def capture_screen_png(self, max_width: int = 1280) -> Optional[bytes]:
+        """Capture the current desktop screen as PNG bytes using gnome-screenshot/grim/scrot/ffmpeg."""
+        import tempfile
+
+        tmp_path = Path(tempfile.gettempdir()) / f"tchiko_screen_{os.getpid()}_{int(time.time()*1000)}.png"
+        try:
+            if shutil.which("gnome-screenshot"):
+                subprocess.run(["gnome-screenshot", "-f", str(tmp_path)], timeout=8, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("grim"):
+                subprocess.run(["grim", str(tmp_path)], timeout=8, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("scrot"):
+                subprocess.run(["scrot", "-o", str(tmp_path)], timeout=8, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("ffmpeg"):
+                disp = os.environ.get("DISPLAY", ":0")
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-f", "x11grab", "-i", disp,
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({int(max_width)},iw)':-2",
+                        str(tmp_path),
+                    ],
+                    timeout=10,
+                    check=False,
+                )
+            if tmp_path.exists() and tmp_path.stat().st_size > 200:
+                return tmp_path.read_bytes()
+            return None
+        except Exception:
+            return None
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def analyze_screen(self, question: str = "Describe what is on my screen and highlight any errors or issues.") -> ToolResult:
+        """Capture the desktop screen and analyze it using a local Ollama vision model (`gemma4:e4b` / `lfm3-omni:2b`)."""
+        import base64
+        import urllib.request
+
+        if not self.config.can_execute_capability("desktop_automation"):
+            return ToolResult(
+                ok=False,
+                title="Desktop Automation Disabled",
+                output="🔒 Enable 'Desktop Automation' or 'Full System Access' in Tchiko Settings to inspect the screen.",
+                exit_code=126,
+            )
+
+        png = self.capture_screen_png()
+        if not png:
+            return ToolResult(
+                ok=False,
+                title="Screen Capture Failed",
+                output="Could not capture screen (checked gnome-screenshot, grim, scrot, ffmpeg x11grab).",
+                exit_code=1,
+            )
+
+        base_url = ollama_base_urls()[0].rstrip("/")
+        # Pick best available vision model on local Ollama
+        chosen_model = "gemma4:e4b"
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/tags", timeout=3) as resp:
+                models = json.loads(resp.read().decode("utf-8")).get("models", [])
+                vision_names = [
+                    m["name"] for m in models
+                    if "vision" in (m.get("capabilities") or [])
+                ]
+                for pref in ("gemma4:e4b", "lfm3-omni:2b", "gemma4:e4b-128k", "llama3.2-vision:11b"):
+                    if pref in vision_names:
+                        chosen_model = pref
+                        break
+                else:
+                    if vision_names:
+                        chosen_model = vision_names[0]
+        except Exception:
+            pass
+
+        b64_img = base64.b64encode(png).decode("ascii")
+        payload = {
+            "model": chosen_model,
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": question.strip() or "Describe what is on my screen and point out any errors.",
+                    "images": [b64_img],
+                }
+            ],
+        }
+        start_t = time.monotonic()
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                answer = str((data.get("message") or {}).get("content") or "").strip()
+            elapsed = int((time.monotonic() - start_t) * 1000)
+            self._append_audit_entry("screen_vision", chosen_model, ok=True, duration_ms=elapsed, risk_tier="SAFE_READONLY")
+            return ToolResult(
+                ok=bool(answer),
+                title=f"Screen Vision ({chosen_model})",
+                output=f"### 👁️ Screen Analysis (`{chosen_model}`)\n{answer or '(No response from vision model)'}",
+                command=f"screen_vision:{chosen_model}",
+                duration_ms=elapsed,
+            )
+        except Exception as exc:
+            return ToolResult(ok=False, title="Screen Vision Error", output=f"Vision analysis failed: {exc}", exit_code=1)
+
     @property
     def packages(self) -> "PackageManager":
         """Unified cross-distro package manager abstraction (`apt`/`dnf`/`pacman`/`apk`)."""

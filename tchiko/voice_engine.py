@@ -148,6 +148,17 @@ def compute_pcm16_rms(pcm_chunk: bytes) -> float:
     return math.sqrt(mean_sq)
 
 
+_WAKE_WORD_RE = re.compile(
+    r"\b(?:tchiko|tico|tiko|chico|cheeko|tcheeko|chiko)\b",
+    re.IGNORECASE,
+)
+
+
+def has_wake_word(text: str) -> bool:
+    """Return True if the transcript addresses Tchiko by name (including phonetic STT variants)."""
+    return bool(_WAKE_WORD_RE.search(text or ""))
+
+
 def normalize_transcript(text: str) -> str:
     """Clean up STT transcript whitespace and phonetic variants of 'Tchiko'."""
     cleaned = re.sub(r"\s+", " ", (text or "")).strip()
@@ -197,6 +208,7 @@ class TchikoVoiceEngine:
         self._is_speaking = False
         self._last_speak_end = 0.0
         self._last_narration_ts = 0.0
+        self._awake_until = 0.0
         self._busy_agent = False
 
     # ── Config helpers ───────────────────────────────────────────────────────
@@ -336,6 +348,8 @@ class TchikoVoiceEngine:
         max_speech_chunks = int(14000 / self.CHUNK_MS)
         min_speech_chunks = int(300 / self.CHUNK_MS)
 
+        barge_chunks = 0
+
         try:
             while not self._stop_event.is_set() and self._active:
                 chunk = proc.stdout.read(self.CHUNK_BYTES)
@@ -343,19 +357,37 @@ class TchikoVoiceEngine:
                     time.sleep(0.02)
                     continue
 
-                # Suppress mic capture while Tchiko is speaking (+ 400ms echo guard)
-                if self._is_speaking or (time.monotonic() - self._last_speak_end) < 0.40:
+                rms = compute_pcm16_rms(chunk)
+                sens = float(self._voice_cfg().get("vad_sensitivity", 1.0) or 1.0)
+                sens = max(0.4, min(2.5, sens))
+                threshold = max(320.0 / sens, (noise_floor * 2.5) / sens)
+
+                # While Tchiko is speaking: support optional instant barge-in if user speaks clearly
+                if self._is_speaking:
+                    allow_barge = bool(self._voice_cfg().get("barge_in", True))
+                    if allow_barge and rms >= max(1600.0, threshold * 2.4):
+                        barge_chunks += 1
+                        pre_buf.append(chunk)
+                        if barge_chunks >= 4:
+                            self.stop_speaking()
+                            barge_chunks = 0
+                            in_speech = True
+                            speech_frames = list(pre_buf)
+                            speech_chunks = len(speech_frames)
+                            silence_chunks = 0
+                            self._emit_state("hearing", "Listening (interrupted)…")
+                            continue
+                    else:
+                        barge_chunks = 0
+                    continue
+
+                if (time.monotonic() - self._last_speak_end) < 0.35:
                     pre_buf.clear()
                     speech_frames.clear()
                     in_speech = False
                     silence_chunks = 0
                     speech_chunks = 0
                     continue
-
-                rms = compute_pcm16_rms(chunk)
-                sens = float(self._voice_cfg().get("vad_sensitivity", 1.0) or 1.0)
-                sens = max(0.4, min(2.5, sens))
-                threshold = max(320.0 / sens, (noise_floor * 2.5) / sens)
 
                 if not in_speech:
                     # Update ambient noise floor slowly while quiet
@@ -402,8 +434,18 @@ class TchikoVoiceEngine:
     def _handle_captured_pcm(self, pcm_bytes: bytes) -> None:
         self._emit_state("transcribing", "Understanding…")
         wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self.SAMPLE_RATE, channels=1)
-        raw_text = self.transcribe_wav(wav_bytes)
-        text = normalize_transcript(raw_text or "")
+        raw_text = self.transcribe_wav(wav_bytes) or ""
+        if not raw_text.strip():
+            return
+
+        # Wake-word gate (if enabled): require "Hey Tchiko" / "Tchiko" unless within 15s follow-up window
+        wake_only = bool(self._voice_cfg().get("wake_word_only", False))
+        now = time.monotonic()
+        if wake_only and not has_wake_word(raw_text) and now > self._awake_until:
+            return
+        self._awake_until = now + 15.0
+
+        text = normalize_transcript(raw_text)
         if not text or len(text) < 2:
             return
         # Ignore pure punctuation / filler hallucinations
@@ -697,6 +739,8 @@ class TchikoVoiceEngine:
             return "Checking your GPU and local AI servers."
         if t in ("inspect_git_repo", "git"):
             return "Inspecting the Git repository status and recent commits."
+        if t in ("analyze_screen", "screen"):
+            return "Taking a quick look at your screen right now."
         return f"Working on {t.replace('_', ' ')} right now."
 
     def generate_done_summary(self, user_prompt: str, full_reply: str) -> str:

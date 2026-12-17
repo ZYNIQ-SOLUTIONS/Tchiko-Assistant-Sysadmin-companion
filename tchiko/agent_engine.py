@@ -1853,6 +1853,14 @@ class TchikoAgentEngine:
                 }
             )
 
+        # 11e. <screen question="..." />
+        for m in re.finditer(
+            r'<screen(?:\s+question=["\']([^"\']*)["\'])?\s*/?>',
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            actions.append({"tool": "screen", "question": (m.group(1) or "").strip()})
+
         # 12. <experience name="slug" params='{"k":"v"}' /> or <experience name="slug">{...}</experience>
         for m in re.finditer(
             r'<experience\s+name=["\']([^"\']+)["\'](?:\s+params=(?:"([^"]*)"|\'([^\']*)\'))?\s*(?:/>|>(.*?)</experience>)',
@@ -2045,6 +2053,10 @@ class TchikoAgentEngine:
                 if sub_act == "update":
                     return tk, await asyncio.to_thread(pm.update, dry)
                 return tk, await asyncio.to_thread(pm.search, pkg_name)
+            if tk == "screen":
+                q = act.get("question") or "Describe what is on my screen and highlight any errors or issues."
+                on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
+                return tk, await asyncio.to_thread(self.toolkit.analyze_screen, q)
             if tk == "experience":
                 exp_slug = act["name"]
                 exp_params = act.get("params") or {}
@@ -2446,6 +2458,7 @@ class TchikoAgentEngine:
                 "  - `/k8s [namespace]` — Inspect Kubernetes nodes, pods, events, quotas & CRDs\n"
                 "  - `/logs [audit|vacuum|rotate]` — Audit `/var/log` & journald sizes or vacuum/rotate\n"
                 "  - `/pkg <search|install|remove|update> [name]` — Cross-distro package manager (dry-run by default)\n"
+                "  - `/screen [question]` — Capture & analyze your desktop screen with local Ollama vision\n"
                 "  - `/audit-log [limit]` — View append-only security audit log of shell & file actions\n"
                 "  - `/skills [name]` — List or inspect loaded `skills/*.md` runbooks\n"
                 "  - `/undo` / `/rollback [id|list]` — Roll back file patches or writes\n"
@@ -2477,6 +2490,20 @@ class TchikoAgentEngine:
             await self._stream_markdown(out, on_token)
             on_state_change("idle")
             on_complete(out)
+            return True
+
+        if lower == "/screen" or lower.startswith("/screen ") or re.search(
+            r"\b(?:look at|check|see|inspect|read|what(?:'s| is) on)\s+(?:my\s+)?screen\b", lower
+        ):
+            q = prompt.strip()[7:].strip() if lower.startswith("/screen") else prompt.strip()
+            q = q or "Describe what is on my screen and highlight any errors or issues."
+            on_thought("Capturing your screen and analyzing it with local Ollama vision...")
+            on_state_change("executing")
+            on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
+            res = await asyncio.to_thread(self.toolkit.analyze_screen, q)
+            await self._stream_markdown(res.output, on_token)
+            on_state_change("happy" if res.ok else "alert")
+            on_complete(res.output)
             return True
 
         if lower == "/audit-log" or lower.startswith("/audit-log "):
