@@ -357,6 +357,7 @@ class FloatingGhostWidget(Gtk.Window):
             pixel_size=13,
         )
         self.dock_voice_btn.connect("clicked", self._on_voice_toggle_clicked)
+        self.dock_voice_btn.connect("enter-notify-event", self._on_dock_enter)
         dock_box.pack_start(self.dock_voice_btn, False, False, 0)
 
         self.dock_vision_btn = ui.icon_button(
@@ -365,6 +366,7 @@ class FloatingGhostWidget(Gtk.Window):
             pixel_size=13,
         )
         self.dock_vision_btn.connect("clicked", lambda *_: self.on_toggle_live_vision and self.on_toggle_live_vision())
+        self.dock_vision_btn.connect("enter-notify-event", self._on_dock_enter)
         dock_box.pack_start(self.dock_vision_btn, False, False, 0)
 
         for ico, tip, cb in (
@@ -375,6 +377,7 @@ class FloatingGhostWidget(Gtk.Window):
         ):
             btn = ui.icon_button(ico, tip, pixel_size=13)
             btn.connect("clicked", cb)
+            btn.connect("enter-notify-event", self._on_dock_enter)
             dock_box.pack_start(btn, False, False, 0)
 
         self.hover_dock_eb.add(dock_box)
@@ -553,12 +556,38 @@ class FloatingGhostWidget(Gtk.Window):
     def _schedule_dock_hide(self) -> None:
         if self._dock_hide_timer is not None:
             GLib.source_remove(self._dock_hide_timer)
-        self._dock_hide_timer = GLib.timeout_add(360, self._maybe_hide_hover_dock)
+        self._dock_hide_timer = GLib.timeout_add(1200, self._maybe_hide_hover_dock)
+
+    def _pointer_inside_dock_or_pet(self) -> bool:
+        """Check actual pointer coordinates so the dock never hides while cursor is over Tchiko or dock buttons."""
+        try:
+            gdk_win = self.get_window()
+            display = self.get_display()
+            if gdk_win is None or display is None:
+                return False
+            seat = display.get_default_seat()
+            pointer = seat.get_pointer() if seat is not None else None
+            if pointer is None:
+                return False
+            _w, px, py, _mask = gdk_win.get_device_position(pointer)
+            for widget in (self.event_box, self.hover_dock_eb):
+                if not widget.get_visible():
+                    continue
+                a = widget.get_allocation()
+                # Small 12px vertical padding bridges the gap between pet and dock
+                if (a.x - 10) <= px <= (a.x + a.width + 10) and (a.y - 12) <= py <= (a.y + a.height + 12):
+                    return True
+        except Exception:
+            pass
+        return False
 
     def _maybe_hide_hover_dock(self) -> bool:
         self._dock_hide_timer = None
-        if not self._pet_hovered and not self._dock_hovered:
-            self._hide_hover_dock()
+        if self._pet_hovered or self._dock_hovered or self._pointer_inside_dock_or_pet():
+            # Keep checking gently until pointer actually moves away
+            self._dock_hide_timer = GLib.timeout_add(500, self._maybe_hide_hover_dock)
+            return False
+        self._hide_hover_dock()
         return False
 
     def _hide_hover_dock(self) -> None:
@@ -576,7 +605,10 @@ class FloatingGhostWidget(Gtk.Window):
             self._dock_hide_timer = None
         return False
 
-    def _on_dock_leave(self, *_args: Any) -> bool:
+    def _on_dock_leave(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
+        # Moving from the dock container onto one of its child buttons fires INFERIOR — ignore it!
+        if event.detail == Gdk.NotifyType.INFERIOR:
+            return False
         self._dock_hovered = False
         self._schedule_dock_hide()
         return False
