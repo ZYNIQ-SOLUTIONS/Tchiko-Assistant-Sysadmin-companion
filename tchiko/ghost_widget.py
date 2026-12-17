@@ -93,6 +93,7 @@ class FloatingGhostWidget(Gtk.Window):
         on_quit: Callable[[], None],
         on_open_remote: Optional[Callable[[], None]] = None,
         on_toggle_voice: Optional[Callable[[], None]] = None,
+        on_stop_desktop: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.config = config
@@ -103,6 +104,7 @@ class FloatingGhostWidget(Gtk.Window):
         self.on_quit = on_quit
         self.on_open_remote = on_open_remote
         self.on_toggle_voice = on_toggle_voice
+        self.on_stop_desktop = on_stop_desktop
         self._voice_active = False
 
         self.renderer = SvgGhostRenderer()
@@ -326,6 +328,16 @@ class FloatingGhostWidget(Gtk.Window):
         self.voice_pill_btn.hide()
         self.main_vbox.pack_start(self.voice_pill_btn, False, False, 0)
 
+        # ── 2C. EMERGENCY STOP PILL FOR VISUAL DESKTOP CONTROL ────────────────
+        self.desktop_stop_btn = Gtk.Button(label="⏹ Stop Desktop Control")
+        self.desktop_stop_btn.set_halign(Gtk.Align.CENTER)
+        self.desktop_stop_btn.set_tooltip_text("Click to immediately halt Tchiko's cursor & keyboard control")
+        self.desktop_stop_btn.get_style_context().add_class("tchiko-desktop-stop-pill")
+        self.desktop_stop_btn.connect("clicked", lambda *_: self.on_stop_desktop and self.on_stop_desktop())
+        self.desktop_stop_btn.set_no_show_all(True)
+        self.desktop_stop_btn.hide()
+        self.main_vbox.pack_start(self.desktop_stop_btn, False, False, 0)
+
         # ── 3A. HOVER MICRO-DOCK (Compact 1-click actions on hover) ───────────
         self.hover_dock_eb = Gtk.EventBox()
         self.hover_dock_eb.set_visible_window(False)
@@ -434,6 +446,21 @@ class FloatingGhostWidget(Gtk.Window):
         cur_x, cur_y = self.get_position()
         if abs(cur_x - clamped_x) >= 1 or abs(cur_y - clamped_y) >= 1:
             self.move(int(clamped_x), int(clamped_y))
+        return False
+
+    def set_desktop_control_active(self, active: bool, label: str = "") -> None:
+        """Show or hide the emergency stop pill while Tchiko is visually controlling the desktop."""
+        GLib.idle_add(self._apply_desktop_control_active, active, label)
+
+    def _apply_desktop_control_active(self, active: bool, label: str) -> bool:
+        if active:
+            self.desktop_stop_btn.set_label(f"⏹ Stop · {label[:26]}" if label else "⏹ Stop Desktop Control")
+            self.desktop_stop_btn.set_no_show_all(False)
+            self.desktop_stop_btn.show()
+            self.desktop_stop_btn.set_no_show_all(True)
+        elif self.desktop_stop_btn.get_visible():
+            self.desktop_stop_btn.hide()
+            self.resize(1, 1)
         return False
 
     # ── Live Voice UI state ───────────────────────────────────────────────────
@@ -861,6 +888,7 @@ class FloatingGhostWidget(Gtk.Window):
             menu.append(voice_item)
         _item(menu, "Diagnose Clipboard", self._diagnose_clipboard)
         _item(menu, "Look at my screen (Vision)", lambda: self.on_inline_prompt("/screen"))
+        _item(menu, "Desktop Control (Visual)…", self._prompt_desktop_control)
         _item(menu, "Open chat window", self.on_toggle_chat)
         menu.append(Gtk.SeparatorMenuItem())
 
@@ -915,6 +943,11 @@ class FloatingGhostWidget(Gtk.Window):
         self.config.data.setdefault("voice", {})["voice"] = voice_key
         self.config.save(notify=True)
         self.renderer.set_emotion("happy", duration=2.0)
+
+    def _prompt_desktop_control(self) -> None:
+        self.show_quick_input()
+        self.quick_entry.set_text("/desktop ")
+        self.quick_entry.set_position(-1)
 
     def _diagnose_clipboard(self) -> None:
         """Grab text from the X11/Wayland clipboard and send it to Tchiko for instant diagnosis."""

@@ -147,6 +147,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "speak_completions": True,
         "vad_sensitivity": 1.0,
     },
+    "desktop_control": {
+        "enabled": True,
+        "vision_model": "gemma4:e4b",
+        "max_steps": 10,
+    },
 }
 
 
@@ -188,7 +193,7 @@ class ConfigManager:
             self.data["version"] = CURRENT_CONFIG_VERSION
             changed = True
         # Ensure newly added nested keys exist
-        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice"):
+        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice", "desktop_control"):
             if not isinstance(self.data.get(section), dict):
                 self.data[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
                 changed = True

@@ -684,6 +684,22 @@ button.tchiko-voice-pill.error {{
     color: {WARNING};
     border-color: alpha({WARNING}, 0.65);
 }}
+button.tchiko-desktop-stop-pill {{
+    background-image: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50);
+    background-color: rgba(229, 72, 77, 0.94);
+    color: #ffffff;
+    border: 1px solid #ff8589;
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin: 0px 10px 6px 10px;
+    font-family: {FONT_MONO};
+    font-size: 8.2pt;
+    font-weight: 700;
+}}
+button.tchiko-desktop-stop-pill:hover {{
+    background-color: #f2555a;
+}}
 
 .tchiko-quick-pill {{
     background-color: rgba(20, 22, 26, 0.97);

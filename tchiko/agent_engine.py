@@ -49,6 +49,7 @@ from .conversation import (
     extract_suggested_command,
     is_anaphoric_run_target,
 )
+from .desktop_agent import DesktopVisionAgent
 from .experiences import EXPERIENCES_DIR, ExperienceRegistry
 from .skills_loader import SkillsLoader
 from .system_tools import LinuxSystemToolkit, ToolResult
@@ -133,6 +134,9 @@ class TchikoAgentEngine:
             config=self.config,
         )
         self.conversation = ConversationAnalyzer()
+        self.desktop_agent = DesktopVisionAgent(self.config, self.toolkit)
+        self._on_desktop_active: Optional[Callable[[bool, str], None]] = None
+        self._on_desktop_narrate: Optional[Callable[[str], None]] = None
         self.last_episode: Optional[Dict[str, Any]] = None
         _local_agy = os.path.expanduser("~/.local/bin/agy")
         self.agy_bin = shutil.which("agy") or (_local_agy if os.path.exists(_local_agy) else None)
@@ -225,6 +229,19 @@ class TchikoAgentEngine:
                 )
         parts.append(OPERATING_RULES)
         return "\n\n".join(parts)
+
+    def set_desktop_callbacks(
+        self,
+        on_active: Optional[Callable[[bool, str], None]] = None,
+        on_narrate: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Register UI/voice callbacks for live Visual Desktop Control."""
+        self._on_desktop_active = on_active
+        self._on_desktop_narrate = on_narrate
+
+    def stop_desktop_control(self) -> None:
+        """Emergency stop for any active Visual Desktop Control session."""
+        self.desktop_agent.cancel()
 
     def reset_conversation(self) -> None:
         """Forget the running conversation (agent session + chat turns + pending clarification); saved notes are kept."""
@@ -1894,6 +1911,14 @@ class TchikoAgentEngine:
         ):
             actions.append({"tool": "screen", "question": (m.group(1) or "").strip()})
 
+        # 11f. <desktop goal="..." />
+        for m in re.finditer(
+            r'<desktop\s+goal=["\']([^"\']+)["\']\s*/?>',
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            actions.append({"tool": "desktop", "goal": m.group(1).strip()})
+
         # 12. <experience name="slug" params='{"k":"v"}' /> or <experience name="slug">{...}</experience>
         for m in re.finditer(
             r'<experience\s+name=["\']([^"\']+)["\'](?:\s+params=(?:"([^"]*)"|\'([^\']*)\'))?\s*(?:/>|>(.*?)</experience>)',
@@ -2090,6 +2115,19 @@ class TchikoAgentEngine:
                 q = act.get("question") or "Describe what is on my screen and highlight any errors or issues."
                 on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
                 return tk, await asyncio.to_thread(self.toolkit.analyze_screen, q)
+            if tk == "desktop":
+                g = act.get("goal") or ""
+                on_tool_call("desktop_control", f"{{'goal': {g!r}}}")
+                res_d = await asyncio.to_thread(
+                    self.desktop_agent.run_goal,
+                    g,
+                    lambda step, kind, narr: (
+                        on_thought(f"Step {step} [{kind}]: {narr}"),
+                        self._on_desktop_narrate(narr) if self._on_desktop_narrate else None,
+                    ),
+                    self._on_desktop_active,
+                )
+                return tk, res_d
             if tk == "experience":
                 exp_slug = act["name"]
                 exp_params = act.get("params") or {}
@@ -2501,6 +2539,8 @@ class TchikoAgentEngine:
                 "  - `/logs [audit|vacuum|rotate]` — Audit `/var/log` & journald sizes or vacuum/rotate\n"
                 "  - `/pkg <search|install|remove|update> [name]` — Cross-distro package manager (dry-run by default)\n"
                 "  - `/screen [question]` — Capture & analyze your desktop screen with local Ollama vision\n"
+                "  - `/desktop <goal>` — Visually control mouse & keyboard on your desktop like a human\n"
+                "  - `/tasks` — List currently running parallel tasks\n"
                 "  - `/audit-log [limit]` — View append-only security audit log of shell & file actions\n"
                 "  - `/skills [name]` — List or inspect loaded `skills/*.md` runbooks\n"
                 "  - `/undo` / `/rollback [id|list]` — Roll back file patches or writes\n"
@@ -2532,6 +2572,43 @@ class TchikoAgentEngine:
             await self._stream_markdown(out, on_token)
             on_state_change("idle")
             on_complete(out)
+            return True
+
+        if (
+            lower.startswith("/desktop ")
+            or lower.startswith("/use ")
+            or re.search(
+                r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on the|visually (?:open|click|navigate))\b",
+                lower,
+            )
+        ):
+            if lower.startswith("/desktop "):
+                goal = prompt.strip()[9:].strip()
+            elif lower.startswith("/use "):
+                goal = prompt.strip()[5:].strip()
+            else:
+                goal = prompt.strip()
+            on_thought(f"Starting visual desktop control: {goal}")
+            on_state_change("executing")
+            on_tool_call("desktop_control", f"{{'goal': {goal!r}}}")
+
+            def _on_dstep(step_i: int, kind: str, narr: str) -> None:
+                on_thought(f"Step {step_i} [{kind}]: {narr}")
+                if self._on_desktop_narrate is not None and narr:
+                    try:
+                        self._on_desktop_narrate(narr)
+                    except Exception:
+                        pass
+
+            res = await asyncio.to_thread(
+                self.desktop_agent.run_goal,
+                goal,
+                _on_dstep,
+                self._on_desktop_active,
+            )
+            await self._stream_markdown(res.output, on_token)
+            on_state_change("happy" if res.ok else "alert")
+            on_complete(res.output)
             return True
 
         if lower == "/screen" or lower.startswith("/screen ") or re.search(

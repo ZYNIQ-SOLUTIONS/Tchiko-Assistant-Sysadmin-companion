@@ -151,6 +151,11 @@ class TchikoApplication:
             on_quit=self.quit,
             on_open_remote=self.show_remote,
             on_toggle_voice=self.toggle_voice,
+            on_stop_desktop=self.engine.stop_desktop_control,
+        )
+        self.engine.set_desktop_callbacks(
+            on_active=self.ghost_win.set_desktop_control_active,
+            on_narrate=self._on_desktop_step_narrate,
         )
         self.config.subscribe(self._on_voice_config_sync)
 
@@ -367,6 +372,12 @@ class TchikoApplication:
         if not bool(self.config.data.get("voice", {}).get("speak_progress", True)):
             return
         self.voice_engine.narrate_action(tool_name, tool_args)
+
+    def _on_desktop_step_narrate(self, narration: str) -> None:
+        """Show and speak each live visual desktop control step."""
+        self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
+        if self.voice_engine.is_active and bool(self.config.data.get("voice", {}).get("speak_progress", True)):
+            self.voice_engine.speak(narration, blocking=False)
 
     def _on_voice_config_sync(self, new_data: dict) -> None:
         want = bool(new_data.get("voice", {}).get("enabled", False))

@@ -21,6 +21,7 @@ from gi.repository import Gtk
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager
+from .desktop_agent import VISION_MODELS
 from .svg_ghost_renderer import SvgGhostRenderer
 from .voice_engine import VOICE_CHOICES, VOICE_MODELS
 
@@ -352,6 +353,17 @@ class TchikoSettingsWindow(Gtk.Window):
         self._row(voice, "Narrate actions in progress", "Give brief spoken updates while running commands and tools", self.voice_progress_switch)
         self.voice_done_switch = self._switch()
         self._row(voice, "Speak when finished", "Summarize and speak the result once the task completes", self.voice_done_switch)
+
+        vision = self._group(page, "Visual Desktop Control (Computer Use)")
+        self.vision_model_combo = self._combo([(m, m) for m in VISION_MODELS])
+        self._row(vision, "Vision model", "Local Ollama vision model that sees the screen and guides the cursor", self.vision_model_combo)
+        self.vision_steps_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 25, 1)
+        self.vision_steps_scale.set_draw_value(False)
+        self.vision_steps_scale.set_size_request(220, -1)
+        self.vision_steps_scale.connect("value-changed", self._on_field_changed)
+        self.vision_steps_lbl = ui.label("", "dim", xalign=1.0)
+        self.vision_steps_lbl.set_width_chars(6)
+        self._row(vision, "Max visual steps", "Maximum Observe → Click/Type steps per desktop task", self._with_value(self.vision_steps_scale, self.vision_steps_lbl))
         return page
 
     @staticmethod
@@ -418,6 +430,9 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_barge_switch.set_active(bool(voice_cfg.get("barge_in", True)))
             self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
             self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
+            dc_cfg = data.get("desktop_control", {})
+            self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "gemma4:e4b")))
+            self.vision_steps_scale.set_value(float(dc_cfg.get("max_steps", 10)))
             self._update_value_labels()
         finally:
             self._updating_ui = False
@@ -426,6 +441,7 @@ class TchikoSettingsWindow(Gtk.Window):
         self.size_value_lbl.set_text(f"{int(self.size_scale.get_value())} px")
         self.opacity_value_lbl.set_text(f"{int(round(self.opacity_scale.get_value() * 100))}%")
         self.speed_value_lbl.set_text(f"{self.speed_scale.get_value():.1f}×")
+        self.vision_steps_lbl.set_text(f"{int(self.vision_steps_scale.get_value())}")
 
     def _on_reset_position(self, *_args: Any) -> None:
         screen = self.get_screen()
@@ -488,5 +504,9 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg["barge_in"] = self.voice_barge_switch.get_active()
         voice_cfg["speak_progress"] = self.voice_progress_switch.get_active()
         voice_cfg["speak_completions"] = self.voice_done_switch.get_active()
+
+        dc_cfg = self.config.data.setdefault("desktop_control", {})
+        dc_cfg["vision_model"] = self.vision_model_combo.get_active_id() or "gemma4:e4b"
+        dc_cfg["max_steps"] = int(self.vision_steps_scale.get_value())
 
         self.config.save(notify=True)
