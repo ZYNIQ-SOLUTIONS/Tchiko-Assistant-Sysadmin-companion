@@ -149,7 +149,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "desktop_control": {
         "enabled": True,
-        "vision_model": "gemma4:e4b",
+        "vision_model": "lfm3-omni:2b",
         "max_steps": 10,
     },
 }

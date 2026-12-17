@@ -49,7 +49,7 @@ from .conversation import (
     extract_suggested_command,
     is_anaphoric_run_target,
 )
-from .desktop_agent import DesktopVisionAgent
+from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action
 from .experiences import EXPERIENCES_DIR, ExperienceRegistry
 from .skills_loader import SkillsLoader
 from .system_tools import LinuxSystemToolkit, ToolResult
@@ -2577,8 +2577,9 @@ class TchikoAgentEngine:
         if (
             lower.startswith("/desktop ")
             or lower.startswith("/use ")
+            or try_instant_desktop_action(prompt) is not None
             or re.search(
-                r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on the|visually (?:open|click|navigate))\b",
+                r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on (?:the )?|double click|right click|visually (?:open|click|navigate))\b",
                 lower,
             )
         ):
