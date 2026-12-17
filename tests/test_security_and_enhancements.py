@@ -221,6 +221,39 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
             svc._record_pairing_attempt("10.0.0.5")
         self.assertTrue(svc._is_pairing_rate_limited("10.0.0.5"))
 
+    def test_parallel_concurrent_tasks_run_simultaneously(self) -> None:
+        import threading
+        import time
+
+        engine = TchikoAgentEngine(self.cfg, self.toolkit)
+        done_events = [threading.Event() for _ in range(3)]
+        results: list[str] = ["", "", ""]
+
+        t0 = time.monotonic()
+        for idx in range(3):
+            def _make_done(i: int):
+                def _cb(full: str) -> None:
+                    results[i] = full
+                    done_events[i].set()
+                return _cb
+
+            engine.process_prompt_async(
+                prompt=f"$ sleep 0.25 && echo task_{idx}",
+                on_thought=lambda _t: None,
+                on_tool_call=lambda _n, _a: None,
+                on_token=lambda _tok: None,
+                on_complete=_make_done(idx),
+                on_state_change=lambda _st: None,
+            )
+
+        for ev in done_events:
+            self.assertTrue(ev.wait(timeout=5.0), "Parallel task timed out")
+        elapsed = time.monotonic() - t0
+        for idx in range(3):
+            self.assertIn(f"task_{idx}", results[idx])
+        # 3 x 0.25s tasks running in parallel should complete well under sequential 0.75s + overhead
+        self.assertLess(elapsed, 0.72, f"Expected parallel execution, took {elapsed:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

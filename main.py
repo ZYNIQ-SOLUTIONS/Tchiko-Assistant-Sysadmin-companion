@@ -382,28 +382,28 @@ class TchikoApplication:
             self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
 
     def _on_voice_transcript(self, transcript: str) -> None:
-        """Handle a live spoken command: give a short humanized ack, then start the task."""
+        """Handle a live spoken command: start execution immediately & speak a humanized ack in parallel."""
         import threading
 
         voice_cfg = self.config.data.get("voice", {})
         speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
-        self.voice_engine.set_agent_busy(True)
 
-        def _deliver() -> None:
+        # Kick off the task immediately without waiting for ack LLM/TTS round-trip!
+        self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
+
+        def _speak_ack() -> None:
             if speak_ack and self.voice_engine.should_speak_ack(transcript):
                 ack = self.voice_engine.generate_start_ack(transcript)
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*\n\n{ack}", is_markup=False, auto_hide_sec=0
                 )
-                # Speak humanized short acknowledgement, then kick off execution immediately
                 self.voice_engine.speak(ack, blocking=False)
             else:
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
                 )
-            self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
 
-        threading.Thread(target=_deliver, daemon=True, name="tchiko-voice-dispatch").start()
+        threading.Thread(target=_speak_ack, daemon=True, name="tchiko-voice-ack").start()
 
     def _on_agent_response_done(self, prompt: str, full_reply: str, from_voice: bool) -> None:
         """Speak a short humanized completion summary when a voice task finishes."""

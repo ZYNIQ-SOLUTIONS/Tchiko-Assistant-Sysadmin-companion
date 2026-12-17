@@ -137,7 +137,11 @@ class TchikoAgentEngine:
         _local_agy = os.path.expanduser("~/.local/bin/agy")
         self.agy_bin = shutil.which("agy") or (_local_agy if os.path.exists(_local_agy) else None)
         self.memory: Dict[str, Any] = self._load_memory()
-        self._prompt_lock = threading.Lock()  # one prompt at a time: tiers share memory + agy session
+        self._memory_lock = threading.RLock()
+        self._task_semaphore = threading.Semaphore(4)  # up to 4 concurrent parallel tasks
+        self._active_tasks: Dict[int, Dict[str, Any]] = {}
+        self._task_seq = 0
+        self._prompt_lock = threading.Lock()  # kept for backward compatibility
         self._machine_profile_cache: Optional[str] = None
         self._backend_notes: List[str] = []  # why each AI backend was skipped/failed for the current prompt
         # Warm the machine profile off-thread so the very first prompt does not pay for it.
@@ -273,19 +277,39 @@ class TchikoAgentEngine:
         return default_mem
 
     def _save_memory(self) -> None:
-        try:
-            MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-            # Keep last 24 conversation turns
-            if len(self.memory.get("history", [])) > 24:
-                self.memory["history"] = self.memory["history"][-24:]
-            MEMORY_FILE.write_text(json.dumps(self.memory, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        with self._memory_lock:
+            try:
+                MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+                # Keep last 24 conversation turns
+                if len(self.memory.get("history", [])) > 24:
+                    self.memory["history"] = self.memory["history"][-24:]
+                tmp = MEMORY_FILE.with_name(f".{MEMORY_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(self.memory, indent=2), encoding="utf-8")
+                os.replace(tmp, MEMORY_FILE)
+            except Exception:
+                pass
 
     def record_turn(self, role: str, content: str) -> None:
-        hist = self.memory.setdefault("history", [])
-        hist.append({"role": role, "content": content[:1200], "ts": int(time.time())})
-        self._save_memory()
+        with self._memory_lock:
+            hist = self.memory.setdefault("history", [])
+            hist.append({"role": role, "content": content[:1200], "ts": int(time.time())})
+            self._save_memory()
+
+    def active_task_count(self) -> int:
+        with self._memory_lock:
+            return len(self._active_tasks)
+
+    def list_active_tasks(self) -> List[Dict[str, Any]]:
+        with self._memory_lock:
+            now = time.monotonic()
+            return [
+                {
+                    "id": tid,
+                    "prompt": info["prompt"],
+                    "elapsed_sec": round(now - info["started"], 1),
+                }
+                for tid, info in self._active_tasks.items()
+            ]
 
     @staticmethod
     def copy_to_system_clipboard(text: str) -> bool:
@@ -329,6 +353,10 @@ class TchikoAgentEngine:
         """Run prompt handling on a background thread with streaming UI callbacks."""
 
         def _worker() -> None:
+            with self._memory_lock:
+                self._task_seq += 1
+                tid = self._task_seq
+                self._active_tasks[tid] = {"prompt": prompt.strip()[:120], "started": time.monotonic()}
             try:
                 user_text = prompt.strip()
 
@@ -336,11 +364,13 @@ class TchikoAgentEngine:
                     self.record_turn("assistant", final_text)
                     suggested = extract_suggested_command(final_text)
                     if suggested:
-                        self.memory["last_suggested_command"] = suggested
-                        self._save_memory()
+                        with self._memory_lock:
+                            self.memory["last_suggested_command"] = suggested
+                            self._save_memory()
                     on_complete(final_text)
 
-                with self._prompt_lock:
+                # Allow up to 4 concurrent tasks in parallel (bounded by semaphore)
+                with self._task_semaphore:
                     self.record_turn("user", user_text)
                     self._backend_notes = []
                     asyncio.run(
@@ -361,6 +391,9 @@ class TchikoAgentEngine:
                 on_state_change("alert")
                 on_token(f"\n⚠️ Error: {exc}\n")
                 on_complete(f"Error: {exc}")
+            finally:
+                with self._memory_lock:
+                    self._active_tasks.pop(tid, None)
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
@@ -2318,11 +2351,19 @@ class TchikoAgentEngine:
         except Exception:
             return None
 
-    @staticmethod
-    def _list_ollama_models(base_url: str) -> List[Dict[str, Any]]:
+    _OLLAMA_MODELS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+
+    @classmethod
+    def _list_ollama_models(cls, base_url: str) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        cached = cls._OLLAMA_MODELS_CACHE.get(base_url)
+        if cached is not None and (now - cached[0]) < 60.0:
+            return cached[1]
         try:
             with urllib.request.urlopen(f"{base_url}/api/tags", timeout=2.0) as resp:
-                return list(json.loads(resp.read().decode("utf-8")).get("models", []))
+                models = list(json.loads(resp.read().decode("utf-8")).get("models", []))
+                cls._OLLAMA_MODELS_CACHE[base_url] = (now, models)
+                return models
         except Exception:
             return []
 
@@ -2366,6 +2407,7 @@ class TchikoAgentEngine:
         payload: Dict[str, Any] = {
             "model": model_name,
             "stream": True,
+            "keep_alive": "15m",
             # Ollama's default context window silently truncates the briefing plus tool results.
             "options": {"num_ctx": 16384},
             "messages": [{"role": "system", "content": sys_prompt}] + messages,
@@ -2504,6 +2546,18 @@ class TchikoAgentEngine:
             await self._stream_markdown(res.output, on_token)
             on_state_change("happy" if res.ok else "alert")
             on_complete(res.output)
+            return True
+
+        if lower in ("/tasks", "/jobs"):
+            running = self.list_active_tasks()
+            if not running:
+                out = "No other background tasks are currently running."
+            else:
+                rows = [f"- **Task #{t['id']}** (`{t['elapsed_sec']}s`): `{t['prompt']}`" for t in running]
+                out = f"### ⚡ Active Parallel Tasks ({len(running)})\n" + "\n".join(rows)
+            await self._stream_markdown(out, on_token)
+            on_state_change("idle")
+            on_complete(out)
             return True
 
         if lower == "/audit-log" or lower.startswith("/audit-log "):
@@ -2999,9 +3053,9 @@ class TchikoAgentEngine:
 
     @staticmethod
     async def _stream_markdown(text: str, on_token: Callable[[str], None]) -> None:
-        """Stream tokens smoothly into the active chat card."""
-        chunk_size = 24
+        """Stream tokens snappily into the active chat card."""
+        chunk_size = 96
         for i in range(0, len(text), chunk_size):
             on_token(text[i : i + chunk_size])
-            await asyncio.sleep(0.006)
+            await asyncio.sleep(0.001)
         on_token("\n")

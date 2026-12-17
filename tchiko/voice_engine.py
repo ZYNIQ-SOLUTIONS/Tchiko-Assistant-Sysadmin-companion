@@ -398,7 +398,7 @@ class TchikoVoiceEngine:
                         noise_floor = noise_floor * 0.96 + rms * 0.04
 
                     pre_buf.append(chunk)
-                    if rms >= threshold and not self._busy_agent:
+                    if rms >= threshold:
                         in_speech = True
                         speech_frames = list(pre_buf)
                         speech_chunks = 1
@@ -596,6 +596,7 @@ class TchikoVoiceEngine:
         payload = {
             "model": self.model_name,
             "stream": False,
+            "keep_alive": "15m",
             "options": {"num_predict": 48, "temperature": 0.6},
             "messages": [
                 {"role": "system", "content": system_prompt},

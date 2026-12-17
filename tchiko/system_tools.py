@@ -1216,13 +1216,18 @@ class LinuxSystemToolkit:
         if not clean_host:
             return ToolResult(ok=False, title="Invalid Host", output="Provide a hostname (e.g. `/tls github.com`).")
 
+        from concurrent.futures import ThreadPoolExecutor
+
         dns_cmd = f"dig +short {clean_host} 2>&1 || getent hosts {clean_host}"
-        dns_res = self.run_shell_command(dns_cmd, timeout=8)
         tls_cmd = (
             f"echo | openssl s_client -servername {clean_host} -connect {clean_host}:443 2>/dev/null "
             f"| openssl x509 -noout -subject -issuer -dates -checkend 0 2>&1"
         )
-        tls_res = self.run_shell_command(tls_cmd, timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_dns = pool.submit(self.run_shell_command, dns_cmd, None, 8, False, True)
+            f_tls = pool.submit(self.run_shell_command, tls_cmd, None, 10, False, True)
+            dns_res = f_dns.result()
+            tls_res = f_tls.result()
 
         return ToolResult(
             ok=True,
@@ -1249,11 +1254,17 @@ class LinuxSystemToolkit:
         if not repo_dir.exists():
             return ToolResult(ok=False, title="Path Not Found", output=f"Directory not found: `{repo_dir}`")
 
-        st = self.run_shell_command("git status -sb", cwd=str(repo_dir), timeout=8)
-        if not st.ok:
-            return ToolResult(ok=False, title="Not a Git Repo", output=st.output, exit_code=st.exit_code)
-        lg = self.run_shell_command("git log -n 8 --oneline", cwd=str(repo_dir), timeout=8)
-        rem = self.run_shell_command("git remote -v", cwd=str(repo_dir), timeout=8)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_st = pool.submit(self.run_shell_command, "git status -sb", str(repo_dir), 8, False, True)
+            f_lg = pool.submit(self.run_shell_command, "git log -n 8 --oneline", str(repo_dir), 8, False, True)
+            f_rem = pool.submit(self.run_shell_command, "git remote -v", str(repo_dir), 8, False, True)
+            st = f_st.result()
+            if not st.ok:
+                return ToolResult(ok=False, title="Not a Git Repo", output=st.output, exit_code=st.exit_code)
+            lg = f_lg.result()
+            rem = f_rem.result()
 
         return ToolResult(
             ok=True,
@@ -1285,18 +1296,24 @@ class LinuxSystemToolkit:
                 exit_code=127,
             )
 
+        from concurrent.futures import ThreadPoolExecutor
+
         ns = re.sub(r"[^a-zA-Z0-9._-]", "", namespace.strip())
         ns_flag = f"-n {shlex.quote(ns)}" if ns else "-A"
-        ctx = self.run_shell_command("kubectl config current-context 2>&1", timeout=6, read_only=True)
-        nodes = self.run_shell_command("kubectl get nodes -o wide 2>&1 | head -n 30", timeout=10, read_only=True)
-        pods = self.run_shell_command(f"kubectl get pods {ns_flag} -o wide 2>&1 | head -n 45", timeout=10, read_only=True)
-        events = self.run_shell_command(
-            f"kubectl get events {ns_flag} --field-selector type!=Normal --sort-by='.lastTimestamp' 2>&1 | tail -n 20",
-            timeout=10,
-            read_only=True,
-        )
-        quotas = self.run_shell_command(f"kubectl get resourcequota {ns_flag} 2>&1 | head -n 20", timeout=8, read_only=True)
-        crds = self.run_shell_command("kubectl get crd --no-headers 2>&1 | wc -l", timeout=8, read_only=True)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_ctx = pool.submit(self.run_shell_command, "kubectl config current-context 2>&1", None, 6, False, True)
+            f_nodes = pool.submit(self.run_shell_command, "kubectl get nodes -o wide 2>&1 | head -n 30", None, 10, False, True)
+            f_pods = pool.submit(self.run_shell_command, f"kubectl get pods {ns_flag} -o wide 2>&1 | head -n 45", None, 10, False, True)
+            f_events = pool.submit(
+                self.run_shell_command,
+                f"kubectl get events {ns_flag} --field-selector type!=Normal --sort-by='.lastTimestamp' 2>&1 | tail -n 20",
+                None, 10, False, True,
+            )
+            f_quotas = pool.submit(self.run_shell_command, f"kubectl get resourcequota {ns_flag} 2>&1 | head -n 20", None, 8, False, True)
+            f_crds = pool.submit(self.run_shell_command, "kubectl get crd --no-headers 2>&1 | wc -l", None, 8, False, True)
+            ctx, nodes, pods, events, quotas, crds = (
+                f_ctx.result(), f_nodes.result(), f_pods.result(), f_events.result(), f_quotas.result(), f_crds.result()
+            )
 
         return ToolResult(
             ok=True,
@@ -1314,15 +1331,18 @@ class LinuxSystemToolkit:
 
     # ── P1: Log Rotation & Journald Management ───────────────────────────────
     def audit_log_sizes(self) -> ToolResult:
-        """Audit `/var/log` disk usage and systemd journald size to prevent disk exhaustion."""
-        j_usage = (
-            self.run_shell_command("journalctl --disk-usage 2>&1", timeout=8, read_only=True).output
-            if shutil.which("journalctl")
-            else "journalctl not available"
-        )
-        var_log = self.run_shell_command(
-            "du -sh /var/log/* 2>/dev/null | sort -hr | head -n 15", timeout=10, read_only=True
-        ).output
+        """Audit `/var/log` disk usage and systemd journald size in parallel."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_j = (
+                pool.submit(self.run_shell_command, "journalctl --disk-usage 2>&1", None, 8, False, True)
+                if shutil.which("journalctl")
+                else None
+            )
+            f_v = pool.submit(self.run_shell_command, "du -sh /var/log/* 2>/dev/null | sort -hr | head -n 15", None, 10, False, True)
+            j_usage = f_j.result().output if f_j is not None else "journalctl not available"
+            var_log = f_v.result().output
         return ToolResult(
             ok=True,
             title="Log & Journald Disk Audit",

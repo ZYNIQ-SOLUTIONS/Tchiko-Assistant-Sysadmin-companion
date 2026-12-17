@@ -14,6 +14,7 @@ All styling comes from `tchiko/ui_theme.py`.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import html
 import os
@@ -68,6 +69,27 @@ SLASH_MENU: List[Tuple[str, str]] = [
 MAX_TIMELINE_ROWS = 400
 
 
+@dataclass
+class _ReplyTask:
+    """Isolated UI state for one concurrently executing prompt in the chat feed."""
+
+    task_id: int
+    prompt: str
+    from_voice: bool
+    stream_label: Gtk.Label
+    content: Gtk.Box
+    chip_row: Gtk.Box
+    chip_label: Gtk.Label
+    footer: Gtk.Box
+    meta: Gtk.Label
+    started: float = field(default_factory=time.monotonic)
+    tokens: List[str] = field(default_factory=list)
+    flush_id: Optional[int] = None
+    tools: int = 0
+    pending_clarification: Optional[Dict[str, Any]] = None
+    pending_exp_events: List[Dict[str, Any]] = field(default_factory=list)
+
+
 class TchikoAssistantWindow(Gtk.Window):
     """Chat, system overview and agent activity for Tchiko."""
 
@@ -101,23 +123,12 @@ class TchikoAssistantWindow(Gtk.Window):
         self._approve_cb: Optional[Callable[[], None]] = None
         self._deny_cb: Optional[Callable[[], None]] = None
 
-        # State of the reply currently being streamed.
-        self._busy = False
-        self._stream_tokens: List[str] = []
-        self._stream_label: Optional[Gtk.Label] = None
-        self._stream_content: Optional[Gtk.Box] = None
-        self._stream_chip: Optional[Gtk.Box] = None
-        self._stream_chip_label: Optional[Gtk.Label] = None
-        self._stream_footer: Optional[Gtk.Box] = None
-        self._stream_meta: Optional[Gtk.Label] = None
-        self._stream_flush_id: Optional[int] = None
-        self._stream_started = 0.0
-        self._stream_tools = 0
+        # Active concurrent reply tasks (supports multiple parallel jobs at once).
+        self._task_seq = 0
+        self._active_tasks: Dict[int, _ReplyTask] = {}
         self._welcome: Optional[Gtk.Widget] = None
         self._welcome_avatar: Optional[Gtk.Image] = None
         self._side_margin = -1
-        self._pending_clarification: Optional[Dict[str, Any]] = None
-        self._pending_exp_events: List[Dict[str, Any]] = []
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
@@ -364,7 +375,7 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _sync_send_state(self) -> None:
-        self.send_btn.set_sensitive(not self._busy and bool(self.prompt_entry.get_text().strip()))
+        self.send_btn.set_sensitive(bool(self.prompt_entry.get_text().strip()))
 
     def _refresh_cwd(self) -> None:
         cwd = str(self.engine.memory.get("cwd", "~"))
@@ -721,7 +732,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self._dispatch_prompt(cmd)
 
     def _on_new_chat(self, *_args: Any) -> None:
-        if self._busy:
+        if self._active_tasks:
             return
         for child in list(self.feed_box.get_children()):
             self.feed_box.remove(child)
@@ -731,49 +742,55 @@ class TchikoAssistantWindow(Gtk.Window):
         self.stack.set_visible_child_name("chat")
         self.prompt_entry.grab_focus()
 
-    # ── Sending & streaming ──────────────────────────────────────────────────
+    # ── Sending & concurrent streaming ───────────────────────────────────────
     def _on_send_clicked(self, *_args: Any) -> None:
         prompt = self.prompt_entry.get_text().strip()
-        if not prompt or self._busy:
+        if not prompt:
             return
         self.prompt_entry.set_text("")
         self._dispatch_prompt(prompt)
 
     def _mirror_to_bubble(self, text: str) -> None:
         if self._bubble_listener is not None:
-            self._bubble_listener(text)
+            n = len(self._active_tasks)
+            prefix = f"*[{n} tasks running]*\n" if n > 1 and not text.startswith("*[") else ""
+            self._bubble_listener(prefix + text)
+
+    def _refresh_multi_status(self, state: str, fallback_text: str) -> None:
+        n = len(self._active_tasks)
+        if n > 1:
+            self._set_status("executing", f"{n} tasks running…")
+        elif n == 1:
+            self._set_status(state, fallback_text)
+        else:
+            self._set_status("idle", "Ready")
 
     def _dispatch_prompt(self, prompt: str, from_voice: bool = False) -> None:
-        if self._busy:
-            self._mirror_to_bubble("Still working on the last request — I'll take this one right after.")
-            self.prompt_entry.set_text(prompt)
-            return
-        self._busy = True
         self._last_prompt_text = prompt
         self._last_prompt_from_voice = bool(from_voice)
         self._sync_send_state()
         self._hide_welcome()
 
+        self._task_seq += 1
+        tid = self._task_seq
         ts = datetime.now().strftime("%H:%M")
         self._append_user_bubble(prompt)
-        self._create_reply(ts)
+        task = self._create_reply_task(tid, prompt, from_voice, ts)
+        self._active_tasks[tid] = task
         self._scroll_feed_to_bottom(force=True)
-        self._set_status("thinking", "Thinking…")
-
-        self._pending_clarification = None
-        self._pending_exp_events = []
+        self._refresh_multi_status("thinking", "Thinking…")
 
         self.engine.process_prompt_async(
             prompt=prompt,
-            on_thought=lambda th: GLib.idle_add(self._on_thought_update, th),
-            on_tool_call=lambda name, args: GLib.idle_add(self._on_tool_update, name, args),
-            on_token=lambda tok: GLib.idle_add(self._append_token, tok),
-            on_complete=lambda _full: GLib.idle_add(self._on_response_complete),
-            on_state_change=lambda st: GLib.idle_add(self._on_engine_state, st),
+            on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
+            on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
+            on_token=lambda tok, _id=tid: GLib.idle_add(self._append_token, _id, tok),
+            on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id),
+            on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
             on_approval_needed=lambda cmd, yes, no: GLib.idle_add(self._prompt_inline_approval, cmd, yes, no),
-            on_clarification_needed=lambda payload: GLib.idle_add(self._on_clarification_needed, payload),
-            on_experience_event=lambda payload: GLib.idle_add(self._on_experience_event, payload),
-            on_phase=lambda phase, text: GLib.idle_add(self._on_phase_update, phase, text),
+            on_clarification_needed=lambda payload, _id=tid: GLib.idle_add(self._on_clarification_needed, _id, payload),
+            on_experience_event=lambda payload, _id=tid: GLib.idle_add(self._on_experience_event, _id, payload),
+            on_phase=lambda phase, text, _id=tid: GLib.idle_add(self._on_phase_update, _id, phase, text),
         )
 
     def _append_user_bubble(self, text: str) -> None:
@@ -788,13 +805,14 @@ class TchikoAssistantWindow(Gtk.Window):
         self.feed_box.pack_start(row, False, False, 0)
         row.show_all()
 
-    def _create_reply(self, ts: str) -> None:
+    def _create_reply_task(self, tid: int, prompt: str, from_voice: bool, ts: str) -> _ReplyTask:
         reply = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
 
         head = Gtk.Label(xalign=0.0)
+        tag = f"  ·  #{tid}" if len(self._active_tasks) >= 1 else ""
         head.set_markup(
             f"<span foreground='{ui.ACCENT}'>●</span>  <b>Tchiko</b>"
-            f"<span size='small' foreground='{ui.TEXT_MUTED}'>   {ts}</span>"
+            f"<span size='small' foreground='{ui.TEXT_MUTED}'>   {ts}{tag}</span>"
         )
         reply.pack_start(head, False, False, 0)
 
@@ -824,43 +842,52 @@ class TchikoAssistantWindow(Gtk.Window):
         footer.pack_start(meta, False, False, 0)
         footer.set_no_show_all(True)
         reply.pack_start(footer, False, False, 0)
-        copy_btn.connect("clicked", lambda b: self._copy_to_clipboard(getattr(content, "_raw_text", ""), b))
-
-        self._stream_tokens = []
-        self._stream_label = stream_lbl
-        self._stream_content = content
-        self._stream_chip = chip_row
-        self._stream_chip_label = chip_lbl
-        self._stream_footer = footer
-        self._stream_meta = meta
-        self._stream_started = time.monotonic()
-        self._stream_tools = 0
+        copy_btn.connect("clicked", lambda b, c=content: self._copy_to_clipboard(getattr(c, "_raw_text", ""), b))
 
         self.feed_box.pack_start(reply, False, False, 0)
         reply.show_all()
 
-    def _set_chip(self, text: str) -> None:
-        if self._stream_chip_label is not None:
-            self._stream_chip_label.set_text(" ".join(text.split())[:160])
+        return _ReplyTask(
+            task_id=tid,
+            prompt=prompt,
+            from_voice=from_voice,
+            stream_label=stream_lbl,
+            content=content,
+            chip_row=chip_row,
+            chip_label=chip_lbl,
+            footer=footer,
+            meta=meta,
+        )
 
-    def _on_thought_update(self, thought_text: str) -> bool:
+    @staticmethod
+    def _set_task_chip(task: Optional[_ReplyTask], text: str) -> None:
+        if task is not None:
+            task.chip_label.set_text(" ".join(text.split())[:160])
+
+    def _on_thought_update(self, tid: int, thought_text: str) -> bool:
+        task = self._active_tasks.get(tid)
         self._append_activity("think", thought_text)
-        self._set_chip(thought_text)
-        if not self._stream_tokens:
+        self._set_task_chip(task, thought_text)
+        if task is not None and not task.tokens:
             self._mirror_to_bubble(f"*{thought_text}*")
         return False
 
-    def _on_phase_update(self, phase: str, text: str) -> bool:
+    def _on_phase_update(self, tid: int, phase: str, text: str) -> bool:
+        task = self._active_tasks.get(tid)
         self._append_activity(phase.lower(), text)
-        self._set_chip(f"[{phase}] {text}")
+        self._set_task_chip(task, f"[{phase}] {text}")
         return False
 
-    def _on_clarification_needed(self, payload: Dict[str, Any]) -> bool:
-        self._pending_clarification = dict(payload)
+    def _on_clarification_needed(self, tid: int, payload: Dict[str, Any]) -> bool:
+        task = self._active_tasks.get(tid)
+        if task is not None:
+            task.pending_clarification = dict(payload)
         return False
 
-    def _on_experience_event(self, payload: Dict[str, Any]) -> bool:
-        self._pending_exp_events.append(dict(payload))
+    def _on_experience_event(self, tid: int, payload: Dict[str, Any]) -> bool:
+        task = self._active_tasks.get(tid)
+        if task is not None:
+            task.pending_exp_events.append(dict(payload))
         return False
 
     def _open_experience(self, slug: str) -> None:
@@ -949,96 +976,100 @@ class TchikoAssistantWindow(Gtk.Window):
         banner.pack_end(open_btn, False, False, 0)
         container.pack_start(banner, False, False, 0)
 
-    def _on_tool_update(self, name: str, args: str) -> bool:
-        self._stream_tools += 1
+    def _on_tool_update(self, tid: int, name: str, args: str) -> bool:
+        task = self._active_tasks.get(tid)
+        if task is not None:
+            task.tools += 1
         self._append_activity("tool", f"{name}  {args}")
-        self._set_chip(f"Running {name}…")
-        self._set_status("executing", f"Running {name}…")
+        self._set_task_chip(task, f"Running {name}…")
+        self._refresh_multi_status("executing", f"Running {name}…")
         if self.on_tool_progress is not None:
             try:
                 self.on_tool_progress(name, args)
             except Exception:
                 pass
-        if not self._stream_tokens:
+        if task is not None and not task.tokens:
             self._mirror_to_bubble(f"*Running `{name}`…*")
         return False
 
-    def _on_engine_state(self, state: str) -> bool:
-        if self._busy and state in ("idle", "happy"):
-            # Final states are applied by _on_response_complete once the reply is rendered.
-            self.on_ghost_state(state, None)
+    def _on_engine_state(self, tid: int, state: str) -> bool:
+        if tid in self._active_tasks and state in ("idle", "happy"):
+            if len(self._active_tasks) <= 1:
+                self.on_ghost_state(state, None)
             return False
         texts = {"idle": "Ready", "happy": "Ready", "thinking": "Thinking…", "executing": "Working…", "alert": "Needs attention"}
         self._mini_renderer.set_emotion(state, duration=4.0)
-        self._set_status(state, texts.get(state, state.capitalize()))
+        self._refresh_multi_status(state, texts.get(state, state.capitalize()))
         self.on_ghost_state(state, None)
         return False
 
-    def _append_token(self, token: str) -> bool:
-        self._stream_tokens.append(token)
-        if self._stream_flush_id is None:
-            # Coalesce bursts of tokens into one repaint.
-            self._stream_flush_id = GLib.timeout_add(45, self._flush_stream)
+    def _append_token(self, tid: int, token: str) -> bool:
+        task = self._active_tasks.get(tid)
+        if task is None:
+            return False
+        task.tokens.append(token)
+        if task.flush_id is None:
+            task.flush_id = GLib.timeout_add(35, self._flush_stream, tid)
         return False
 
-    def _flush_stream(self) -> bool:
-        self._stream_flush_id = None
-        current = "".join(self._stream_tokens)
-        if self._stream_label is not None and current.strip():
-            self._stream_label.set_markup(ui.streaming_markup(current))
-            self._stream_label.show()
+    def _flush_stream(self, tid: int) -> bool:
+        task = self._active_tasks.get(tid)
+        if task is None:
+            return False
+        task.flush_id = None
+        current = "".join(task.tokens)
+        if current.strip():
+            task.stream_label.set_markup(ui.streaming_markup(current))
+            task.stream_label.show()
             self._scroll_feed_to_bottom()
         self._mirror_to_bubble(current)
         return False
 
-    def _on_response_complete(self) -> bool:
-        if self._stream_flush_id is not None:
-            GLib.source_remove(self._stream_flush_id)
-            self._stream_flush_id = None
-        full_raw = "".join(self._stream_tokens).strip()
-        if self._stream_content is not None:
-            self._stream_content._raw_text = full_raw
-            self._render_reply(self._stream_content, full_raw or "*(no reply)*")
-            if self._pending_exp_events:
-                for ev in self._pending_exp_events:
-                    self._render_experience_banner(self._stream_content, ev)
-            if self._pending_clarification is not None:
-                self._render_clarification_card(self._stream_content, self._pending_clarification)
-            self._stream_content.show_all()
-        if self._stream_chip is not None:
-            # Destroy rather than hide: the window is re-shown with show_all() on every toggle.
-            self._stream_chip.destroy()
-        if self._stream_footer is not None and self._stream_meta is not None:
-            elapsed = time.monotonic() - self._stream_started
-            took = f"{elapsed:.1f}s" if elapsed < 60 else f"{int(elapsed // 60)}m {int(elapsed % 60)}s"
-            tools = self._stream_tools
-            parts = ([f"{tools} tool call{'s' if tools != 1 else ''}"] if tools else []) + [took]
-            self._stream_meta.set_markup(f"<span size='small'>{'  ·  '.join(parts)}</span>")
-            self._stream_footer.set_no_show_all(False)
-            self._stream_footer.show_all()
-        self._stream_label = None
-        self._stream_chip = None
-        self._stream_chip_label = None
-        has_clarification = self._pending_clarification is not None
-        self._pending_clarification = None
-        self._pending_exp_events = []
+    def _on_response_complete(self, tid: int) -> bool:
+        task = self._active_tasks.pop(tid, None)
+        if task is None:
+            return False
+        if task.flush_id is not None:
+            GLib.source_remove(task.flush_id)
+            task.flush_id = None
+        full_raw = "".join(task.tokens).strip()
+        task.content._raw_text = full_raw
+        self._render_reply(task.content, full_raw or "*(no reply)*")
+        if task.pending_exp_events:
+            for ev in task.pending_exp_events:
+                self._render_experience_banner(task.content, ev)
+        if task.pending_clarification is not None:
+            self._render_clarification_card(task.content, task.pending_clarification)
+        task.content.show_all()
+        task.chip_row.destroy()
 
+        elapsed = time.monotonic() - task.started
+        took = f"{elapsed:.1f}s" if elapsed < 60 else f"{int(elapsed // 60)}m {int(elapsed % 60)}s"
+        tools = task.tools
+        parts = ([f"{tools} tool call{'s' if tools != 1 else ''}"] if tools else []) + [took]
+        task.meta.set_markup(f"<span size='small'>{'  ·  '.join(parts)}</span>")
+        task.footer.set_no_show_all(False)
+        task.footer.show_all()
+
+        has_clarification = task.pending_clarification is not None
         if full_raw:
             self._mirror_to_bubble(full_raw)
-        self._busy = False
         self._sync_send_state()
         self._refresh_cwd()
         if self.on_response_done is not None:
             try:
-                self.on_response_done(self._last_prompt_text, full_raw, self._last_prompt_from_voice)
+                self.on_response_done(task.prompt, full_raw, task.from_voice)
             except Exception:
                 pass
         if has_clarification:
             self._mini_renderer.set_emotion("thinking", duration=4.0)
-            self._set_status("thinking", "Waiting for your answer")
+            self._refresh_multi_status("thinking", "Waiting for your answer")
+        elif self._active_tasks:
+            self._refresh_multi_status("executing", f"{len(self._active_tasks)} task(s) still running…")
         else:
             self._mini_renderer.set_emotion("happy", duration=4.0)
             self._set_status("idle", "Ready")
+            self.on_ghost_state("happy", None)
         self._scroll_feed_to_bottom()
         return False
 
@@ -1086,7 +1117,6 @@ class TchikoAssistantWindow(Gtk.Window):
         self._deny_cb = deny_cb
         self.approval_cmd_lbl.set_text(cmd)
         self.approval_cmd_lbl.set_tooltip_text(cmd)
-        self._set_chip("Waiting for your approval…")
         self._set_status("alert", "Waiting for approval")
         self.approval_bar.set_no_show_all(False)
         self.approval_bar.show_all()
