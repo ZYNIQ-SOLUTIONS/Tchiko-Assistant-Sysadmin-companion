@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import cairo
@@ -137,6 +138,16 @@ class FloatingGhostWidget(Gtk.Window):
         self._pet_hovered = False
         self._dock_hovered = False
         self._last_reanchor_size: Tuple[int, int] = (0, 0)
+        # Edge auto-hide / wall-peek state
+        self._last_activity_ts: float = time.monotonic()
+        self._edge_hidden: bool = False
+        self._peek_side: int = 0
+        self._sliding_edge: bool = False
+        self._edge_slide_start_x: int = 960
+        self._edge_slide_target_x: int = 960
+        self._edge_slide_progress: float = 1.0
+        self._edge_slide_duration: float = 0.30
+        self._input_region_clipped: bool = False
 
         self._apply_transparent_css()
         self._setup_window_properties()
@@ -440,7 +451,7 @@ class FloatingGhostWidget(Gtk.Window):
         GLib.idle_add(self._reanchor_to_pet)
 
     def _reanchor_to_pet(self) -> bool:
-        if self._dragging or not self.get_realized():
+        if self._dragging or self._edge_hidden or self._sliding_edge or not self.get_realized():
             return False
         pet_alloc = self.event_box.get_allocation()
         win_alloc = self.get_allocation()
@@ -463,6 +474,100 @@ class FloatingGhostWidget(Gtk.Window):
             self.move(int(clamped_x), int(clamped_y))
         return False
 
+    # ── Edge auto-hide ("peeking behind a wall") ──────────────────────────────
+    def _compute_edge_target(self) -> Tuple[int, int]:
+        """Return (side, edge_x) for the nearest horizontal screen edge (-1=left, +1=right)."""
+        wx, _wy, ww, _wh = self._get_workarea(self._anchor_x, self._anchor_y)
+        pet_cx = self._anchor_x + self._width / 2.0
+        mon_cx = wx + ww / 2.0
+        if pet_cx >= mon_cx:
+            return 1, int(wx + ww - self._width)
+        return -1, int(wx)
+
+    def _should_auto_hide(self) -> bool:
+        """Return True when Tchiko is idle and allowed to tuck behind the nearest screen edge."""
+        ghost_cfg = self.config.data.get("ghost_widget", {})
+        if not bool(ghost_cfg.get("auto_hide_edge", True)):
+            return False
+        if self._dragging or self._pet_hovered or self._dock_hovered or self._bubble_hovered:
+            return False
+        if self._voice_active:
+            return False
+        if self._agent_state in ("thinking", "executing", "alert"):
+            return False
+        if (
+            self.quick_pill.get_visible()
+            or self.bubble_eb.get_visible()
+            or self.desktop_stop_btn.get_visible()
+        ):
+            return False
+        return True
+
+    def _touch_activity(self, wake: bool = True) -> None:
+        """Record user/agent interaction and optionally slide Tchiko back out from the screen edge."""
+        self._last_activity_ts = time.monotonic()
+        if wake and self._edge_hidden:
+            self._unhide_from_edge()
+
+    def _hide_to_edge(self) -> None:
+        """Slide Tchiko to the nearest horizontal screen edge so only ~25% peeks out."""
+        if self._edge_hidden:
+            return
+        self._hide_hover_dock()
+        side, edge_x = self._compute_edge_target()
+        cur_x, _cur_y = self.get_position()
+        self._edge_hidden = True
+        self._peek_side = side
+        self._edge_slide_start_x = int(cur_x)
+        self._edge_slide_target_x = int(edge_x)
+        self._edge_slide_progress = 0.0
+        self._edge_slide_duration = 0.32
+        self._sliding_edge = True
+        self.renderer.peek_side = side
+        self.renderer.target_peek = 1.0
+        if self.renderer.state == "sleepy":
+            self.renderer.state = "idle"
+
+    def _unhide_from_edge(self) -> None:
+        """Smoothly slide Tchiko back out from behind the screen edge to its anchored position."""
+        if not self._edge_hidden and self.renderer.target_peek == 0.0:
+            return
+        self._edge_hidden = False
+        self.renderer.target_peek = 0.0
+        self._update_input_region(force_full=True)
+        cur_x, _cur_y = self.get_position()
+        self._edge_slide_start_x = int(cur_x)
+        self._edge_slide_target_x = int(self._anchor_x)
+        self._edge_slide_progress = 0.0
+        self._edge_slide_duration = 0.26
+        self._sliding_edge = True
+        self.renderer.trigger_boop_squish()
+
+    def _update_input_region(self, force_full: bool = False) -> None:
+        """Clip window input hit-testing to the visible peeking quarter when edge-hidden."""
+        if not self.get_realized():
+            return
+        if force_full or not self._edge_hidden or self._peek_side == 0:
+            if self._input_region_clipped:
+                try:
+                    self.input_shape_combine_region(None)
+                except Exception:
+                    pass
+                self._input_region_clipped = False
+            return
+
+        alloc = self.get_allocation()
+        win_w = max(self._width, int(alloc.width))
+        win_h = max(self._height, int(alloc.height))
+        strip_w = max(32, int(round(self._width * 0.28)))
+        rx = max(0, win_w - strip_w) if self._peek_side > 0 else 0
+        try:
+            region = cairo.Region(cairo.RectangleInt(rx, 0, strip_w, win_h))
+            self.input_shape_combine_region(region)
+            self._input_region_clipped = True
+        except Exception:
+            pass
+
     def set_live_vision_active(self, active: bool, detail: str = "") -> None:
         """Highlight the Live Vision camera button on Tchiko's hover dock when PipeWire stream is active."""
         GLib.idle_add(self._apply_live_vision_active, active, detail)
@@ -484,6 +589,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _apply_desktop_control_active(self, active: bool, label: str) -> bool:
         if active:
+            self._touch_activity(wake=True)
             self.desktop_stop_btn.set_label(f"⏹ Stop · {label[:26]}" if label else "⏹ Stop Desktop Control")
             self.desktop_stop_btn.set_no_show_all(False)
             self.desktop_stop_btn.show()
@@ -512,6 +618,7 @@ class FloatingGhostWidget(Gtk.Window):
             pill_ctx.remove_class(cls)
 
         if active:
+            self._touch_activity(wake=True)
             dock_ctx.add_class("voice-active")
             self.dock_voice_btn.set_tooltip_text("Live Voice ON · Click to turn off")
             icons = {
@@ -601,6 +708,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _on_dock_enter(self, *_args: Any) -> bool:
         self._dock_hovered = True
+        self._touch_activity(wake=True)
         if self._dock_hide_timer is not None:
             GLib.source_remove(self._dock_hide_timer)
             self._dock_hide_timer = None
@@ -624,6 +732,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def show_quick_input(self) -> None:
         """Show and focus the quick-input bar below Tchiko."""
+        self._touch_activity(wake=True)
         self._hide_hover_dock()
         self.quick_pill.set_no_show_all(False)
         self.quick_pill.show_all()
@@ -698,6 +807,7 @@ class FloatingGhostWidget(Gtk.Window):
     def _apply_speech_bubble(self, text: str, is_markup: bool, auto_hide_sec: int) -> bool:
         if not self.config.data.get("ghost_widget", {}).get("show_speech_bubble", True):
             return False
+        self._touch_activity(wake=True)
         self.watchdog_action_row.hide()
         self._last_bubble_raw = text
         self.bubble_label.set_markup(text if is_markup else self._format_bubble_pango(text))
@@ -742,6 +852,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _on_bubble_enter(self, *_args: Any) -> bool:
         self._bubble_hovered = True
+        self._touch_activity(wake=False)
         return False
 
     def _on_bubble_leave(self, *_args: Any) -> bool:
@@ -777,6 +888,8 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _apply_state(self, state: str) -> bool:
         self._agent_state = state
+        if state not in ("idle", "sleepy"):
+            self._touch_activity(wake=True)
         self._sync_bubble_state_ui()
         duration = 0.0 if state in ("idle", "thinking", "executing") else 4.2
         self.renderer.set_emotion(state, duration=duration)
@@ -803,20 +916,52 @@ class FloatingGhostWidget(Gtk.Window):
         if abs(cfg_x - self._anchor_x) > 2 or abs(cfg_y - self._anchor_y) > 2:
             self._anchor_x = cfg_x
             self._anchor_y = cfg_y
+            self._touch_activity(wake=True)
             GLib.idle_add(self._reanchor_to_pet)
+
+        if not bool(ghost_cfg.get("auto_hide_edge", True)) and self._edge_hidden:
+            self._unhide_from_edge()
 
         self._render_frame()
 
     def _on_tick(self) -> bool:
-        speed = float(self.config.data.get("ghost_widget", {}).get("animation_speed", 1.0))
+        dt = 0.036
+        ghost_cfg = self.config.data.get("ghost_widget", {})
+        speed = float(ghost_cfg.get("animation_speed", 1.0))
         self._shake_energy = max(0.0, self._shake_energy - 1.5)
-        self.renderer.step(0.036, speed=speed)
+
+        # Auto-hide to nearest horizontal screen edge after idle timeout
+        if not self._edge_hidden and self._should_auto_hide():
+            delay = max(3.0, float(ghost_cfg.get("auto_hide_delay", 15)))
+            if (time.monotonic() - self._last_activity_ts) >= delay:
+                self._hide_to_edge()
+
+        # Smoothly slide window horizontally to/from the wall edge
+        if self._sliding_edge and not self._dragging:
+            self._edge_slide_progress = min(
+                1.0, self._edge_slide_progress + dt / max(0.05, self._edge_slide_duration)
+            )
+            ease = 1.0 - (1.0 - self._edge_slide_progress) ** 3
+            nx = int(round(self._edge_slide_start_x + (self._edge_slide_target_x - self._edge_slide_start_x) * ease))
+            self.move(nx, int(self._anchor_y))
+            if self._edge_slide_progress >= 1.0:
+                self._sliding_edge = False
+                if self._edge_hidden:
+                    self._update_input_region(force_full=False)
+                else:
+                    self._update_input_region(force_full=True)
+                    self._reanchor_to_pet()
+        elif self._edge_hidden and not self._input_region_clipped and self.renderer.peek_progress >= 0.85:
+            self._update_input_region(force_full=False)
+
+        self.renderer.step(dt, speed=speed)
         self._render_frame()
         return True
 
     # ── Pointer interactions ──────────────────────────────────────────────────
     def _on_enter_notify(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
         self._pet_hovered = True
+        self._touch_activity(wake=True)
         self.renderer.hovered = True
         self._last_local_x = event.x
         self._last_local_y = event.y
@@ -827,6 +972,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _on_leave_notify(self, _widget: Gtk.Widget, _event: Gdk.EventCrossing) -> bool:
         self._pet_hovered = False
+        self._touch_activity(wake=False)
         self.renderer.hovered = False
         self.renderer.target_look_x = 0.0
         self.renderer.target_look_y = 0.0
@@ -835,6 +981,7 @@ class FloatingGhostWidget(Gtk.Window):
 
     def _on_scroll_event(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
         """Scroll wheel on Tchiko cycles through pet moods."""
+        self._touch_activity(wake=True)
         if event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.RIGHT):
             self._emotion_idx = (self._emotion_idx + 1) % len(EMOTION_LIST)
         else:
@@ -844,6 +991,7 @@ class FloatingGhostWidget(Gtk.Window):
         return True
 
     def _on_motion_notify(self, widget: Gtk.Widget, event: Gdk.EventMotion) -> bool:
+        self._touch_activity(wake=True)
         alloc = widget.get_allocation()
         if alloc.width > 0 and alloc.height > 0:
             self.renderer.target_look_x = (event.x - alloc.width / 2.0) / (alloc.width / 2.0)
@@ -880,6 +1028,7 @@ class FloatingGhostWidget(Gtk.Window):
         return True
 
     def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        self._touch_activity(wake=True)
         self.renderer.trigger_boop_squish()
         if event.button == 1:
             if event.type == Gdk.EventType._2BUTTON_PRESS:
@@ -888,6 +1037,7 @@ class FloatingGhostWidget(Gtk.Window):
                 self.on_open_settings()
                 return True
             self._dragging = True
+            self._sliding_edge = False
             self._drag_moved = False
             self._press_root_x = event.x_root
             self._press_root_y = event.y_root
@@ -908,6 +1058,7 @@ class FloatingGhostWidget(Gtk.Window):
         return False
 
     def _on_button_release(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        self._touch_activity(wake=False)
         if event.button == 1 and self._dragging:
             self._dragging = False
             if self._drag_moved:
@@ -986,6 +1137,10 @@ class FloatingGhostWidget(Gtk.Window):
             voices_sub.append(v_item)
 
         menu.append(Gtk.SeparatorMenuItem())
+        auto_hide_item = Gtk.CheckMenuItem(label="Auto-hide to screen edge")
+        auto_hide_item.set_active(bool(self.config.data.get("ghost_widget", {}).get("auto_hide_edge", True)))
+        auto_hide_item.connect("toggled", self._on_toggle_auto_hide_menu)
+        menu.append(auto_hide_item)
         perm_item = Gtk.CheckMenuItem(label="Full system access")
         perm_item.set_active(self.config.is_all_permissions_approved())
         perm_item.connect("toggled", lambda item: self.config.set_all_permissions(item.get_active()))
@@ -999,6 +1154,13 @@ class FloatingGhostWidget(Gtk.Window):
 
         menu.show_all()
         menu.popup_at_pointer(event)
+
+    def _on_toggle_auto_hide_menu(self, item: Gtk.CheckMenuItem) -> None:
+        enabled = item.get_active()
+        self.config.data.setdefault("ghost_widget", {})["auto_hide_edge"] = enabled
+        self.config.save(notify=True)
+        if not enabled and self._edge_hidden:
+            self._unhide_from_edge()
 
     def _set_theme(self, theme_key: str) -> None:
         if theme_key in THEMES:
@@ -1040,6 +1202,7 @@ class FloatingGhostWidget(Gtk.Window):
         _time: int,
     ) -> None:
         """Handle files, directories, or text dropped onto Tchiko."""
+        self._touch_activity(wake=True)
         from pathlib import Path
         from urllib.parse import unquote, urlparse
 

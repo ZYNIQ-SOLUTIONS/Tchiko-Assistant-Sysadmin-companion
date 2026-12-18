@@ -122,6 +122,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "animation_speed": 1.0,
         "show_speech_bubble": True,
         "show_permission_badge": True,
+        "auto_hide_edge": True,
+        "auto_hide_delay": 15,
         "position_x": 1120,
         "position_y": 140,
     },
@@ -234,6 +236,9 @@ class ConfigManager:
             speed = ghost.get("animation_speed", 1.0)
             if not isinstance(speed, (int, float)) or not (0.1 <= speed <= 5.0):
                 errors.append(f"ghost_widget.animation_speed must be between 0.1 and 5.0, got {speed!r}.")
+            auto_hide_delay = ghost.get("auto_hide_delay", 15)
+            if not isinstance(auto_hide_delay, (int, float)) or isinstance(auto_hide_delay, bool) or not (3 <= auto_hide_delay <= 300):
+                errors.append(f"ghost_widget.auto_hide_delay must be between 3 and 300, got {auto_hide_delay!r}.")
 
         learning = self.data.get("learning")
         if isinstance(learning, dict):

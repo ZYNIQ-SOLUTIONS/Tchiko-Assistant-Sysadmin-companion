@@ -164,6 +164,10 @@ class SvgGhostRenderer:
         self._listen_blend: float = 0.0
         self._antenna_x: float = 0.0
         self._antenna_vx: float = 0.0
+        # Edge wall-peek state (-1 = left wall, +1 = right wall, 0 = none)
+        self.peek_side: int = 0
+        self.peek_progress: float = 0.0
+        self.target_peek: float = 0.0
 
     def set_emotion(self, emotion: str, duration: float = 4.0) -> None:
         """Trigger an expressive BoopFace mood and spring bounce."""
@@ -218,6 +222,17 @@ class SvgGhostRenderer:
         target_listen = 1.0 if self.listening else 0.0
         self._listen_blend += (target_listen - self._listen_blend) * min(1.0, dt * 10.0)
 
+        # Smooth wall-peek transition (tucking behind the left/right screen edge)
+        self.peek_progress += (self.target_peek - self.peek_progress) * min(1.0, dt * 8.5)
+        if abs(self.peek_progress - self.target_peek) < 0.005:
+            self.peek_progress = self.target_peek
+        if self.peek_progress == 0.0 and self.target_peek == 0.0:
+            self.peek_side = 0
+        elif self.peek_progress > 0.05 and self.peek_side != 0 and not self.hovered:
+            # Look curiously outward from behind the wall into the desktop
+            self.target_look_x = -float(self.peek_side) * 0.85 * self.peek_progress
+            self.target_look_y = math.sin(self.phase * 0.35) * 0.18 * self.peek_progress
+
         self.vel_x *= 0.82
         self.vel_y *= 0.82
         self.squish_boost *= 0.86
@@ -260,7 +275,7 @@ class SvgGhostRenderer:
                 self.state = "idle"
                 self.shockwave_prog = 0.0
         else:
-            if not self.hovered and not self.speaking and self.state == "idle":
+            if not self.hovered and not self.speaking and self.state == "idle" and self.peek_progress < 0.1:
                 self.idle_seconds += dt
                 if self.idle_seconds > 38.0:
                     self.state = "sleepy"
@@ -347,30 +362,38 @@ class SvgGhostRenderer:
             squish_x = 1.0 + math.sin(self.phase * 1.1) * 0.018 + jelly_wave
             squish_y = 1.0 - math.sin(self.phase * 1.1) * 0.018 - jelly_wave * 0.65
 
-        sway_x = math.cos(self.phase * 0.5) * 1.6
+        peek = self.peek_progress if self.peek_side != 0 else 0.0
+        sway_x = math.cos(self.phase * 0.5) * 1.6 * (1.0 - 0.7 * peek)
         think_tilt = -0.075 if self.state == "thinking" else 0.0
+        # Lean slightly outward from behind the wall so the peeking eye & head angle into the screen
+        peek_tilt = -float(self.peek_side) * 0.14 * peek
         tilt_rad = (
             think_tilt
+            + peek_tilt
             + (self.look_x * 0.095 * self._hover_blend)
             + max(-0.18, min(0.18, self.vel_x * 0.005))
         )
 
-        cr.translate(width / 2.0 + sway_x, height / 2.0 + bob_y + 9.0 * scale)
+        # Shift horizontally toward the wall edge so ~25% of Tchiko remains visible peeking out
+        peek_shift_x = float(self.peek_side) * peek * 152.0 * scale
+        cr.translate(width / 2.0 + sway_x + peek_shift_x, height / 2.0 + bob_y + 9.0 * scale)
         cr.scale(scale, scale)
 
-        # 1. Soft Radial Ground Shadow (replaces hard-edged gray oval)
-        shadow_scale = max(0.55, 1.0 - (-bob_y / 48.0)) * squish_x
-        cr.save()
-        cr.translate(0.0, 96.0 - bob_y * 0.55)
-        cr.scale(66.0 * shadow_scale, 11.5 * shadow_scale)
-        sh_grad = cairo.RadialGradient(0.0, 0.0, 0.08, 0.0, 0.0, 1.0)
-        sh_grad.add_color_stop_rgba(0.0, 0.01, 0.02, 0.04, 0.42 * opacity)
-        sh_grad.add_color_stop_rgba(0.55, 0.01, 0.02, 0.04, 0.18 * opacity)
-        sh_grad.add_color_stop_rgba(1.0, 0.01, 0.02, 0.04, 0.0)
-        cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * math.pi)
-        cr.set_source(sh_grad)
-        cr.fill()
-        cr.restore()
+        # 1. Soft Radial Ground Shadow (fades out when tucked behind a wall)
+        shadow_vis = max(0.0, 1.0 - peek * 1.25)
+        if shadow_vis > 0.01:
+            shadow_scale = max(0.55, 1.0 - (-bob_y / 48.0)) * squish_x
+            cr.save()
+            cr.translate(0.0, 96.0 - bob_y * 0.55)
+            cr.scale(66.0 * shadow_scale, 11.5 * shadow_scale)
+            sh_grad = cairo.RadialGradient(0.0, 0.0, 0.08, 0.0, 0.0, 1.0)
+            sh_grad.add_color_stop_rgba(0.0, 0.01, 0.02, 0.04, 0.42 * opacity * shadow_vis)
+            sh_grad.add_color_stop_rgba(0.55, 0.01, 0.02, 0.04, 0.18 * opacity * shadow_vis)
+            sh_grad.add_color_stop_rgba(1.0, 0.01, 0.02, 0.04, 0.0)
+            cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * math.pi)
+            cr.set_source(sh_grad)
+            cr.fill()
+            cr.restore()
 
         # 2. Ambient Glow Aura
         active_boost = 1.0 if self.state in ("executing", "thinking", "alert", "excited", "roar") else 0.0

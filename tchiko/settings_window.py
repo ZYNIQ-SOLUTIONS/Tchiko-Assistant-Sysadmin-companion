@@ -328,6 +328,25 @@ class TchikoSettingsWindow(Gtk.Window):
         self._row(behave, "Always on top", "Keep Tchiko above other windows", self.always_top_switch)
         self.bubble_switch = self._switch()
         self._row(behave, "Speech bubble", "Show replies in a bubble above Tchiko", self.bubble_switch)
+        self.auto_hide_switch = self._switch()
+        self._row(
+            behave,
+            "Auto-hide to screen edge",
+            "Tuck Tchiko behind the nearest screen edge when idle, leaving a quarter peeking out",
+            self.auto_hide_switch,
+        )
+        self.auto_hide_delay_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 120, 5)
+        self.auto_hide_delay_scale.set_draw_value(False)
+        self.auto_hide_delay_scale.set_size_request(220, -1)
+        self.auto_hide_delay_scale.connect("value-changed", self._on_field_changed)
+        self.auto_hide_delay_lbl = ui.label("", "dim", xalign=1.0)
+        self.auto_hide_delay_lbl.set_width_chars(6)
+        self._row(
+            behave,
+            "Auto-hide delay",
+            "Seconds of inactivity before Tchiko hides behind the screen edge",
+            self._with_value(self.auto_hide_delay_scale, self.auto_hide_delay_lbl),
+        )
         reset_btn = Gtk.Button(label="Reset position")
         reset_btn.get_style_context().add_class("tchiko-btn")
         reset_btn.connect("clicked", self._on_reset_position)
@@ -428,6 +447,9 @@ class TchikoSettingsWindow(Gtk.Window):
             self.speed_scale.set_value(float(ghost_cfg.get("animation_speed", 1.0)))
             self.always_top_switch.set_active(bool(ghost_cfg.get("always_on_top", True)))
             self.bubble_switch.set_active(bool(ghost_cfg.get("show_speech_bubble", True)))
+            self.auto_hide_switch.set_active(bool(ghost_cfg.get("auto_hide_edge", True)))
+            self.auto_hide_delay_scale.set_value(float(ghost_cfg.get("auto_hide_delay", 15)))
+            self.auto_hide_delay_scale.set_sensitive(bool(ghost_cfg.get("auto_hide_edge", True)))
             voice_cfg = data.get("voice", {})
             self.voice_enabled_switch.set_active(bool(voice_cfg.get("enabled", False)))
             self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "lfm3-audio:2b")))
@@ -448,6 +470,7 @@ class TchikoSettingsWindow(Gtk.Window):
         self.size_value_lbl.set_text(f"{int(self.size_scale.get_value())} px")
         self.opacity_value_lbl.set_text(f"{int(round(self.opacity_scale.get_value() * 100))}%")
         self.speed_value_lbl.set_text(f"{self.speed_scale.get_value():.1f}×")
+        self.auto_hide_delay_lbl.set_text(f"{int(self.auto_hide_delay_scale.get_value())} s")
         self.vision_steps_lbl.set_text(f"{int(self.vision_steps_scale.get_value())}")
 
     def _on_reset_position(self, *_args: Any) -> None:
@@ -505,6 +528,9 @@ class TchikoSettingsWindow(Gtk.Window):
         ghost_cfg["animation_speed"] = round(float(self.speed_scale.get_value()), 1)
         ghost_cfg["always_on_top"] = self.always_top_switch.get_active()
         ghost_cfg["show_speech_bubble"] = self.bubble_switch.get_active()
+        ghost_cfg["auto_hide_edge"] = self.auto_hide_switch.get_active()
+        ghost_cfg["auto_hide_delay"] = int(self.auto_hide_delay_scale.get_value())
+        self.auto_hide_delay_scale.set_sensitive(ghost_cfg["auto_hide_edge"])
 
         voice_cfg = self.config.data.setdefault("voice", {})
         voice_cfg["enabled"] = self.voice_enabled_switch.get_active()
