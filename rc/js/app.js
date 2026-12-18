@@ -675,6 +675,7 @@ class TchikoRCApp {
       });
     });
 
+    this._initBrainPage();
     this._initExperiencesPage();
     this._buildSettingsPage();
   }
@@ -948,8 +949,12 @@ class TchikoRCApp {
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.nav === view);
     });
+    if (view === 'experiences') {
+      view = 'brain';
+      this._switchBrainTab('experiences');
+    }
     $('app-shell')?.setAttribute('data-view', view);
-    for (const v of ['chat', 'system', 'experiences', 'activity', 'settings']) {
+    for (const v of ['chat', 'system', 'brain', 'activity', 'settings']) {
       const panel = $(`view-${v}`);
       if (!panel) continue;
       const show = v === view;
@@ -961,8 +966,10 @@ class TchikoRCApp {
       }
     }
     if (view === 'system') this._send({ type: 'request_telemetry' });
-    if (view === 'experiences') {
+    if (view === 'brain') {
+      this._renderBrainPage();
       this._renderExperiencesPage();
+      this._send({ type: 'brain_get' });
       this._send({ type: 'experiences_list' });
     }
     if (view === 'chat' && isDesktopPointer()) $('prompt-input').focus();
@@ -1077,6 +1084,12 @@ class TchikoRCApp {
         break;
       case 'experiences_sync':
         this._applyExperiencesSync(msg.experiences, msg.learning_metrics);
+        break;
+      case 'brain_sync':
+        if (msg.brain) this._applyBrainSync(msg.brain);
+        break;
+      case 'brain_result':
+        if (msg.output) showToast(msg.output);
         break;
       case 'experience_result':
         this._showExperienceResult(msg);
@@ -1216,6 +1229,9 @@ class TchikoRCApp {
     if (sync.config) this._applyConfig(sync.config);
     if (Array.isArray(sync.experiences) || sync.learning_metrics) {
       this._applyExperiencesSync(sync.experiences || [], sync.learning_metrics || null);
+    }
+    if (sync.brain) {
+      this._applyBrainSync(sync.brain);
     }
     this._applyAgentState(sync.status || 'idle', sync.mood || 'idle');
 
@@ -1626,9 +1642,329 @@ class TchikoRCApp {
     }
   }
 
-  // ── Experiences & Learning Dashboard ───────────────────────────────────────
+  // ── Adaptive Brain Dashboard ───────────────────────────────────────────────
+  _initBrainPage() {
+    if (!$('view-brain')) return;
+    this.state.brainTab = 'overview';
+    this.state.brainCat = 'all';
+    this.state.brainQuery = '';
+    this.state.brain = null;
+
+    document.querySelectorAll('[data-brain-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._switchBrainTab(btn.dataset.brainTab);
+      });
+    });
+
+    $('btn-brain-sync')?.addEventListener('click', () => {
+      this._send({ type: 'brain_consolidate' });
+      showToast('Consolidating Adaptive Brain…');
+    });
+
+    $('btn-brain-refresh')?.addEventListener('click', () => {
+      this._send({ type: 'brain_get' });
+    });
+
+    const submitTeach = () => {
+      const inp = $('brain-teach-input');
+      const fact = (inp?.value || '').trim();
+      if (!fact) return;
+      inp.value = '';
+      this._send({ type: 'brain_teach', fact, category: 'preference' });
+    };
+    $('btn-brain-teach')?.addEventListener('click', submitTeach);
+    $('brain-teach-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitTeach();
+      }
+    });
+
+    $('brain-k-search')?.addEventListener('input', (e) => {
+      this.state.brainQuery = (e.target.value || '').trim().toLowerCase();
+      this._renderBrainKnowledge();
+    });
+
+    document.querySelectorAll('[data-brain-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.brainCat = btn.dataset.brainCat || 'all';
+        document.querySelectorAll('[data-brain-cat]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.brainCat === this.state.brainCat);
+        });
+        this._renderBrainKnowledge();
+      });
+    });
+  }
+
+  _switchBrainTab(tab) {
+    const valid = ['overview', 'knowledge', 'profile', 'skills', 'experiences'];
+    const target = valid.includes(tab) ? tab : 'overview';
+    this.state.brainTab = target;
+    document.querySelectorAll('[data-brain-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.brainTab === target);
+    });
+    for (const t of valid) {
+      const el = $(`brain-panel-${t}`);
+      if (el) el.hidden = t !== target;
+    }
+    if (target === 'experiences') {
+      this._renderExperiencesPage();
+    }
+  }
+
+  _applyBrainSync(brain) {
+    this.state.brain = brain;
+    this._renderBrainPage();
+  }
+
+  _renderBrainPage() {
+    if (!$('view-brain') || !this.state.brain) return;
+    const { metrics, skills } = this.state.brain;
+    if (!metrics) return;
+    const lvl = metrics.level_info || { level: 1, rank: 'Spark', xp: 0, next_xp: 60, next_rank: 'Observer' };
+    const score = Number(metrics.adaptation_score || 0);
+    const src = (metrics.stats && metrics.stats.sources) || {};
+
+    if ($('brain-rank-badge')) {
+      $('brain-rank-badge').textContent = `Lv.${lvl.level} · ${lvl.rank} · ${Math.round(score)}%`;
+    }
+    if ($('brain-sync-meta')) {
+      const lastTs = (metrics.stats && metrics.stats.last_consolidated_at) || '';
+      $('brain-sync-meta').textContent = lastTs
+        ? `Last consolidated ${lastTs.slice(0, 19).replace('T', ' ')} UTC · Auto-sync every ${metrics.interval_min || 15}m`
+        : 'Unified self-learning intelligence across chats, commands, memory, skills & experiences.';
+    }
+    if ($('brain-kpi-score')) $('brain-kpi-score').textContent = `${score.toFixed(1)}%`;
+    if ($('brain-kpi-xp')) $('brain-kpi-xp').textContent = `${lvl.xp} / ${lvl.next_xp} XP → ${lvl.next_rank}`;
+    if ($('brain-kpi-nodes')) $('brain-kpi-nodes').textContent = String(metrics.total_knowledge || 0);
+    if ($('brain-kpi-pinned')) {
+      $('brain-kpi-pinned').textContent = `${metrics.pinned_count || 0} pinned · ${metrics.total_applied || 0} recalls`;
+    }
+    const totalSig = Number(src.messages || 0) + Number(src.audit_commands || 0) + Number(src.mem0_facts || 0);
+    if ($('brain-kpi-signals')) $('brain-kpi-signals').textContent = String(totalSig);
+    if ($('brain-kpi-sources')) {
+      $('brain-kpi-sources').textContent = `${metrics.active_sources || 0} / ${metrics.total_sources || 6} active sources`;
+    }
+
+    this._renderBrainCurveSvg(metrics.curve_points || []);
+    this._renderBrainPillars(metrics.pillars || {});
+    this._renderBrainRules((metrics.user_profile && metrics.user_profile.adaptation_rules) || []);
+    this._renderBrainKnowledge();
+    this._renderBrainProfile(metrics.user_profile || {}, metrics.system_profile || {});
+    this._renderBrainSkills(skills || []);
+  }
+
+  _renderBrainCurveSvg(pts) {
+    const host = $('brain-curve-svg');
+    if (!host) return;
+    if (!Array.isArray(pts) || pts.length < 2) {
+      host.innerHTML = '<p class="dim" style="padding:18px 8px;text-align:center;">Tap "Consolidate Now" to plot your Adaptive Brain learning curve.</p>';
+      return;
+    }
+    const w = 620, h = 156, pl = 34, pr = 36, pt = 14, pb = 22;
+    const pw = w - pl - pr, ph = h - pt - pb;
+    const maxK = Math.max(2, ...pts.map((p) => Number(p.knowledge_count || 0)));
+    const n = pts.length;
+    const xAt = (i) => pl + (pw * i) / Math.max(1, n - 1);
+    const kPts = pts.map((p, i) => [xAt(i), pt + ph * (1 - Number(p.knowledge_count || 0) / maxK)]);
+    const aPts = pts.map((p, i) => [xAt(i), pt + ph * (1 - Math.min(100, Math.max(0, Number(p.adaptation_score || 0))) / 100)]);
+    const rPts = pts.map((p, i) => [xAt(i), pt + ph * (1 - Math.min(100, Math.max(0, Number(p.success_rate || 0))) / 100)]);
+    const toD = (arr) => arr.map((c, i) => `${i === 0 ? 'M' : 'L'}${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+    const areaD = `${toD(kPts)} L${kPts[kPts.length - 1][0].toFixed(1)},${(pt + ph).toFixed(1)} L${kPts[0][0].toFixed(1)},${(pt + ph).toFixed(1)} Z`;
+    const lastK = kPts[kPts.length - 1];
+    const lastA = aPts[aPts.length - 1];
+
+    host.innerHTML = `
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img" aria-label="Adaptive Brain Learning Curve">
+        <defs>
+          <linearGradient id="brainFillGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.26"/>
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+          </linearGradient>
+        </defs>
+        <line x1="${pl}" y1="${pt}" x2="${pl + pw}" y2="${pt}" stroke="var(--border)" stroke-width="1"/>
+        <line x1="${pl}" y1="${pt + ph * 0.5}" x2="${pl + pw}" y2="${pt + ph * 0.5}" stroke="var(--border)" stroke-width="1"/>
+        <line x1="${pl}" y1="${pt + ph}" x2="${pl + pw}" y2="${pt + ph}" stroke="var(--border)" stroke-width="1"/>
+        <text x="6" y="${pt + 4}" fill="var(--text-muted)" font-size="9">${maxK}</text>
+        <text x="6" y="${pt + ph + 3}" fill="var(--text-muted)" font-size="9">0</text>
+        <text x="${pl + pw + 5}" y="${pt + 4}" fill="#a78bfa" font-size="9">100%</text>
+        <text x="${pl + pw + 5}" y="${pt + ph + 3}" fill="#a78bfa" font-size="9">0%</text>
+        <path d="${areaD}" fill="url(#brainFillGrad)"/>
+        <path d="${toD(rPts)}" fill="none" stroke="var(--success)" stroke-width="1.6" stroke-dasharray="4 3"/>
+        <path d="${toD(kPts)}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="${toD(aPts)}" fill="none" stroke="#a78bfa" stroke-width="2.4" stroke-linecap="round"/>
+        <circle cx="${lastK[0].toFixed(1)}" cy="${lastK[1].toFixed(1)}" r="3.4" fill="var(--accent)"/>
+        <circle cx="${lastA[0].toFixed(1)}" cy="${lastA[1].toFixed(1)}" r="3.4" fill="#a78bfa"/>
+      </svg>`;
+  }
+
+  _renderBrainPillars(pillars) {
+    const host = $('brain-pillars');
+    if (!host) return;
+    const rows = [
+      ['user_habits', 'User Habits & Style', '#38bdf8'],
+      ['command_fluency', 'Command & Log Fluency', '#34d399'],
+      ['memory_depth', 'Memory & Recall Depth', '#a78bfa'],
+      ['system_mastery', 'System & Host Mastery', '#60a5fa'],
+      ['experiences', 'Learned Experiences', '#f59e0b'],
+      ['skills_coverage', 'Skills & Runbooks', '#f472b6'],
+    ];
+    host.innerHTML = rows.map(([key, label, color]) => {
+      const val = Math.round(Number(pillars[key] || 0));
+      return `
+        <div class="brain-pillar-row">
+          <div class="brain-pillar-top"><span>${label}</span><span class="mono">${val}%</span></div>
+          <div class="brain-pillar-track"><div class="brain-pillar-fill" style="width:${val}%;background:${color};"></div></div>
+        </div>`;
+    }).join('');
+  }
+
+  _renderBrainRules(rules) {
+    const host = $('brain-rules');
+    if (!host) return;
+    if (!rules.length) {
+      host.innerHTML = '<p class="dim">No adaptation directives yet — consolidate or teach Tchiko a preference.</p>';
+      return;
+    }
+    host.innerHTML = '';
+    for (const r of rules) {
+      const item = document.createElement('div');
+      item.className = 'brain-rule-item';
+      item.textContent = `• ${r}`;
+      host.append(item);
+    }
+  }
+
+  _renderBrainKnowledge() {
+    const host = $('brain-knowledge-list');
+    if (!host || !this.state.brain) return;
+    const items = (this.state.brain.knowledge || []).filter((it) => {
+      if (this.state.brainCat !== 'all' && it.category !== this.state.brainCat) return false;
+      if (this.state.brainQuery) {
+        const hay = `${it.title} ${it.summary} ${it.source} ${(it.tags || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(this.state.brainQuery)) return false;
+      }
+      return true;
+    });
+    host.innerHTML = '';
+    if (!items.length) {
+      host.innerHTML = '<p class="dim" style="padding:12px;">No knowledge items match this filter.</p>';
+      return;
+    }
+    for (const it of items) {
+      const card = document.createElement('div');
+      card.className = `card card-pad brain-k-card${it.enabled ? '' : ' muted'}`;
+      const head = document.createElement('div');
+      head.className = 'exp-detail-head';
+      const title = document.createElement('strong');
+      title.textContent = `${it.pinned ? '📌 ' : ''}${it.title}`;
+      const badge = document.createElement('span');
+      badge.className = 'exp-badge verified';
+      badge.textContent = String(it.source || '').toUpperCase();
+      head.append(title, badge);
+
+      const desc = document.createElement('p');
+      desc.className = 'pref-desc';
+      desc.textContent = it.summary;
+
+      const meta = document.createElement('div');
+      meta.className = 'dim mono';
+      meta.style.fontSize = '11px';
+      meta.textContent = `${it.category} · ${Math.round((it.confidence || 0) * 100)}% conf · ${it.reinforcements || 1}x observed · ${it.applied_count || 0}x recalled`;
+
+      const actions = document.createElement('div');
+      actions.className = 'exp-actions-bar';
+      const mkBtn = (label, onClick, cls = 'btn btn-sm') => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = cls;
+        b.textContent = label;
+        b.addEventListener('click', onClick);
+        return b;
+      };
+      actions.append(
+        mkBtn(it.pinned ? 'Unpin' : 'Pin', () => this._send({ type: 'brain_pin', id: it.id, pinned: !it.pinned })),
+        mkBtn(it.enabled ? 'Disable' : 'Enable', () => this._send({ type: 'brain_toggle', id: it.id, enabled: !it.enabled })),
+        mkBtn('To Skill', () => this._send({ type: 'brain_promote_skill', id: it.id })),
+        mkBtn('Forget', () => this._send({ type: 'brain_delete', id: it.id }), 'btn btn-danger btn-sm'),
+      );
+      card.append(head, desc, meta, actions);
+      host.append(card);
+    }
+  }
+
+  _renderBrainProfile(up, sp) {
+    const uHost = $('brain-profile-user');
+    const sHost = $('brain-profile-sys');
+    if (uHost) {
+      const doms = (up.top_domains || []).map((d) => `${d.name} (${d.count})`).join(', ') || 'Learning…';
+      const cmds = (up.favorite_commands || []).slice(0, 6).map((c) => `${c.name} (${c.count}x · ${c.success_rate}%)`).join(', ') || 'Learning…';
+      const ws = (up.active_workspaces || []).slice(0, 3).map((w) => w.path).join(', ') || '—';
+      uHost.innerHTML = '';
+      for (const [k, v] of [
+        ['Communication Style', `${up.communication_style || 'adaptive'} (avg ${up.avg_prompt_words || 0} words)`],
+        ['Primary Domains', doms],
+        ['Favorite Commands', cmds],
+        ['Active Workspaces', ws],
+      ]) {
+        const p = document.createElement('p');
+        p.className = 'pref-desc';
+        p.innerHTML = `<strong>${k}:</strong> `;
+        p.append(document.createTextNode(v));
+        uHost.append(p);
+      }
+    }
+    if (sHost) {
+      sHost.innerHTML = '';
+      for (const [k, v] of [
+        ['Host & OS', `${sp.hostname || 'localhost'} · ${sp.distro || 'Linux'} (${sp.kernel || ''})`],
+        ['Hardware', `${sp.cpu_cores || '?'} cores · ${sp.ram_total_gb || '?'} GB RAM · Disk ${sp.disk_percent || '?'}%`],
+        ['Shell & Desktop', `${sp.shell || 'bash'} · ${sp.desktop || 'headless'} (${sp.session_type || ''})`],
+        ['Toolchains', (sp.toolchains || []).join(', ') || '—'],
+      ]) {
+        const p = document.createElement('p');
+        p.className = 'pref-desc';
+        p.innerHTML = `<strong>${k}:</strong> `;
+        p.append(document.createTextNode(v));
+        sHost.append(p);
+      }
+    }
+  }
+
+  _renderBrainSkills(skills) {
+    const host = $('brain-skills-list');
+    if (!host) return;
+    host.innerHTML = '';
+    if (!skills.length) {
+      host.innerHTML = '<p class="dim" style="padding:12px;">No skills found in skills/.</p>';
+      return;
+    }
+    for (const s of skills) {
+      const card = document.createElement('div');
+      card.className = 'card card-pad brain-k-card';
+      const h = document.createElement('div');
+      h.className = 'exp-detail-head';
+      const t = document.createElement('strong');
+      t.textContent = s.name;
+      const b = document.createElement('span');
+      b.className = 'exp-badge hardened';
+      b.textContent = `${s.matches || 0}x matched`;
+      h.append(t, b);
+      const d = document.createElement('p');
+      d.className = 'pref-desc';
+      d.textContent = s.description || '';
+      const tr = document.createElement('div');
+      tr.className = 'dim mono';
+      tr.style.fontSize = '11px';
+      tr.textContent = `Triggers: ${(s.triggers || []).join(', ')}`;
+      card.append(h, d, tr);
+      host.append(card);
+    }
+  }
+
+  // ── Experiences & Learning Dashboard (sub-tab under Brain) ─────────────────
   _initExperiencesPage() {
-    if (!$('view-experiences')) return;
+    if (!$('brain-panel-experiences')) return;
 
     $('btn-exp-learn').addEventListener('click', () => {
       this._send({ type: 'experience_learn' });
@@ -1726,7 +2062,7 @@ class TchikoRCApp {
   }
 
   _renderExperiencesPage() {
-    if (!$('view-experiences')) return;
+    if (!$('brain-panel-experiences')) return;
     const m = this.state.learningMetrics || {};
     const bm = m.by_maturity || {};
     const total = m.total ?? this.state.experiences.length;

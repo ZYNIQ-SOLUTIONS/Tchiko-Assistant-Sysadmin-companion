@@ -24,6 +24,8 @@ htmlcov/
 .env.*
 *.bak
 config/agent_memory.json
+config/brain_knowledge.json
+config/brain_history.jsonl
 config/action_ledger.json
 config/audit_log.jsonl
 config/chat_sessions.db

@@ -333,10 +333,10 @@ class FloatingGhostWidget(Gtk.Window):
         self.event_box.connect("drag-data-received", self._on_drag_data_received)
         self.main_vbox.pack_start(self.event_box, False, False, 0)
 
-        # ── 2B. LIVE VOICE STATUS PILL (Visible & clickable to toggle off when active) ──
-        self.voice_pill_btn = Gtk.Button(label="🎙 Listening…")
+        # ── 2B. UNIFIED LIVE MODE STATUS PILL (Voice + Screen Stream + Desktop Control) ──
+        self.voice_pill_btn = Gtk.Button(label="🎙 Live · Listening…")
         self.voice_pill_btn.set_halign(Gtk.Align.CENTER)
-        self.voice_pill_btn.set_tooltip_text("Live Voice active (lfm3-audio:2b) · Click to turn off")
+        self.voice_pill_btn.set_tooltip_text("Live Mode active (Voice + Screen + Control) · Click to turn off")
         self.voice_pill_btn.get_style_context().add_class("tchiko-voice-pill")
         self.voice_pill_btn.connect("clicked", self._on_voice_toggle_clicked)
         self.voice_pill_btn.set_no_show_all(True)
@@ -365,21 +365,12 @@ class FloatingGhostWidget(Gtk.Window):
 
         self.dock_voice_btn = ui.icon_button(
             "audio-input-microphone-symbolic",
-            "Toggle Live Voice Mode (lfm3-audio:2b)",
+            "Toggle Live Mode (Voice + Screen Stream + Desktop Control)",
             pixel_size=13,
         )
         self.dock_voice_btn.connect("clicked", self._on_voice_toggle_clicked)
         self.dock_voice_btn.connect("enter-notify-event", self._on_dock_enter)
         dock_box.pack_start(self.dock_voice_btn, False, False, 0)
-
-        self.dock_vision_btn = ui.icon_button(
-            "camera-video-symbolic",
-            "Toggle Live PipeWire Screen Vision (zero screenshots)",
-            pixel_size=13,
-        )
-        self.dock_vision_btn.connect("clicked", lambda *_: self.on_toggle_live_vision and self.on_toggle_live_vision())
-        self.dock_vision_btn.connect("enter-notify-event", self._on_dock_enter)
-        dock_box.pack_start(self.dock_vision_btn, False, False, 0)
 
         for ico, tip, cb in (
             ("mail-reply-sender-symbolic", "Quick ask Tchiko (Middle-click)", lambda *_: self.show_quick_input()),
@@ -569,18 +560,13 @@ class FloatingGhostWidget(Gtk.Window):
             pass
 
     def set_live_vision_active(self, active: bool, detail: str = "") -> None:
-        """Highlight the Live Vision camera button on Tchiko's hover dock when PipeWire stream is active."""
+        """Record Live Screen Stream state on the unified Live Mode indicator."""
         GLib.idle_add(self._apply_live_vision_active, active, detail)
 
-    def _apply_live_vision_active(self, active: bool, detail: str) -> bool:
-        self._live_vision_active = active
-        ctx = self.dock_vision_btn.get_style_context()
-        if active:
-            ctx.add_class("voice-active")
-            self.dock_vision_btn.set_tooltip_text(f"Live PipeWire Vision ON ({detail}) · Click to stop")
-        else:
-            ctx.remove_class("voice-active")
-            self.dock_vision_btn.set_tooltip_text("Toggle Live PipeWire Screen Vision (zero screenshots)")
+    def _apply_live_vision_active(self, active: bool, _detail: str) -> bool:
+        self._live_vision_active = bool(active)
+        if active and self._voice_active:
+            self.dock_voice_btn.set_tooltip_text("Live Mode ON (Voice + Screen + Control) · Click to turn off")
         return False
 
     def set_desktop_control_active(self, active: bool, label: str = "") -> None:
@@ -620,24 +606,25 @@ class FloatingGhostWidget(Gtk.Window):
         if active:
             self._touch_activity(wake=True)
             dock_ctx.add_class("voice-active")
-            self.dock_voice_btn.set_tooltip_text("Live Voice ON · Click to turn off")
+            self.dock_voice_btn.set_tooltip_text("Live Mode ON (Voice + Screen + Control) · Click to turn off")
             icons = {
                 "listening": "🎙",
                 "hearing": "🟢",
                 "transcribing": "⏳",
                 "speaking": "🔊",
+                "controlling": "🖱",
                 "error": "⚠️",
             }
             ico = icons.get(state, "🎙")
             self.voice_pill_btn.set_label(f"{ico} {detail or state.capitalize()}")
-            if state in ("hearing", "speaking", "error"):
+            if state in ("hearing", "speaking", "controlling", "error"):
                 pill_ctx.add_class(state)
             self.voice_pill_btn.set_no_show_all(False)
             self.voice_pill_btn.show()
             self.voice_pill_btn.set_no_show_all(True)
         else:
             dock_ctx.remove_class("voice-active")
-            self.dock_voice_btn.set_tooltip_text("Toggle Live Voice Mode (lfm3-audio:2b)")
+            self.dock_voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen Stream + Desktop Control)")
             if self.voice_pill_btn.get_visible():
                 self.voice_pill_btn.hide()
                 self.resize(1, 1)
@@ -1095,18 +1082,11 @@ class FloatingGhostWidget(Gtk.Window):
 
         _item(menu, "Ask Tchiko…", self.toggle_quick_input)
         if self.on_toggle_voice is not None:
-            voice_item = Gtk.CheckMenuItem(label="Live Voice Mode (lfm3-audio:2b)")
-            voice_item.set_active(self._voice_active)
-            voice_item.connect("toggled", lambda _w: self.on_toggle_voice and self.on_toggle_voice())
-            menu.append(voice_item)
+            live_item = Gtk.CheckMenuItem(label="Live Mode (Voice + Screen + Control)")
+            live_item.set_active(self._voice_active or self._live_vision_active)
+            live_item.connect("toggled", lambda _w: self.on_toggle_voice and self.on_toggle_voice())
+            menu.append(live_item)
         _item(menu, "Diagnose Clipboard", self._diagnose_clipboard)
-        if self.on_toggle_live_vision is not None:
-            lv_item = Gtk.CheckMenuItem(label="Live Screen Stream (PipeWire)")
-            lv_item.set_active(self._live_vision_active)
-            lv_item.connect("toggled", lambda _w: self.on_toggle_live_vision and self.on_toggle_live_vision())
-            menu.append(lv_item)
-        _item(menu, "Look at my screen (Vision)", lambda: self.on_inline_prompt("/screen"))
-        _item(menu, "Desktop Control (Visual)…", self._prompt_desktop_control)
         _item(menu, "Open chat window", self.on_toggle_chat)
         menu.append(Gtk.SeparatorMenuItem())
 
@@ -1172,11 +1152,6 @@ class FloatingGhostWidget(Gtk.Window):
         self.config.data.setdefault("voice", {})["voice"] = voice_key
         self.config.save(notify=True)
         self.renderer.set_emotion("happy", duration=2.0)
-
-    def _prompt_desktop_control(self) -> None:
-        self.show_quick_input()
-        self.quick_entry.set_text("/desktop ")
-        self.quick_entry.set_position(-1)
 
     def _diagnose_clipboard(self) -> None:
         """Grab text from the X11/Wayland clipboard and send it to Tchiko for instant diagnosis."""

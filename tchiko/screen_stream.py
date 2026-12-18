@@ -73,6 +73,15 @@ class LiveScreenStream:
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def frame_age_ms(self) -> Optional[float]:
+        """Milliseconds since the last live JPEG frame arrived, or None if no frame yet."""
+        with self._lock:
+            ts = self._latest_ts
+        if ts <= 0.0:
+            return None
+        return max(0.0, (time.monotonic() - ts) * 1000.0)
+
     def _emit_state(self, active: bool, detail: str) -> None:
         if self.on_state_change is not None:
             try:
@@ -263,6 +272,21 @@ class LiveScreenStream:
                 return Gst.FlowReturn.OK
 
             sink.connect("new-sample", _on_new_sample)
+
+            gst_bus = pipeline.get_bus()
+            if gst_bus is not None:
+                try:
+                    gst_bus.add_signal_watch()
+
+                    def _on_gst_err(_bus: Any, msg: Any) -> None:
+                        if self._running:
+                            self.stop()
+
+                    gst_bus.connect("message::error", _on_gst_err)
+                    gst_bus.connect("message::eos", _on_gst_err)
+                except Exception:
+                    pass
+
             pipeline.set_state(Gst.State.PLAYING)
             self._pipeline = pipeline
             self._running = True
@@ -292,13 +316,20 @@ class LiveScreenStream:
         self._frame_event.clear()
         self._emit_state(False, "Live vision off")
 
-    def get_latest_jpeg(self, wait_sec: float = 1.0) -> Optional[bytes]:
+    def get_latest_jpeg(
+        self, wait_sec: float = 1.0, max_age_sec: Optional[float] = None
+    ) -> Optional[bytes]:
         """Return the freshest live JPEG frame from RAM (<1ms when streaming)."""
         if not self._running:
             return None
         if self._latest_jpeg is None and wait_sec > 0:
             self._frame_event.wait(timeout=wait_sec)
         with self._lock:
+            if self._latest_jpeg is None:
+                return None
+            if max_age_sec is not None and self._latest_ts > 0.0:
+                if (time.monotonic() - self._latest_ts) > max_age_sec:
+                    return None
             return self._latest_jpeg
 
     def wait_for_ui_change(

@@ -1,0 +1,240 @@
+"""Unified Live Mode Controller for Tchiko Assistant (`tchiko/live_mode.py`).
+
+Unifies Tchiko's four live interaction capabilities into one cohesive **Live Mode**:
+1. **Live Voice Mode** — Continuous hands-free VAD + STT + TTS + barge-in (`TchikoVoiceEngine`).
+2. **Live Screen Stream** — Persistent PipeWire ScreenCast + GStreamer rolling JPEG buffer (`LiveScreenStream`).
+3. **Look at My Screen** — Instant `<1ms` RAM frame inspection via local vision (`analyze_screen`).
+4. **Desktop Control** — Fast AT-SPI + `/dev/uinput` + Live Vision control (`DesktopVisionAgent`).
+
+Also provides `detect_execution_mode(prompt)` so Live Mode strictly respects when
+the user asks for a specific approach (e.g. "using the mouse cursor" vs "via command line")
+while letting the Antigravity SDK choose the fastest approach otherwise.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .config_manager import ConfigManager
+    from .desktop_agent import DesktopVisionAgent
+    from .voice_engine import TchikoVoiceEngine
+
+
+_EXPLICIT_MOUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:using|with|via|by)\s+(?:my\s+|the\s+)?(?:mouse|cursor|gui|desktop\s+control)"
+    r"|use\s+(?:my\s+|the\s+)?(?:mouse|cursor|desktop)"
+    r"|control\s+(?:my\s+|the\s+)?(?:mouse|cursor|desktop)"
+    r"|move\s+(?:my\s+|the\s+)?(?:mouse|cursor)"
+    r"|click\s+(?:on\s+)?(?:the\s+)?"
+    r"|double\s+click"
+    r"|right\s+click"
+    r"|visually\s+(?:open|click|navigate|type|scroll)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_CLI_RE = re.compile(
+    r"\b(?:"
+    r"(?:using|with|via|by|from|in)\s+(?:the\s+)?(?:command\s*line|cli|terminal|bash|shell)"
+    r"|run\s+(?:a\s+)?(?:shell|bash|terminal)\s+command"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LOOK_SCREEN_RE = re.compile(
+    r"\b(?:look\s+at|check|see|inspect|read|what(?:'s| is)\s+on)\s+(?:my\s+)?screen\b",
+    re.IGNORECASE,
+)
+
+
+def detect_execution_mode(prompt: str) -> str:
+    """Detect whether the user explicitly requested a specific execution method.
+
+    Returns one of:
+    - ``"mouse"``: User explicitly asked for mouse/cursor/visual GUI control.
+    - ``"cli"``: User explicitly asked for command line / terminal / bash / CLI.
+    - ``"screen"``: User asked to look at / inspect / read their screen.
+    - ``"auto"``: No explicit method specified; let Antigravity SDK pick the fastest approach.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return "auto"
+    if _EXPLICIT_MOUSE_RE.search(text):
+        return "mouse"
+    if _EXPLICIT_CLI_RE.search(text):
+        return "cli"
+    if _LOOK_SCREEN_RE.search(text):
+        return "screen"
+    return "auto"
+
+
+def strip_execution_mode_hint(prompt: str) -> str:
+    """Remove trailing method hints like 'using the mouse cursor' or 'via command line' for cleaner goal text."""
+    cleaned = re.sub(
+        r"\s*(?:using|with|via|by|from|in)\s+(?:my\s+|the\s+)?"
+        r"(?:mouse(?:\s+cursor)?|cursor|gui|desktop\s+control|command\s*line|cli|terminal|bash|shell)\s*[.!?]*$",
+        "",
+        (prompt or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned or (prompt or "").strip()
+
+
+class LiveModeController:
+    """Coordinates Live Voice, Live Screen Stream, Screen Vision, and Desktop Control as one feature."""
+
+    def __init__(
+        self,
+        config: "ConfigManager",
+        voice_engine: "TchikoVoiceEngine",
+        desktop_agent: "DesktopVisionAgent",
+        on_state_change: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self.config = config
+        self.voice_engine = voice_engine
+        self.desktop_agent = desktop_agent
+        self.on_state_change = on_state_change
+
+        self._lock = threading.Lock()
+        self._active = False
+        self._voice_state = "off"
+        self._voice_detail = ""
+        self._vision_active = False
+        self._controlling = False
+        self._control_detail = ""
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def is_voice_active(self) -> bool:
+        return self.voice_engine.is_active
+
+    @property
+    def is_vision_active(self) -> bool:
+        return self._vision_active or self.desktop_agent.is_live_vision_running
+
+    @property
+    def is_controlling(self) -> bool:
+        return self._controlling or self.desktop_agent.is_active
+
+    def _emit_unified_state(self) -> None:
+        if self.on_state_change is None:
+            return
+        with self._lock:
+            active = self._active
+            controlling = self._controlling
+            control_detail = self._control_detail
+            v_state = self._voice_state
+            v_detail = self._voice_detail
+            vis_active = self._vision_active
+
+        if not active and not controlling:
+            state, detail = "off", "Live Mode off"
+        elif controlling:
+            state = "controlling"
+            detail = control_detail or "Controlling desktop…"
+        elif v_state in ("hearing", "transcribing", "speaking", "error"):
+            state = v_state
+            detail = v_detail or v_state.capitalize()
+        elif active:
+            state = "listening"
+            if vis_active:
+                detail = "Live · Listening & Watching"
+            else:
+                detail = v_detail or "Live · Listening…"
+        else:
+            state, detail = "off", "Live Mode off"
+
+        try:
+            self.on_state_change(state, detail)
+        except Exception:
+            pass
+
+    def on_voice_state_update(self, state: str, detail: str = "") -> None:
+        """Bridge voice engine state updates into the unified Live Mode state."""
+        with self._lock:
+            self._voice_state = state
+            self._voice_detail = detail
+        self._emit_unified_state()
+
+    def on_vision_state_update(self, active: bool, _detail: str = "") -> None:
+        """Bridge LiveScreenStream state updates into the unified Live Mode state."""
+        with self._lock:
+            self._vision_active = bool(active)
+        self._emit_unified_state()
+
+    def on_desktop_control_update(self, active: bool, detail: str = "") -> None:
+        """Bridge DesktopVisionAgent active state updates into the unified Live Mode state."""
+        with self._lock:
+            self._controlling = bool(active)
+            self._control_detail = detail
+        self._emit_unified_state()
+
+    def start(self) -> Tuple[bool, str]:
+        """Enable unified Live Mode: start Live Voice + arm Live Screen Stream & Desktop Control."""
+        with self._lock:
+            if self._active:
+                return True, "Live Mode already active"
+            self._active = True
+
+        lm_cfg = self.config.data.setdefault("live_mode", {})
+        if not bool(lm_cfg.get("enabled", False)):
+            lm_cfg["enabled"] = True
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if not bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = True
+        self.config.save(notify=False)
+
+        voice_ok = self.voice_engine.start_live()
+
+        # Arm PipeWire Live Screen Stream + persistent /dev/uinput off-thread so startup is instant.
+        def _arm_vision() -> None:
+            if not self._active:
+                return
+            ok, _msg = self.desktop_agent.arm_live_vision()
+            with self._lock:
+                self._vision_active = bool(ok)
+            self._emit_unified_state()
+
+        threading.Thread(target=_arm_vision, daemon=True, name="tchiko-live-arm").start()
+        self._emit_unified_state()
+
+        if voice_ok:
+            return True, "Live Mode active (Voice + Screen Stream + Desktop Control)"
+        return False, "Microphone recorder unavailable; Live Screen & Desktop Control remain ready"
+
+    def stop(self) -> None:
+        """Disable unified Live Mode: stop Live Voice, Live Screen Stream, and any desktop control."""
+        with self._lock:
+            self._active = False
+            self._controlling = False
+            self._vision_active = False
+            self._voice_state = "off"
+            self._voice_detail = "Live Mode off"
+
+        lm_cfg = self.config.data.setdefault("live_mode", {})
+        if bool(lm_cfg.get("enabled", False)):
+            lm_cfg["enabled"] = False
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = False
+        self.config.save(notify=False)
+
+        self.desktop_agent.cancel()
+        self.desktop_agent.disarm_live_vision()
+        self.voice_engine.stop_live()
+        self._emit_unified_state()
+
+    def toggle(self) -> bool:
+        """Toggle unified Live Mode on or off; returns the new active state."""
+        if self._active:
+            self.stop()
+            return False
+        ok, _ = self.start()
+        return ok or self._active

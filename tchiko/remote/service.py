@@ -176,6 +176,7 @@ class RemoteControlService:
 
         self.config.subscribe(self._on_config_changed)
         self.engine.experiences.subscribe(self._on_experiences_changed)
+        self.engine.brain.subscribe(self._on_brain_changed)
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> int:
@@ -208,6 +209,8 @@ class RemoteControlService:
         try:
             if hasattr(self.engine.experiences, "unsubscribe"):
                 self.engine.experiences.unsubscribe(self._on_experiences_changed)
+            if hasattr(self.engine.brain, "unsubscribe"):
+                self.engine.brain.unsubscribe(self._on_brain_changed)
         except Exception:
             pass
         self._cancel_pending_approvals()
@@ -590,6 +593,9 @@ class RemoteControlService:
 
     def _on_experiences_changed(self, _event: str, _exp: Any) -> None:
         self._schedule_send({"type": "experiences_sync", **self._build_experiences_payload()})
+
+    def _on_brain_changed(self, _event: str, _payload: Any) -> None:
+        self._schedule_send({"type": "brain_sync", "brain": self.engine.brain.export_payload()})
 
     def _schedule_send(self, message: Dict[str, Any]) -> None:
         loop = self._loop
@@ -1193,6 +1199,85 @@ class RemoteControlService:
             await self._send_encrypted(client, {"type": "experiences_sync", **self._build_experiences_payload()})
             return
 
+        if mtype == "brain_get":
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_consolidate":
+            res = await asyncio.to_thread(self.engine.brain.consolidate, "remote_order")
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "brain_result",
+                    "ok": True,
+                    "title": "Brain Consolidated",
+                    "output": res.summary_text(),
+                    "result": res.to_dict(),
+                },
+            )
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_teach":
+            fact = str(msg.get("fact") or "").strip()
+            category = str(msg.get("category") or "preference").strip()
+            if not fact:
+                await self._send_encrypted(
+                    client,
+                    {"type": "brain_result", "ok": False, "title": "Empty Knowledge", "output": "Provide a fact or rule to teach."},
+                )
+                return
+            item = await asyncio.to_thread(self.engine.brain.teach, fact, "", category)
+            await self._send_encrypted(
+                client,
+                {"type": "brain_result", "ok": True, "title": "Brain Updated", "output": f"Learned & pinned: {item.title}"},
+            )
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_toggle":
+            iid = str(msg.get("id") or "").strip()
+            cur = self.engine.brain.get_item(iid) if iid else None
+            if cur is not None:
+                new_val = bool(msg["enabled"]) if "enabled" in msg else (not cur.enabled)
+                self.engine.brain.set_item_enabled(iid, new_val)
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_pin":
+            iid = str(msg.get("id") or "").strip()
+            cur = self.engine.brain.get_item(iid) if iid else None
+            if cur is not None:
+                new_val = bool(msg["pinned"]) if "pinned" in msg else (not cur.pinned)
+                self.engine.brain.set_item_pinned(iid, new_val)
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_delete":
+            iid = str(msg.get("id") or "").strip()
+            removed = self.engine.brain.delete_item(iid) if iid else None
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "brain_result",
+                    "ok": removed is not None,
+                    "title": "Knowledge Removed" if removed else "Not Found",
+                    "output": f"Forgot '{removed.title}'." if removed else f"Item `{iid}` not found.",
+                },
+            )
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
+        if mtype == "brain_promote_skill":
+            iid = str(msg.get("id") or "").strip()
+            ok_pr, msg_pr = self.engine.brain.promote_to_skill(iid) if iid else (False, "Missing id.")
+            await self._send_encrypted(
+                client,
+                {"type": "brain_result", "ok": ok_pr, "title": "Skill Created" if ok_pr else "Promote Failed", "output": msg_pr},
+            )
+            await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
+            return
+
         if mtype == "unpair":
             self.revoke_pairing()
             return
@@ -1347,9 +1432,16 @@ class RemoteControlService:
                 "auto_learn_experiences",
                 "auto_promote_verified",
                 "auto_rollback_on_failure",
+                "brain_auto_consolidate",
+                "brain_inject_adaptation",
             ):
                 if lk in lp:
                     learn_cfg[lk] = bool(lp[lk])
+            if "brain_consolidate_interval_min" in lp:
+                try:
+                    learn_cfg["brain_consolidate_interval_min"] = max(1, min(1440, int(lp["brain_consolidate_interval_min"])))
+                except (ValueError, TypeError):
+                    pass
 
         if isinstance(patch.get("ghost_widget"), dict):
             gw = self.config.data.setdefault("ghost_widget", {})
@@ -1416,6 +1508,7 @@ class RemoteControlService:
             "pending_approvals": pending,
             "experiences": exp_payload["experiences"],
             "learning_metrics": exp_payload["learning_metrics"],
+            "brain": self.engine.brain.export_payload(),
             "tunnel": self.tunnel_status(),
             "via_proxy": bool(getattr(getattr(client, "ws", None), "via_proxy", False)),
         }

@@ -1,0 +1,193 @@
+"""Tests for unified Live Mode (`tchiko/live_mode.py`) and fast Antigravity SDK routing."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from tchiko.agent_engine import TchikoAgentEngine
+from tchiko.config_manager import ConfigManager
+from tchiko.desktop_agent import try_smart_app_or_url_launch
+from tchiko.live_mode import LiveModeController, detect_execution_mode, strip_execution_mode_hint
+from tchiko.system_tools import LinuxSystemToolkit, ToolResult
+
+
+class TestExecutionModeDetection(unittest.TestCase):
+    def test_auto_for_unconstrained_goal(self) -> None:
+        self.assertEqual(detect_execution_mode("Hey Tchiko open firefox and navigate to facebook"), "auto")
+        self.assertEqual(detect_execution_mode("open firefox and navigate to facebook"), "auto")
+
+    def test_explicit_mouse_cursor_override(self) -> None:
+        self.assertEqual(
+            detect_execution_mode("open firefox and navigate to facebook using the mouse cursor"),
+            "mouse",
+        )
+        self.assertEqual(detect_execution_mode("click on the settings icon"), "mouse")
+        self.assertEqual(detect_execution_mode("visually open firefox"), "mouse")
+
+    def test_explicit_cli_override(self) -> None:
+        self.assertEqual(detect_execution_mode("open firefox via command line"), "cli")
+        self.assertEqual(detect_execution_mode("check disk space using terminal"), "cli")
+
+    def test_look_at_screen_detection(self) -> None:
+        self.assertEqual(detect_execution_mode("look at my screen"), "screen")
+        self.assertEqual(detect_execution_mode("what's on my screen right now?"), "screen")
+
+    def test_strip_execution_mode_hint(self) -> None:
+        self.assertEqual(
+            strip_execution_mode_hint("open firefox and navigate to facebook using the mouse cursor"),
+            "open firefox and navigate to facebook",
+        )
+        self.assertEqual(
+            strip_execution_mode_hint("open firefox via command line"),
+            "open firefox",
+        )
+
+    def test_smart_launcher_respects_mouse_override(self) -> None:
+        self.assertIsNone(
+            try_smart_app_or_url_launch("open firefox and navigate to facebook using the mouse cursor")
+        )
+        res = try_smart_app_or_url_launch("open firefox and navigate to facebook")
+        if res is not None:
+            _narr, argv = res
+            self.assertIn("facebook.com", " ".join(argv))
+
+
+class TestLiveModeController(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = ConfigManager(config_path=Path(self._tmp.name) / "settings.json")
+        self.voice = MagicMock()
+        self.voice.is_active = False
+        self.voice.start_live.return_value = True
+        self.desktop = MagicMock()
+        self.desktop.is_live_vision_running = False
+        self.desktop.is_active = False
+        self.desktop.arm_live_vision.return_value = (True, "Live PipeWire vision active")
+        self.states: list[tuple[str, str]] = []
+        self.ctrl = LiveModeController(
+            config=self.cfg,
+            voice_engine=self.voice,
+            desktop_agent=self.desktop,
+            on_state_change=lambda s, d: self.states.append((s, d)),
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_start_stop_toggle_unifies_voice_and_vision(self) -> None:
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(self.ctrl.is_active)
+        self.voice.start_live.assert_called_once()
+        # Background thread arms live vision
+        time.sleep(0.05)
+        self.desktop.arm_live_vision.assert_called_once()
+        self.assertTrue(self.cfg.data["live_mode"]["enabled"])
+        self.assertTrue(self.cfg.data["voice"]["enabled"])
+
+        # Controlling state overrides listening display
+        self.ctrl.on_desktop_control_update(True, "Clicking Firefox")
+        self.assertEqual(self.states[-1], ("controlling", "Clicking Firefox"))
+        self.ctrl.on_desktop_control_update(False, "")
+        self.assertEqual(self.states[-1][0], "listening")
+
+        # Stop turns everything off cleanly
+        self.ctrl.stop()
+        self.assertFalse(self.ctrl.is_active)
+        self.desktop.cancel.assert_called_once()
+        self.desktop.disarm_live_vision.assert_called_once()
+        self.voice.stop_live.assert_called_once()
+        self.assertEqual(self.states[-1], ("off", "Live Mode off"))
+
+
+class TestLiveModeAgentRouting(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = ConfigManager(config_path=Path(self._tmp.name) / "settings.json")
+        self.cfg.set_all_permissions(True)
+        self.toolkit = LinuxSystemToolkit(self.cfg)
+        self.engine = TchikoAgentEngine(self.cfg, self.toolkit)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_explicit_mouse_routes_to_desktop_agent_force_visual(self) -> None:
+        fake_res = ToolResult(ok=True, title="Visual", output="Clicked Firefox")
+        with patch.object(self.engine.desktop_agent, "run_goal", return_value=fake_res) as mock_run:
+            completed: list[str] = []
+            asyncio.run(
+                self.engine._handle_prompt(
+                    "open firefox and navigate to facebook using the mouse cursor",
+                    on_thought=lambda _t: None,
+                    on_tool_call=lambda _n, _a: None,
+                    on_token=lambda _tok: None,
+                    on_complete=lambda txt: completed.append(txt),
+                    on_state_change=lambda _s: None,
+                    on_approval_needed=None,
+                )
+            )
+            mock_run.assert_called_once()
+            args, _kwargs = mock_run.call_args
+            self.assertEqual(args[0], "open firefox and navigate to facebook")
+            self.assertTrue(args[4])  # force_visual=True
+            self.assertEqual(completed, ["Clicked Firefox"])
+
+    def test_unconstrained_goal_uses_antigravity_sdk_when_available(self) -> None:
+        captured_configs: list[object] = []
+
+        class _FakeResponse:
+            def __aiter__(self):
+                async def _gen():
+                    yield "Opening Firefox to Facebook via CLI."
+                return _gen()
+
+        class _FakeAgent:
+            def __init__(self, cfg):
+                captured_configs.append(cfg)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def chat(self, _prompt: str):
+                return _FakeResponse()
+
+        class _FakeLocalCfg:
+            def __init__(self, system_instructions: str = "", capabilities=None):
+                self.system_instructions = system_instructions
+                self.capabilities = capabilities
+
+        completed: list[str] = []
+        with (
+            patch("tchiko.agent_engine.HAS_ANTIGRAVITY_SDK", True),
+            patch("tchiko.agent_engine.Agent", _FakeAgent, create=True),
+            patch("tchiko.agent_engine.LocalAgentConfig", _FakeLocalCfg, create=True),
+            patch("tchiko.agent_engine.CapabilitiesConfig", lambda: object(), create=True),
+        ):
+            asyncio.run(
+                self.engine._handle_prompt(
+                    "open firefox and navigate to facebook",
+                    on_thought=lambda _t: None,
+                    on_tool_call=lambda _n, _a: None,
+                    on_token=lambda _tok: None,
+                    on_complete=lambda txt: completed.append(txt),
+                    on_state_change=lambda _s: None,
+                    on_approval_needed=None,
+                )
+            )
+
+        self.assertEqual(len(captured_configs), 1)
+        sys_inst = getattr(captured_configs[0], "system_instructions", "")
+        self.assertIn("LIVE MODE FAST-ACTION ROUTING", sys_inst)
+        self.assertEqual(completed, ["Opening Firefox to Facebook via CLI."])
+
+
+if __name__ == "__main__":
+    unittest.main()

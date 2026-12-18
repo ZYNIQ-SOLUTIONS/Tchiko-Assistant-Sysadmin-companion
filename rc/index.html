@@ -148,9 +148,9 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
           <span>System</span>
         </button>
-        <button type="button" data-nav="experiences">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-          <span>Experiences</span>
+        <button type="button" data-nav="brain">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/></svg>
+          <span>Brain</span>
         </button>
         <button type="button" data-nav="activity">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
@@ -315,103 +315,213 @@
         </div>
       </section>
 
-      <!-- ── EXPERIENCES VIEW ────────────────────────────────────────────── -->
-      <section id="view-experiences" class="view-panel" hidden>
+      <!-- ── BRAIN VIEW (with Experiences sub-tab) ───────────────────────── -->
+      <section id="view-brain" class="view-panel" hidden>
         <div class="page-scroll">
           <div class="page-column">
             <div class="page-head">
               <div class="page-head-text">
-                <h2 class="display">Experiences</h2>
-                <p class="dim">Self-learned Python tools distilled from tasks and verified in sandbox.</p>
+                <div class="brain-title-row">
+                  <h2 class="display">Brain</h2>
+                  <span id="brain-rank-badge" class="exp-badge verified">Lv.1 · Spark</span>
+                </div>
+                <p id="brain-sync-meta" class="dim">Unified self-learning intelligence across chats, commands, memory, skills &amp; experiences.</p>
               </div>
               <div class="exp-head-actions">
-                <button id="btn-exp-learn" type="button" class="btn btn-primary btn-sm">Learn Last Task</button>
-                <button id="btn-exp-refresh" type="button" class="icon-btn" title="Refresh experiences" aria-label="Refresh experiences">
+                <button id="btn-brain-sync" type="button" class="btn btn-primary btn-sm">Consolidate Now</button>
+                <button id="btn-brain-refresh" type="button" class="icon-btn" title="Refresh Brain" aria-label="Refresh Brain">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
                 </button>
               </div>
             </div>
 
-            <div class="exp-kpi-grid">
-              <div class="card exp-kpi-card">
-                <span class="caption">Learned Tools</span>
-                <span id="exp-kpi-total" class="gauge-val">0</span>
-                <span id="exp-kpi-breakdown" class="gauge-det dim">0 hardened · 0 verified</span>
-              </div>
-              <div class="card exp-kpi-card">
-                <span class="caption">Total Runs</span>
-                <span id="exp-kpi-runs" class="gauge-val">0</span>
-                <span id="exp-kpi-recoveries" class="gauge-det dim">0 self-recoveries</span>
-              </div>
-              <div class="card exp-kpi-card exp-kpi-rate-card">
-                <div id="exp-rate-gauge" class="exp-rate-wrap"></div>
-                <div class="gauge-meta">
-                  <span class="caption">Success Rate</span>
-                  <span id="exp-kpi-rate" class="gauge-val">100%</span>
-                </div>
-              </div>
+            <div class="brain-subtabs" role="tablist" aria-label="Brain sections">
+              <button type="button" class="brain-subtab active" data-brain-tab="overview">Overview</button>
+              <button type="button" class="brain-subtab" data-brain-tab="knowledge">Knowledge</button>
+              <button type="button" class="brain-subtab" data-brain-tab="profile">User &amp; System</button>
+              <button type="button" class="brain-subtab" data-brain-tab="skills">Skills</button>
+              <button type="button" class="brain-subtab" data-brain-tab="experiences">Experiences</button>
             </div>
 
-            <div class="card exp-curve-card">
-              <div class="exp-curve-head">
-                <span class="caption">Learning Curve</span>
-                <div class="exp-legend">
-                  <span><i class="dot dot-accent"></i>Tools</span>
-                  <span><i class="dot dot-success"></i>Success %</span>
+            <!-- Sub-tab 1: Brain Overview -->
+            <div id="brain-panel-overview" class="brain-subpanel">
+              <div class="exp-kpi-grid brain-kpi-grid">
+                <div class="card exp-kpi-card">
+                  <span class="caption">Adaptation Score</span>
+                  <span id="brain-kpi-score" class="gauge-val">0%</span>
+                  <span id="brain-kpi-xp" class="gauge-det dim">0 / 60 XP</span>
+                </div>
+                <div class="card exp-kpi-card">
+                  <span class="caption">Knowledge Nodes</span>
+                  <span id="brain-kpi-nodes" class="gauge-val">0</span>
+                  <span id="brain-kpi-pinned" class="gauge-det dim">0 pinned</span>
+                </div>
+                <div class="card exp-kpi-card">
+                  <span class="caption">Signals Analyzed</span>
+                  <span id="brain-kpi-signals" class="gauge-val">0</span>
+                  <span id="brain-kpi-sources" class="gauge-det dim">0 / 6 active sources</span>
                 </div>
               </div>
-              <div id="exp-curve-svg" class="exp-curve-svg"></div>
-            </div>
 
-            <div class="exp-filter-bar">
-              <input id="exp-search" type="search" class="exp-search" placeholder="Search experiences, slugs, triggers…" />
-              <div class="exp-filter-pills" role="tablist" aria-label="Filter experiences by maturity">
-                <button type="button" class="exp-filter-btn active" data-exp-filter="ALL">All</button>
-                <button type="button" class="exp-filter-btn" data-exp-filter="HARDENED">Hardened</button>
-                <button type="button" class="exp-filter-btn" data-exp-filter="VERIFIED">Verified</button>
-                <button type="button" class="exp-filter-btn" data-exp-filter="DRAFT">Draft</button>
-                <button type="button" class="exp-filter-btn" data-exp-filter="NEEDS_REPAIR">Repair</button>
+              <div class="card exp-curve-card">
+                <div class="exp-curve-head">
+                  <span class="caption">Adaptive Brain Learning Curve</span>
+                  <div class="exp-legend">
+                    <span><i class="dot dot-accent"></i>Knowledge</span>
+                    <span><i class="dot dot-violet"></i>Adaptation %</span>
+                    <span><i class="dot dot-success"></i>Reliability %</span>
+                  </div>
+                </div>
+                <div id="brain-curve-svg" class="exp-curve-svg"></div>
               </div>
-            </div>
 
-            <div class="exp-split">
-              <div id="exp-list" class="card exp-list-card"></div>
-
-              <div class="exp-inspector-col">
-                <div class="card card-pad exp-detail-card">
-                  <div class="exp-detail-head">
-                    <span id="exp-insp-title" class="section-title">Select an Experience</span>
-                    <span id="exp-insp-badge" class="exp-badge"></span>
-                  </div>
-                  <p id="exp-insp-desc" class="pref-desc">Pick a learned Python tool to inspect its script, runs, and evolution.</p>
-                  <div id="exp-insp-meta" class="exp-meta mono"></div>
-                  <div class="exp-actions-bar">
-                    <button id="btn-exp-run" type="button" class="btn btn-primary btn-sm" disabled>Run</button>
-                    <button id="btn-exp-dry" type="button" class="btn btn-sm" disabled>Dry-Run</button>
-                    <button id="btn-exp-approve" type="button" class="btn btn-sm" disabled>Harden</button>
-                    <button id="btn-exp-toggle" type="button" class="btn btn-sm" disabled>Disable</button>
-                    <button id="btn-exp-rollback" type="button" class="btn btn-sm" disabled>Rollback</button>
-                    <button id="btn-exp-delete" type="button" class="btn btn-danger btn-sm" disabled>Delete</button>
-                  </div>
-                  <div id="exp-run-output" class="exp-output-box" hidden>
-                    <span id="exp-run-output-title" class="caption"></span>
-                    <pre id="exp-run-output-body" class="mono"></pre>
-                  </div>
-                </div>
-
-                <div class="card exp-code-card">
-                  <div class="exp-code-head">
-                    <span id="exp-code-path" class="caption">PYTHON SCRIPT · tool.py</span>
-                    <button id="btn-exp-copy" type="button" class="icon-btn code-copy-btn" title="Copy script" aria-label="Copy script" disabled>
-                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                    </button>
-                  </div>
-                  <pre id="exp-code-view" class="exp-code-view mono"></pre>
-                </div>
-
+              <div class="brain-two-col">
                 <div class="card card-pad">
-                  <span class="caption">Execution History</span>
-                  <div id="exp-history-list" class="exp-history-list mono">No executions recorded yet.</div>
+                  <span class="caption">6-Pillar Intelligence Breakdown</span>
+                  <div id="brain-pillars" class="brain-pillars-list"></div>
+                </div>
+                <div class="card card-pad">
+                  <span class="caption">Active Adaptation Directives</span>
+                  <div id="brain-rules" class="brain-rules-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-tab 2: Knowledge Graph -->
+            <div id="brain-panel-knowledge" class="brain-subpanel" hidden>
+              <div class="card card-pad brain-teach-bar">
+                <input id="brain-teach-input" type="text" class="exp-search" placeholder="Teach Tchiko a permanent rule, preference, or host fact…" />
+                <button id="btn-brain-teach" type="button" class="btn btn-primary btn-sm">Pin to Brain</button>
+              </div>
+              <div class="exp-filter-bar">
+                <input id="brain-k-search" type="search" class="exp-search" placeholder="Search learned knowledge, habits, commands, memories…" />
+                <div class="exp-filter-pills" role="tablist" aria-label="Filter knowledge">
+                  <button type="button" class="exp-filter-btn active" data-brain-cat="all">All</button>
+                  <button type="button" class="exp-filter-btn" data-brain-cat="user_habit">Habits</button>
+                  <button type="button" class="exp-filter-btn" data-brain-cat="preference">Preferences</button>
+                  <button type="button" class="exp-filter-btn" data-brain-cat="workflow">Workflows</button>
+                  <button type="button" class="exp-filter-btn" data-brain-cat="memory">Memory</button>
+                  <button type="button" class="exp-filter-btn" data-brain-cat="system_fact">System</button>
+                </div>
+              </div>
+              <div id="brain-knowledge-list" class="brain-knowledge-grid"></div>
+            </div>
+
+            <!-- Sub-tab 3: User & System Profile -->
+            <div id="brain-panel-profile" class="brain-subpanel" hidden>
+              <div class="brain-two-col">
+                <div class="card card-pad">
+                  <span class="caption">User Habits &amp; Working Style</span>
+                  <div id="brain-profile-user" class="brain-profile-body"></div>
+                </div>
+                <div class="card card-pad">
+                  <span class="caption">System &amp; Host Fingerprint</span>
+                  <div id="brain-profile-sys" class="brain-profile-body"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-tab 4: Skills -->
+            <div id="brain-panel-skills" class="brain-subpanel" hidden>
+              <div id="brain-skills-list" class="brain-knowledge-grid"></div>
+            </div>
+
+            <!-- Sub-tab 5: Experiences (existing Python Tools module under Brain) -->
+            <div id="brain-panel-experiences" class="brain-subpanel" hidden>
+              <div class="page-head">
+                <div class="page-head-text">
+                  <h3 class="section-title">Learned Python Experiences</h3>
+                  <p class="dim">Self-learned Python tools distilled from tasks and verified in sandbox.</p>
+                </div>
+                <div class="exp-head-actions">
+                  <button id="btn-exp-learn" type="button" class="btn btn-primary btn-sm">Learn Last Task</button>
+                  <button id="btn-exp-refresh" type="button" class="icon-btn" title="Refresh experiences" aria-label="Refresh experiences">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="exp-kpi-grid">
+                <div class="card exp-kpi-card">
+                  <span class="caption">Learned Tools</span>
+                  <span id="exp-kpi-total" class="gauge-val">0</span>
+                  <span id="exp-kpi-breakdown" class="gauge-det dim">0 hardened · 0 verified</span>
+                </div>
+                <div class="card exp-kpi-card">
+                  <span class="caption">Total Runs</span>
+                  <span id="exp-kpi-runs" class="gauge-val">0</span>
+                  <span id="exp-kpi-recoveries" class="gauge-det dim">0 self-recoveries</span>
+                </div>
+                <div class="card exp-kpi-card exp-kpi-rate-card">
+                  <div id="exp-rate-gauge" class="exp-rate-wrap"></div>
+                  <div class="gauge-meta">
+                    <span class="caption">Success Rate</span>
+                    <span id="exp-kpi-rate" class="gauge-val">100%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card exp-curve-card">
+                <div class="exp-curve-head">
+                  <span class="caption">Experience Tool Curve</span>
+                  <div class="exp-legend">
+                    <span><i class="dot dot-accent"></i>Tools</span>
+                    <span><i class="dot dot-success"></i>Success %</span>
+                  </div>
+                </div>
+                <div id="exp-curve-svg" class="exp-curve-svg"></div>
+              </div>
+
+              <div class="exp-filter-bar">
+                <input id="exp-search" type="search" class="exp-search" placeholder="Search experiences, slugs, triggers…" />
+                <div class="exp-filter-pills" role="tablist" aria-label="Filter experiences by maturity">
+                  <button type="button" class="exp-filter-btn active" data-exp-filter="ALL">All</button>
+                  <button type="button" class="exp-filter-btn" data-exp-filter="HARDENED">Hardened</button>
+                  <button type="button" class="exp-filter-btn" data-exp-filter="VERIFIED">Verified</button>
+                  <button type="button" class="exp-filter-btn" data-exp-filter="DRAFT">Draft</button>
+                  <button type="button" class="exp-filter-btn" data-exp-filter="NEEDS_REPAIR">Repair</button>
+                </div>
+              </div>
+
+              <div class="exp-split">
+                <div id="exp-list" class="card exp-list-card"></div>
+
+                <div class="exp-inspector-col">
+                  <div class="card card-pad exp-detail-card">
+                    <div class="exp-detail-head">
+                      <span id="exp-insp-title" class="section-title">Select an Experience</span>
+                      <span id="exp-insp-badge" class="exp-badge"></span>
+                    </div>
+                    <p id="exp-insp-desc" class="pref-desc">Pick a learned Python tool to inspect its script, runs, and evolution.</p>
+                    <div id="exp-insp-meta" class="exp-meta mono"></div>
+                    <div class="exp-actions-bar">
+                      <button id="btn-exp-run" type="button" class="btn btn-primary btn-sm" disabled>Run</button>
+                      <button id="btn-exp-dry" type="button" class="btn btn-sm" disabled>Dry-Run</button>
+                      <button id="btn-exp-approve" type="button" class="btn btn-sm" disabled>Harden</button>
+                      <button id="btn-exp-toggle" type="button" class="btn btn-sm" disabled>Disable</button>
+                      <button id="btn-exp-rollback" type="button" class="btn btn-sm" disabled>Rollback</button>
+                      <button id="btn-exp-delete" type="button" class="btn btn-danger btn-sm" disabled>Delete</button>
+                    </div>
+                    <div id="exp-run-output" class="exp-output-box" hidden>
+                      <span id="exp-run-output-title" class="caption"></span>
+                      <pre id="exp-run-output-body" class="mono"></pre>
+                    </div>
+                  </div>
+
+                  <div class="card exp-code-card">
+                    <div class="exp-code-head">
+                      <span id="exp-code-path" class="caption">PYTHON SCRIPT · tool.py</span>
+                      <button id="btn-exp-copy" type="button" class="icon-btn code-copy-btn" title="Copy script" aria-label="Copy script" disabled>
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      </button>
+                    </div>
+                    <pre id="exp-code-view" class="exp-code-view mono"></pre>
+                  </div>
+
+                  <div class="card card-pad">
+                    <span class="caption">Execution History</span>
+                    <div id="exp-history-list" class="exp-history-list mono">No executions recorded yet.</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -676,11 +786,11 @@
         </span>
         <span class="tab-label">System</span>
       </button>
-      <button type="button" class="tab-btn" data-nav="experiences">
+      <button type="button" class="tab-btn" data-nav="brain">
         <span class="tab-ico">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/></svg>
         </span>
-        <span class="tab-label">Learn</span>
+        <span class="tab-label">Brain</span>
       </button>
       <button type="button" class="tab-btn" data-nav="activity">
         <span class="tab-ico">

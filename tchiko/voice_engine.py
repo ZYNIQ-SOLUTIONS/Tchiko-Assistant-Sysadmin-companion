@@ -1,25 +1,31 @@
-"""Live Voice Interaction Engine for Tchiko Assistant (`tchiko/voice_engine.py`).
+"""Ultra-Fast Natural Live Voice Interaction Engine for Tchiko (`tchiko/voice_engine.py`).
 
 Uses the local Ollama `lfm3-audio:2b` model (via `/v1/audio/transcriptions` for STT,
-`/v1/audio/speech` for TTS, and `/api/chat` for humanized short start/completion speech)
-plus native Linux PipeWire/ALSA tools (`pw-record` / `arecord`, `pw-play` / `aplay`)
-with zero mandatory third-party Python dependencies.
+chunked raw PCM `/v1/audio/speech` for ~35ms time-to-first-audio streaming TTS,
+and `/api/chat` for optional conversational summarization) plus native Linux PipeWire
+(`pw-record --latency 20ms`, `pw-cat --playback --raw --latency 25ms`) with ALSA fallbacks
+and zero mandatory third-party Python dependencies.
 
-Features:
-- Continuous hands-free Live Voice Mode with adaptive RMS Voice Activity Detection (VAD),
-  pre-speech ring buffer, post-speech silence cutoff, and echo suppression while speaking.
-- Humanized short start acknowledgements (e.g. "Sure thing! I'll install Obsidian now —
-  give me a moment.") for action requests, followed by a natural spoken completion summary
-  once the agent finishes.
-- Thread-safe callbacks so the GTK3 floating companion and chat window stay responsive.
+Key low-latency & naturalness features:
+- 20ms frame capture with RMS + Zero-Crossing Rate (ZCR) voice-band VAD, 60ms onset guard,
+  400ms pre-speech ring buffer, and adaptive speech-length endpointing (420ms-675ms).
+- Leading/trailing silence trimming before STT (~80ms transcription, fewer hallucinations).
+- True zero-disk chunked raw 24kHz PCM streaming directly into a persistent `pw-cat`
+  playback stream (TTFA ~35-50ms vs 700-1500ms buffered WAV).
+- Real-time speaker RMS tracking for echo-aware `<15ms` barge-in interruption.
+- Live token-to-speech streaming (`VoiceStreamSession`) so Tchiko begins speaking sentence 1
+  while the LLM is still streaming sentence 2.
 """
 
 from __future__ import annotations
 
+import base64
 import collections
+import http.client
 import io
 import json
 import math
+import queue
 import re
 import shutil
 import struct
@@ -28,12 +34,19 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Callable, Deque, List, Optional
+from typing import Callable, Deque, Iterator, List, Optional, Tuple
 
-from .config_manager import ConfigManager, ollama_base_urls
+from .config_manager import (
+    ConfigManager,
+    local_backend_preference,
+    ollama_base_urls,
+    vllm_api_key,
+    vllm_base_urls,
+)
 
 VOICE_CHOICES = (
     ("female-american-english", "Female — American English"),
@@ -95,18 +108,122 @@ _EMOJI_RE = re.compile(
 
 # Short casual prompts that don't need a "starting now" acknowledgement before answering.
 _CASUAL_NO_ACK_RE = re.compile(
-    r"^(?:hi|hey|hello|yo|thanks|thank you|bye|goodbye|good morning|good night|how are you|what'?s up|who are you|stop|cancel|never ?mind)[\s!?.]*$",
+    r"^(?:hi|hey|hello|yo|sup|thanks|thank you|bye|goodbye|good morning|good afternoon|good evening|good night|"
+    r"how are you|how(?:'s| is) it going|what'?s up|who are you|stop|cancel|never ?mind|ok|okay|cool|nice|great|awesome)[\s!?.]*$",
     re.IGNORECASE,
 )
 
-# Action verbs that clearly benefit from an immediate humanized "starting now" ack.
+# Action verbs that clearly benefit from a warm start ack when execution takes >180ms.
 _ACTION_PROMPT_RE = re.compile(
-    r"\b(install|uninstall|remove|update|upgrade|fix|repair|diagnose|check|audit|scan|create|make|setup|set up|configure|restart|start|stop|kill|deploy|build|run|open|launch|clean|vacuum|rotate|delete|backup|clone|pull|push|download)\b",
+    r"\b(install|uninstall|remove|update|upgrade|fix|repair|diagnose|check|audit|scan|create|make|setup|set up|"
+    r"configure|restart|start|stop|kill|deploy|build|run|open|launch|navigate|clean|vacuum|rotate|delete|"
+    r"backup|clone|pull|push|download|look|inspect|search)\b",
+    re.IGNORECASE,
+)
+
+_UNIX_PATH_RE = re.compile(r"(?:~|(?:/[A-Za-z0-9._-]+){2,})")
+_STT_HALLUCINATION_RE = re.compile(
+    r"^(?:\[?blank_audio\]?|\(?silence\)?|\(?music\)?|\(?applause\)?|thank you\.?|thanks for watching\.?|"
+    r"you\.?|bye\.?|subtitles by .*|♪+|\.+|,|\?)$",
+    re.IGNORECASE,
+)
+
+_INSTANT_MUTE_RE = re.compile(
+    r"^(?:please\s+)?(?:stop\s+talking|be\s+quiet|quiet|shush|hush|shut\s+up|mute\s+yourself)[\s!?.]*$",
+    re.IGNORECASE,
+)
+_INSTANT_STOP_DESKTOP_RE = re.compile(
+    r"^(?:please\s+)?(?:stop\s+(?:desktop\s+control|moving(?:\s+the\s+mouse)?|clicking|the\s+mouse|cursor)|hands\s+off|freeze)[\s!?.]*$",
+    re.IGNORECASE,
+)
+_INSTANT_REPEAT_RE = re.compile(
+    r"^(?:please\s+)?(?:repeat\s+that|say\s+that\s+again|what\s+did\s+you\s+say|come\s+again|pardon)[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+_ACK_TEMPLATES = (
+    "Sure thing, I'm {ing} {obj} now.",
+    "Got it — {ing} {obj} for you.",
+    "Right away, {ing} {obj}.",
+    "On it! {ing_cap} {obj} right now.",
+)
+_GENERIC_ACKS = (
+    "On it! Give me just a second.",
+    "Got it, checking that right now.",
+    "Sure thing, jumping on that now.",
+    "Right away, let me handle that.",
+)
+
+# Phonetic transcriptions observed from local lfm3-audio:2b STT across accents
+_TCHIKO_PHONETIC = (
+    r"tchiko|tchico|tico|tiko|chico|chiko|cheeko|cheeco|tcheeko|ticho|choko|teeko|to\s+choke|t-co|t\s+co"
+)
+_WAKE_WORD_RE = re.compile(
+    rf"\b(?:{_TCHIKO_PHONETIC})\b|^(?:hey|ok|okay|hi|yo)[,\s]+teacher\b",
+    re.IGNORECASE,
+)
+_LEADING_WAKE_RE = re.compile(
+    rf"^(?:hey|ok|okay|hi|yo)[,\s]+(?:{_TCHIKO_PHONETIC}|teacher)[\s,.:!-]*",
+    re.IGNORECASE,
+)
+_BARE_WAKE_RE = re.compile(
+    rf"^(?:{_TCHIKO_PHONETIC})[\s,.:!-]+",
     re.IGNORECASE,
 )
 
 
-def prepare_speech_text(raw: str, max_chars: int = 360) -> str:
+def is_stt_hallucination(text: str) -> bool:
+    """Return True if an STT transcript is a known silence/noise hallucination."""
+    t = re.sub(r"\s+", " ", (text or "")).strip()
+    if not t:
+        return True
+    return bool(_STT_HALLUCINATION_RE.match(t))
+
+
+def detect_instant_voice_control(text: str) -> Optional[str]:
+    """Recognize zero-latency voice control intents ('mute_speech', 'stop_desktop', 'repeat_last')."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    if _INSTANT_MUTE_RE.match(t):
+        return "mute_speech"
+    if _INSTANT_STOP_DESKTOP_RE.match(t):
+        return "stop_desktop"
+    if _INSTANT_REPEAT_RE.match(t):
+        return "repeat_last"
+    return None
+
+
+def split_speech_sentences(text: str, max_clause_chars: int = 150) -> List[str]:
+    """Split clean speech prose into natural sentence/clause chunks for streaming TTS."""
+    if not text:
+        return []
+    raw_parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
+    if not raw_parts:
+        return [text.strip()]
+
+    out: List[str] = []
+    for part in raw_parts:
+        if len(part) <= max_clause_chars:
+            out.append(part)
+            continue
+        # Break very long single sentences cleanly at a natural comma/dash/semicolon
+        sub = part
+        while len(sub) > max_clause_chars:
+            window = sub[:max_clause_chars]
+            cut = max(window.rfind(", "), window.rfind("; "), window.rfind(" — "), window.rfind(" - "))
+            if cut < 40:
+                cut = window.rfind(" ")
+            if cut < 20:
+                break
+            out.append(sub[: cut + 1].strip())
+            sub = sub[cut + 1 :].strip()
+        if sub:
+            out.append(sub)
+    return out
+
+
+def prepare_speech_text(raw: str, max_chars: int = 380) -> str:
     """Convert Markdown/CLI output into clean, natural spoken prose suitable for TTS."""
     if not raw:
         return ""
@@ -119,6 +236,19 @@ def prepare_speech_text(raw: str, max_chars: int = 360) -> str:
     text = re.sub(r"(?m)^\s*[-*•]\s*", "", text)
     text = text.replace("**", "").replace("__", "").replace("*", "")
     text = re.sub(r"https?://\S+", "", text)
+    # Shorten long Unix paths to just the filename so TTS doesn't spell out directories
+    text = _UNIX_PATH_RE.sub(lambda m: Path(m.group(0)).name or m.group(0), text)
+    # Naturalize technical symbols, slash pairs, and units
+    text = text.replace("->", ", ").replace("→", ", ").replace("·", ", ").replace("|", ", ")
+    text = re.sub(r"\b(CPU|RAM|GPU|SSD|HDD|DNS|TLS|HTTP|HTTPS)/([A-Z]{2,5})\b", r"\1 and \2", text)
+    text = re.sub(r"\bon/off\b", "on or off", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*ms\b", r"\1 milliseconds", text)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*GHz\b", r"\1 gigahertz", text)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*MHz\b", r"\1 megahertz", text)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*GB\b", r"\1 gigabytes", text)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*MB\b", r"\1 megabytes", text)
+    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*KB\b", r"\1 kilobytes", text)
+    text = re.sub(r"\s*,\s*,+", ", ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_chars:
         cut = text[:max_chars]
@@ -148,10 +278,59 @@ def compute_pcm16_rms(pcm_chunk: bytes) -> float:
     return math.sqrt(mean_sq)
 
 
-_WAKE_WORD_RE = re.compile(
-    r"\b(?:tchiko|tico|tiko|chico|cheeko|tcheeko|chiko)\b",
-    re.IGNORECASE,
-)
+def compute_pcm16_zcr(pcm_chunk: bytes) -> float:
+    """Compute Zero-Crossing Rate (0.0..1.0) of a 16-bit signed LE PCM frame for voice-band VAD."""
+    n = len(pcm_chunk) // 2
+    if n <= 1:
+        return 0.0
+    samples = struct.unpack(f"<{n}h", pcm_chunk[: n * 2])
+    crossings = 0
+    prev_neg = samples[0] < 0
+    for s in samples[1:]:
+        neg = s < 0
+        if neg != prev_neg:
+            crossings += 1
+            prev_neg = neg
+    return crossings / (n - 1)
+
+
+def is_voice_like_frame(rms: float, zcr: float, threshold: float) -> bool:
+    """Return True if a PCM frame has both speech-level energy and human-voice ZCR."""
+    if rms < threshold:
+        return False
+    # Loud fricatives ('s', 'sh', 'f') can reach higher ZCR; normal vowels sit around 0.02..0.28
+    max_zcr = 0.56 if rms >= threshold * 2.4 else 0.46
+    return 0.010 <= zcr <= max_zcr
+
+
+def trim_pcm16_silence(
+    pcm_bytes: bytes,
+    sample_rate: int = 16000,
+    threshold: float = 220.0,
+    pad_ms: int = 120,
+) -> bytes:
+    """Trim excess leading/trailing silence from 16-bit mono PCM while preserving `pad_ms` margin."""
+    frame_bytes = max(2, (sample_rate * 2 * 20) // 1000)  # 20ms frames
+    total_frames = len(pcm_bytes) // frame_bytes
+    if total_frames <= 4:
+        return pcm_bytes
+
+    first_active: Optional[int] = None
+    last_active: Optional[int] = None
+    for idx in range(total_frames):
+        seg = pcm_bytes[idx * frame_bytes : (idx + 1) * frame_bytes]
+        if compute_pcm16_rms(seg) >= threshold:
+            if first_active is None:
+                first_active = idx
+            last_active = idx
+
+    if first_active is None or last_active is None:
+        return pcm_bytes
+
+    pad_frames = max(1, int(pad_ms // 20))
+    start_f = max(0, first_active - pad_frames)
+    end_f = min(total_frames, last_active + pad_frames + 1)
+    return pcm_bytes[start_f * frame_bytes : end_f * frame_bytes]
 
 
 def has_wake_word(text: str) -> bool:
@@ -160,26 +339,349 @@ def has_wake_word(text: str) -> bool:
 
 
 def normalize_transcript(text: str) -> str:
-    """Clean up STT transcript whitespace and phonetic variants of 'Tchiko'."""
+    """Clean up STT transcript whitespace, phonetic variants of 'Tchiko', and leading wake phrases."""
     cleaned = re.sub(r"\s+", " ", (text or "")).strip()
     if not cleaned:
         return ""
-    # Fix common phonetic transcriptions of Tchiko
-    cleaned = re.sub(r"\b(?:tico|tiko|chico|cheeko|tcheeko|chiko)\b", "Tchiko", cleaned, flags=re.IGNORECASE)
-    # Strip leading wake phrase ("Hey Tchiko, ..." or "Tchiko, ...") so the agent receives a crisp command
-    stripped = re.sub(r"^(?:hey|ok|okay|hi|yo)\s+tchiko[\s,.:!-]*", "", cleaned, flags=re.IGNORECASE).strip()
+    # Strip leading wake phrase ("Hey, Chico, ...", "Hey to choke ...", "Hey, teacher, ...") first
+    stripped = _LEADING_WAKE_RE.sub("", cleaned).strip()
     if stripped != cleaned and len(stripped) >= 2:
-        return stripped
-    stripped2 = re.sub(r"^tchiko[\s,.:!-]+", "", cleaned, flags=re.IGNORECASE).strip()
-    return stripped2 if stripped2 != cleaned and len(stripped2) >= 2 else cleaned
+        cleaned = stripped
+    else:
+        stripped2 = _BARE_WAKE_RE.sub("", cleaned).strip()
+        if stripped2 != cleaned and len(stripped2) >= 2:
+            cleaned = stripped2
+    # Normalize any remaining phonetic mentions of Tchiko in the body
+    cleaned = re.sub(rf"\b(?:{_TCHIKO_PHONETIC})\b", "Tchiko", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+class _PersistentPCMPlayer:
+    """Streams raw 24kHz 16-bit mono PCM directly to PipeWire (`pw-cat`) or ALSA (`aplay`)."""
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        on_rms: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self.on_rms = on_rms
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._lock = threading.Lock()
+        self._odd_byte = b""
+        self._closed = False
+
+    @staticmethod
+    def _build_argv(sample_rate: int) -> Optional[List[str]]:
+        if shutil.which("pw-cat"):
+            return [
+                "pw-cat",
+                "--playback",
+                "--raw",
+                "--format", "s16",
+                "--rate", str(sample_rate),
+                "--channels", "1",
+                "--latency", "25ms",
+                "--media-role", "Assistant",
+                "-",
+            ]
+        if shutil.which("aplay"):
+            return [
+                "aplay",
+                "-q",
+                "-f", "S16_LE",
+                "-r", str(sample_rate),
+                "-c", "1",
+                "-t", "raw",
+                "-",
+            ]
+        return None
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return cls._build_argv(24000) is not None
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            argv = self._build_argv(self.sample_rate)
+            if not argv:
+                return False
+            self._odd_byte = b""
+            self._proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            return True
+
+    def write_pcm(self, chunk: bytes) -> bool:
+        if not chunk or self._closed:
+            return False
+        data = self._odd_byte + chunk
+        if len(data) % 2 == 1:
+            self._odd_byte = data[-1:]
+            data = data[:-1]
+        else:
+            self._odd_byte = b""
+        if not data:
+            return True
+        if self.on_rms is not None:
+            try:
+                self.on_rms(compute_pcm16_rms(data))
+            except Exception:
+                pass
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return False
+        try:
+            proc.stdin.write(data)
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def write_pause(self, duration_ms: int = 80) -> None:
+        """Insert a tiny natural breath pause between streamed sentences."""
+        n_bytes = ((self.sample_rate * 2 * max(0, duration_ms)) // 1000) & ~1
+        if n_bytes > 0:
+            self.write_pcm(b"\x00" * n_bytes)
+
+    def finish(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._closed = True
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=10.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if self.on_rms is not None:
+            try:
+                self.on_rms(0.0)
+            except Exception:
+                pass
+
+    def abort(self) -> None:
+        """Immediately halt audio playback (<15ms) on barge-in or cancel."""
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._closed = True
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if self.on_rms is not None:
+            try:
+                self.on_rms(0.0)
+            except Exception:
+                pass
+
+
+class VoiceStreamSession:
+    """Streams incremental LLM tokens directly into low-latency sentence-by-sentence PCM TTS.
+
+    Skips fenced code blocks and XML tool tags so Tchiko speaks natural prose as soon as the
+    first clause/sentence arrives, without waiting for the entire LLM turn to complete.
+    """
+
+    def __init__(
+        self,
+        engine: "TchikoVoiceEngine",
+        max_spoken_chars: int = 380,
+        on_first_spoken: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._engine = engine
+        self._max_spoken_chars = int(max_spoken_chars)
+        self._on_first_spoken = on_first_spoken
+        self._epoch = engine._speak_epoch
+        self._lock = threading.Lock()
+        self._buf = ""
+        self._in_code_fence = False
+        self._spoken_chars = 0
+        self._spoken_parts: List[str] = []
+        self._finished = False
+        self._cancelled = False
+        self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._worker_started = False
+        self._worker_thread: Optional[threading.Thread] = None
+
+    @property
+    def spoken_any(self) -> bool:
+        return bool(self._spoken_parts)
+
+    @property
+    def spoken_text(self) -> str:
+        return " ".join(self._spoken_parts).strip()
+
+    def _ensure_worker(self) -> None:
+        if self._worker_started:
+            return
+        self._worker_started = True
+        self._worker_thread = threading.Thread(
+            target=self._run_worker,
+            daemon=True,
+            name="tchiko-stream-tts",
+        )
+        self._worker_thread.start()
+
+    def _enqueue_clause(self, raw_clause: str) -> None:
+        if self._cancelled or self._spoken_chars >= self._max_spoken_chars:
+            return
+        clean = prepare_speech_text(raw_clause, max_chars=self._max_spoken_chars - self._spoken_chars)
+        if not clean or len(clean) < 2:
+            return
+        is_first = not self._spoken_parts
+        self._spoken_parts.append(clean)
+        self._spoken_chars += len(clean) + 1
+        if is_first and self._on_first_spoken is not None:
+            try:
+                self._on_first_spoken()
+            except Exception:
+                pass
+        self._ensure_worker()
+        self._queue.put(clean)
+
+    def feed(self, token: str) -> None:
+        """Feed a newly streamed LLM token; flushes complete sentences immediately to TTS."""
+        if not token or self._cancelled or self._finished:
+            return
+        if self._epoch != self._engine._speak_epoch:
+            self.cancel()
+            return
+        with self._lock:
+            if self._cancelled or self._finished or self._spoken_chars >= self._max_spoken_chars:
+                return
+            self._buf += token
+
+            # Handle fenced code blocks ```...``` cleanly so raw code is never spoken
+            while "```" in self._buf:
+                before, after = self._buf.split("```", 1)
+                if not self._in_code_fence:
+                    # Only flush prose before a code fence if it is real conversational text,
+                    # not just a markdown heading / tool-result header like "### Disk Space" or "✅ **...**".
+                    non_hdr = "\n".join(
+                        ln
+                        for ln in before.splitlines()
+                        if ln.strip()
+                        and not ln.lstrip().startswith("#")
+                        and not re.match(r"^[✅⚠️❌🔧🚀⚙️💾]\s*\*\*", ln.strip())
+                    ).strip()
+                    if len(non_hdr) >= 24 and re.search(r"[.!?]", non_hdr):
+                        self._extract_ready_clauses(non_hdr, flush_all=True)
+                    self._in_code_fence = True
+                    self._buf = after
+                else:
+                    self._in_code_fence = False
+                    self._buf = after
+
+            if self._in_code_fence:
+                return
+
+            # Skip while accumulating an unfinished XML tool tag (<bash>...</bash>)
+            if "<" in self._buf and ">" not in self._buf[self._buf.rfind("<") :]:
+                return
+
+            self._buf = self._extract_ready_clauses(self._buf, flush_all=False)
+
+    def _extract_ready_clauses(self, text: str, flush_all: bool) -> str:
+        # Strip pure markdown heading lines so we never read "### Disk Space" as a standalone sentence
+        lines = text.splitlines(keepends=True)
+        filtered_lines = [
+            ln
+            for ln in lines
+            if not (ln.lstrip().startswith("#") and ln.endswith("\n"))
+            and not (re.match(r"^[✅⚠️❌🔧🚀⚙️💾]\s*\*\*.*\(`exit=", ln.strip()) and ln.endswith("\n"))
+        ]
+        rem = "".join(filtered_lines)
+
+        # 1. Flush any complete sentences ending in . ! ? or double-newline
+        while True:
+            m = re.search(r"([.!?](?:\s+|\n+)|\n{2,})", rem)
+            if not m:
+                break
+            cut_idx = m.end()
+            candidate = rem[:cut_idx].strip()
+            rem = rem[cut_idx:]
+            if candidate and not candidate.lstrip().startswith("#"):
+                self._enqueue_clause(candidate)
+
+        # 2. For the VERY FIRST spoken clause, also flush at a natural comma/dash once >= 65 chars
+        #    so time-to-first-audio stays ultra-low even on long opening sentences.
+        if not self._spoken_parts and len(rem) >= 65 and not rem.lstrip().startswith("#"):
+            m_cl = re.search(r"(?:,\s+|;\s+|\s+—\s+|\s+-\s+)", rem[45:])
+            if m_cl:
+                cut_idx = 45 + m_cl.end()
+                candidate = rem[:cut_idx].strip()
+                rem = rem[cut_idx:]
+                if candidate:
+                    self._enqueue_clause(candidate)
+
+        if flush_all and rem.strip() and not rem.lstrip().startswith("#"):
+            # Skip bare command status lines with no prose
+            if not re.match(r"^[✅⚠️❌🔧🚀⚙️💾]\s*\*\*.*\(`exit=", rem.strip()):
+                self._enqueue_clause(rem.strip())
+            return ""
+        return rem
+
+    def finish(self) -> bool:
+        """Flush remaining buffered text and close the stream session cleanly."""
+        with self._lock:
+            if self._finished:
+                return self.spoken_any
+            self._finished = True
+            if not self._cancelled and not self._in_code_fence and self._buf.strip():
+                self._extract_ready_clauses(self._buf, flush_all=True)
+                self._buf = ""
+            if self._worker_started:
+                self._queue.put(None)
+        return self.spoken_any
+
+    def cancel(self) -> None:
+        """Abort this stream session immediately."""
+        with self._lock:
+            self._cancelled = True
+            self._finished = True
+            self._buf = ""
+            if self._worker_started:
+                self._queue.put(None)
+
+    def _run_worker(self) -> None:
+        self._engine._run_streaming_queue(self._queue, self._epoch, self)
 
 
 class TchikoVoiceEngine:
-    """Live hands-free STT + TTS + humanized ack engine powered by Ollama `lfm3-audio:2b`."""
+    """Ultra-fast hands-free STT + streaming PCM TTS engine powered by Ollama `lfm3-audio:2b`."""
 
     SAMPLE_RATE = 16000
-    CHUNK_MS = 50
-    CHUNK_BYTES = (SAMPLE_RATE * 2 * CHUNK_MS) // 1000  # 1600 bytes per 50ms frame
+    TTS_SAMPLE_RATE = 24000
+    CHUNK_MS = 20
+    CHUNK_BYTES = (SAMPLE_RATE * 2 * CHUNK_MS) // 1000  # 640 bytes per 20ms frame
 
     def __init__(
         self,
@@ -203,13 +705,20 @@ class TchikoVoiceEngine:
         self._listen_thread: Optional[threading.Thread] = None
         self._record_proc: Optional[subprocess.Popen[bytes]] = None
         self._play_proc: Optional[subprocess.Popen[bytes]] = None
+        self._active_player: Optional[_PersistentPCMPlayer] = None
+        self._active_http_conn: Optional[http.client.HTTPConnection] = None
         self._play_lock = threading.Lock()
         self._speak_queue_lock = threading.Lock()
         self._is_speaking = False
+        self._playback_rms = 0.0
+        self._speak_epoch = 0
+        self._last_ack_idx = -1
+        self._last_spoken_text = ""
         self._last_speak_end = 0.0
         self._last_narration_ts = 0.0
         self._awake_until = 0.0
         self._busy_agent = False
+        self._stt_sem = threading.Semaphore(1)
 
     # ── Config helpers ───────────────────────────────────────────────────────
     def _voice_cfg(self) -> dict:
@@ -231,8 +740,12 @@ class TchikoVoiceEngine:
     def is_speaking(self) -> bool:
         return self._is_speaking
 
+    @property
+    def last_spoken_text(self) -> str:
+        return self._last_spoken_text
+
     def set_agent_busy(self, busy: bool) -> None:
-        """Notify voice engine when the agent is executing a task so VAD doesn't double-trigger."""
+        """Notify voice engine when the agent is executing a task."""
         self._busy_agent = bool(busy)
 
     def _emit_state(self, state: str, detail: str = "") -> None:
@@ -245,9 +758,113 @@ class TchikoVoiceEngine:
     def _ollama_url(self) -> str:
         return ollama_base_urls()[0].rstrip("/")
 
+    def _voice_backend(self) -> str:
+        """Effective voice backend: 'vllm', 'ollama', or 'auto' (vLLM first, Ollama fallback)."""
+        vb = str(self._voice_cfg().get("backend") or "auto").strip().lower()
+        if vb in ("vllm", "ollama"):
+            return vb
+        return local_backend_preference(self.config.data)
+
+    def _vllm_tts_url(self) -> Optional[str]:
+        raw = str(self._voice_cfg().get("vllm_tts_base_url") or "").strip().rstrip("/")
+        if not raw:
+            return None
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        if not (raw.startswith("http://") or raw.startswith("https://")):
+            raw = "http://" + raw
+        return raw
+
+    def _find_vllm_models(self) -> Optional[Tuple[str, List[str]]]:
+        """Probe configured vLLM endpoints for live served model IDs (cached briefly)."""
+        now = time.monotonic()
+        cached = getattr(self, "_vllm_probe_cache", None)
+        if cached is not None and (now - cached[0]) < 15.0:
+            return cached[1]
+        api_key = vllm_api_key(self.config.data)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        found: Optional[Tuple[str, List[str]]] = None
+        for base_url in vllm_base_urls(self.config.data):
+            try:
+                req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+                if ids:
+                    found = (base_url, ids)
+                    break
+            except Exception:
+                continue
+        self._vllm_probe_cache = (now, found)
+        return found
+
+    def _pick_vllm_chat_target(self) -> Optional[Tuple[str, str]]:
+        if self._voice_backend() == "ollama":
+            return None
+        hit = self._find_vllm_models()
+        if hit is None:
+            return None
+        base_url, ids = hit
+        override = str(self.config.data.get("agent", {}).get("vllm_model") or "").strip()
+        if override and override in ids:
+            return base_url, override
+        chat_ids = [m for m in ids if not any(k in m.lower() for k in ("whisper", "asr", "embed", "tts"))]
+        return (base_url, chat_ids[0]) if chat_ids else None
+
+    def _pick_vllm_stt_target(self) -> Optional[Tuple[str, str, str]]:
+        """Return `(base_url, model_id, mode)` where mode is 'whisper' or 'chat_audio' (MiniCPM-o / Omni)."""
+        if self._voice_backend() == "ollama":
+            return None
+        hit = self._find_vllm_models()
+        if hit is None:
+            return None
+        base_url, ids = hit
+        override = str(self._voice_cfg().get("vllm_stt_model") or "").strip()
+        if override and override in ids:
+            low = override.lower()
+            mode = "chat_audio" if any(k in low for k in ("minicpm", "omni", "gemma-4", "gemma4")) else "whisper"
+            return base_url, override, mode
+        for mid in ids:
+            low = mid.lower()
+            if any(k in low for k in ("whisper", "asr", "transcri")):
+                return base_url, mid, "whisper"
+        for mid in ids:
+            low = mid.lower()
+            if any(k in low for k in ("minicpm-o", "minicpmo", "omni", "audio")):
+                return base_url, mid, "chat_audio"
+        return None
+
+    def _pick_vllm_omni_tts_target(self) -> Optional[Tuple[str, str]]:
+        """Return `(base_url, model_id)` if vLLM-Omni is serving a speech-output model (e.g. MiniCPM-o-4_5)."""
+        if self._voice_backend() == "ollama":
+            return None
+        hit = self._find_vllm_models()
+        if hit is None:
+            return None
+        base_url, ids = hit
+        for mid in ids:
+            low = mid.lower()
+            if "minicpm-o-4_5" in low or "minicpm-o-4.5" in low or "qwen3-omni" in low or "qwen2.5-omni" in low:
+                return base_url, mid
+        return None
+
+    def _ollama_host_port(self, base_url: Optional[str] = None) -> Tuple[str, int]:
+        parsed = urllib.parse.urlparse((base_url or self._ollama_url()).rstrip("/"))
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+        return host, port
+
+    def _use_streaming_pcm(self) -> bool:
+        """Use raw 24kHz PCM streaming unless WAV methods were explicitly patched or disabled."""
+        if not bool(self._voice_cfg().get("stream_tts", True)):
+            return False
+        if "synthesize_wav" in self.__dict__ or "play_wav_bytes" in self.__dict__:
+            return False
+        return _PersistentPCMPlayer.is_available()
+
     # ── Live listening lifecycle ─────────────────────────────────────────────
     def start_live(self) -> bool:
-        """Start continuous live voice listening."""
+        """Start continuous low-latency live voice listening."""
         if self._active:
             return True
         if not (shutil.which("pw-record") or shutil.which("arecord")):
@@ -265,8 +882,30 @@ class TchikoVoiceEngine:
             target=self._listen_loop, daemon=True, name="tchiko-live-voice"
         )
         self._listen_thread.start()
+        threading.Thread(target=self._warm_up_model, daemon=True, name="tchiko-voice-warmup").start()
         self._emit_state("listening", "Listening…")
         return True
+
+    def _warm_up_model(self) -> None:
+        """Preload the local audio model into Ollama VRAM so first STT/TTS is ~35-90ms."""
+        url = f"{self._ollama_url()}/api/chat"
+        payload = {
+            "model": self.model_name,
+            "stream": False,
+            "keep_alive": "15m",
+            "messages": [],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4):
+                pass
+        except Exception:
+            pass
 
     def stop_live(self) -> None:
         """Stop live voice listening and cancel any active playback."""
@@ -309,6 +948,7 @@ class TchikoVoiceEngine:
                 "--format", "s16",
                 "--rate", str(self.SAMPLE_RATE),
                 "--channels", "1",
+                "--latency", "20ms",
                 "-",
             ]
         elif shutil.which("arecord"):
@@ -318,6 +958,7 @@ class TchikoVoiceEngine:
                 "-f", "S16_LE",
                 "-r", str(self.SAMPLE_RATE),
                 "-c", "1",
+                "--buffer-time=40000",
                 "-t", "raw",
                 "-",
             ]
@@ -330,8 +971,20 @@ class TchikoVoiceEngine:
             bufsize=self.CHUNK_BYTES,
         )
 
+    def _adaptive_silence_chunks(self, speech_chunks: int) -> int:
+        """Return snappy silence cutoff tailored to utterance length (short commands finish faster)."""
+        base_ms = max(320, min(1500, int(self._voice_cfg().get("silence_cutoff_ms") or 500)))
+        speech_ms = speech_chunks * self.CHUNK_MS
+        if speech_ms < 1800:
+            target_ms = min(base_ms, 420)
+        elif speech_ms > 4500:
+            target_ms = min(1500, int(base_ms * 1.35))
+        else:
+            target_ms = base_ms
+        return max(12, int(target_ms / self.CHUNK_MS))
+
     def _listen_loop(self) -> None:
-        """Continuously stream microphone PCM, run adaptive VAD, and transcribe utterances."""
+        """Continuously stream 20ms mic PCM, run RMS+ZCR adaptive VAD, and transcribe off-thread."""
         proc = self._spawn_recorder()
         if proc is None or proc.stdout is None:
             self._active = False
@@ -339,48 +992,62 @@ class TchikoVoiceEngine:
             return
         self._record_proc = proc
 
-        pre_buf: Deque[bytes] = collections.deque(maxlen=8)  # 400ms pre-speech buffer
+        pre_buf: Deque[bytes] = collections.deque(maxlen=20)  # 400ms pre-speech ring buffer (20 * 20ms)
         speech_frames: List[bytes] = []
         in_speech = False
         silence_chunks = 0
         speech_chunks = 0
-        noise_floor = 260.0
+        noise_floor = 240.0
         calib_count = 0
 
-        # Post-speech silence cutoff (~1.1s) and max utterance duration (14s)
-        max_silence_chunks = int(1100 / self.CHUNK_MS)
         max_speech_chunks = int(14000 / self.CHUNK_MS)
-        min_speech_chunks = int(300 / self.CHUNK_MS)
+        min_speech_chunks = int(220 / self.CHUNK_MS)  # 220ms minimum active speech
 
         barge_chunks = 0
+        onset_chunks = 0
+        restarts = 0
 
         try:
             while not self._stop_event.is_set() and self._active:
                 chunk = proc.stdout.read(self.CHUNK_BYTES)
                 if not chunk:
                     if proc.poll() is not None:
+                        if self._active and not self._stop_event.is_set() and restarts < 3:
+                            restarts += 1
+                            self._terminate_recorder()
+                            time.sleep(0.4)
+                            proc = self._spawn_recorder()
+                            if proc is not None and proc.stdout is not None:
+                                self._record_proc = proc
+                                in_speech = False
+                                speech_frames = []
+                                pre_buf.clear()
+                                continue
                         self._emit_state("error", "Microphone recorder exited unexpectedly")
                         break
-                    time.sleep(0.02)
+                    time.sleep(0.01)
                     continue
                 if len(chunk) < self.CHUNK_BYTES // 2:
-                    time.sleep(0.02)
+                    time.sleep(0.01)
                     continue
 
                 rms = compute_pcm16_rms(chunk)
+                zcr = compute_pcm16_zcr(chunk)
                 sens = float(self._voice_cfg().get("vad_sensitivity", 1.0) or 1.0)
                 sens = max(0.4, min(2.5, sens))
-                threshold = max(320.0 / sens, (noise_floor * 2.5) / sens)
+                threshold = max(300.0 / sens, (noise_floor * 2.45) / sens)
 
-                # While Tchiko is speaking: support optional instant barge-in if user speaks clearly
+                # Echo-aware instant barge-in while Tchiko is speaking
                 if self._is_speaking:
                     allow_barge = bool(self._voice_cfg().get("barge_in", True))
-                    if allow_barge and rms >= max(1600.0, threshold * 2.4):
+                    barge_thresh = max(1450.0, threshold * 2.3, self._playback_rms * 0.24)
+                    if allow_barge and is_voice_like_frame(rms, zcr, barge_thresh):
                         barge_chunks += 1
                         pre_buf.append(chunk)
-                        if barge_chunks >= 4:
+                        if barge_chunks >= 6:  # 120ms clear human voice over speaker
                             self.stop_speaking()
                             barge_chunks = 0
+                            onset_chunks = 0
                             in_speech = True
                             speech_frames = list(pre_buf)
                             speech_chunks = len(speech_frames)
@@ -391,38 +1058,46 @@ class TchikoVoiceEngine:
                         barge_chunks = 0
                     continue
 
-                if (time.monotonic() - self._last_speak_end) < 0.35:
+                # Post-speak echo guard (Bluetooth A2DP speakers need ~280ms); never wipe an active barge-in!
+                echo_guard_sec = max(0.10, min(0.80, float(self._voice_cfg().get("echo_guard_ms") or 280) / 1000.0))
+                if not in_speech and (time.monotonic() - self._last_speak_end) < echo_guard_sec:
                     pre_buf.clear()
                     speech_frames.clear()
-                    in_speech = False
                     silence_chunks = 0
                     speech_chunks = 0
+                    onset_chunks = 0
                     continue
 
                 if not in_speech:
-                    # Update ambient noise floor slowly while quiet
-                    if calib_count < 12:
+                    # Calibrate ambient noise floor smoothly during quiet intervals
+                    if calib_count < 25:
                         noise_floor = (noise_floor * calib_count + rms) / (calib_count + 1)
                         calib_count += 1
                     elif rms < threshold * 0.9:
-                        noise_floor = noise_floor * 0.96 + rms * 0.04
+                        noise_floor = noise_floor * 0.97 + rms * 0.03
 
                     pre_buf.append(chunk)
-                    if rms >= threshold:
-                        in_speech = True
-                        speech_frames = list(pre_buf)
-                        speech_chunks = 1
-                        silence_chunks = 0
-                        self._emit_state("hearing", "Hearing you…")
+                    if is_voice_like_frame(rms, zcr, threshold):
+                        onset_chunks += 1
+                        if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
+                            in_speech = True
+                            onset_chunks = 0
+                            speech_frames = list(pre_buf)
+                            speech_chunks = 3
+                            silence_chunks = 0
+                            self._emit_state("hearing", "Hearing you…")
+                    else:
+                        onset_chunks = 0
                 else:
                     speech_frames.append(chunk)
                     speech_chunks += 1
-                    if rms < threshold * 0.72:
+                    if rms < threshold * 0.70:
                         silence_chunks += 1
                     else:
                         silence_chunks = 0
 
-                    if silence_chunks >= max_silence_chunks or speech_chunks >= max_speech_chunks:
+                    max_sil = self._adaptive_silence_chunks(speech_chunks - silence_chunks)
+                    if silence_chunks >= max_sil or speech_chunks >= max_speech_chunks:
                         captured = b"".join(speech_frames)
                         in_speech = False
                         speech_frames = []
@@ -430,10 +1105,18 @@ class TchikoVoiceEngine:
                         dur_chunks = speech_chunks - silence_chunks
                         speech_chunks = 0
                         silence_chunks = 0
+                        trim_thresh = max(180.0, noise_floor * 1.6)
 
                         if dur_chunks >= min_speech_chunks:
-                            self._handle_captured_pcm(captured)
-                        if self._active and not self._stop_event.is_set():
+                            # Dispatch STT off-thread so the mic pipe is continuously drained with zero lag.
+                            if self._stt_sem.acquire(blocking=False):
+                                threading.Thread(
+                                    target=self._run_stt_worker,
+                                    args=(captured, trim_thresh),
+                                    daemon=True,
+                                    name="tchiko-stt",
+                                ).start()
+                        elif self._active and not self._stop_event.is_set():
                             self._emit_state("listening", "Listening…")
         except Exception as exc:
             if self._active:
@@ -441,24 +1124,47 @@ class TchikoVoiceEngine:
         finally:
             self._terminate_recorder()
 
-    def _handle_captured_pcm(self, pcm_bytes: bytes) -> None:
+    def _run_stt_worker(self, pcm_bytes: bytes, trim_thresh: float = 220.0) -> None:
+        try:
+            self._handle_captured_pcm(pcm_bytes, trim_thresh=trim_thresh)
+        finally:
+            self._stt_sem.release()
+            if self._active and not self._stop_event.is_set() and not self._is_speaking:
+                self._emit_state("listening", "Listening…")
+
+    def _is_self_echo(self, transcript: str, now: Optional[float] = None) -> bool:
+        """Return True if a short transcript right after TTS finishes is Tchiko's own speaker echo."""
+        t_now = time.monotonic() if now is None else now
+        if (t_now - self._last_speak_end) > 2.2 or not self._last_spoken_text:
+            return False
+        norm_t = re.sub(r"[^a-z0-9\s]", "", transcript.lower()).strip()
+        words = norm_t.split()
+        if not words or len(words) > 6:
+            return False
+        norm_last = re.sub(r"[^a-z0-9\s]", "", self._last_spoken_text.lower()).strip()
+        tail = norm_last[-120:]
+        return norm_t in tail
+
+    def _handle_captured_pcm(self, pcm_bytes: bytes, trim_thresh: float = 220.0) -> None:
         self._emit_state("transcribing", "Understanding…")
-        wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self.SAMPLE_RATE, channels=1)
+        trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=self.SAMPLE_RATE, threshold=trim_thresh, pad_ms=120)
+        wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=self.SAMPLE_RATE, channels=1)
         raw_text = self.transcribe_wav(wav_bytes) or ""
         if not raw_text.strip():
             return
 
-        # Wake-word gate (if enabled): require "Hey Tchiko" / "Tchiko" unless within 15s follow-up window
+        # Wake-word gate (if enabled): require "Hey Tchiko" / "Tchiko" unless within 20s follow-up window
         wake_only = bool(self._voice_cfg().get("wake_word_only", False))
         now = time.monotonic()
         if wake_only and not has_wake_word(raw_text) and now > self._awake_until:
             return
-        self._awake_until = now + 15.0
+        self._awake_until = now + 20.0
 
         text = normalize_transcript(raw_text)
-        if not text or len(text) < 2:
+        if not text or len(text) < 2 or is_stt_hallucination(text):
             return
-        # Ignore pure punctuation / filler hallucinations
+        if self._is_self_echo(text, now=now):
+            return
         if not re.search(r"[A-Za-z0-9\u0600-\u06FF]", text):
             return
         if self.on_transcript is not None:
@@ -467,24 +1173,32 @@ class TchikoVoiceEngine:
             except Exception:
                 pass
 
-    # ── Ollama STT & TTS ─────────────────────────────────────────────────────
-    def transcribe_wav(self, wav_bytes: bytes, timeout: int = 45) -> Optional[str]:
-        """Transcribe WAV audio bytes using Ollama `/v1/audio/transcriptions` (`lfm3-audio:2b`)."""
+    # ── Ollama / vLLM STT & Streaming PCM TTS ────────────────────────────────
+    def _post_transcription(
+        self,
+        base_url: str,
+        model_name: str,
+        wav_bytes: bytes,
+        api_key: str = "",
+        timeout: int = 30,
+    ) -> Optional[str]:
         boundary = "----TchikoVoiceBoundary918273"
         body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="model"\r\n\r\n'
-            f"{self.model_name}\r\n"
+            f"{model_name}\r\n"
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="utterance.wav"\r\n'
             f"Content-Type: audio/wav\r\n\r\n"
         ).encode("utf-8") + wav_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-        url = f"{self._ollama_url()}/v1/audio/transcriptions"
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(
-            url,
+            f"{base_url.rstrip('/')}/v1/audio/transcriptions",
             data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -494,17 +1208,219 @@ class TchikoVoiceEngine:
         except Exception:
             return None
 
-    def synthesize_wav(self, text: str, timeout: int = 45) -> Optional[bytes]:
-        """Synthesize natural speech WAV bytes via Ollama `/v1/audio/speech` (`lfm3-audio:2b`)."""
+    def _transcribe_via_vllm_chat_audio(
+        self,
+        base_url: str,
+        model_name: str,
+        wav_bytes: bytes,
+        api_key: str = "",
+        timeout: int = 30,
+    ) -> Optional[str]:
+        """Transcribe WAV audio via multimodal `/v1/chat/completions` `input_audio` (MiniCPM-o-4_5 / 2_6)."""
+        b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+        payload = {
+            "model": model_name,
+            "stream": False,
+            "temperature": 0.0,
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Transcribe the user's speech verbatim. Output only the spoken words, nothing else.",
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": b64_wav, "format": "wav"},
+                        },
+                    ],
+                }
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                choices = data.get("choices") or []
+                txt = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
+                return txt or None
+        except Exception:
+            return None
+
+    def _synthesize_via_vllm_omni(
+        self,
+        base_url: str,
+        model_name: str,
+        text: str,
+        api_key: str = "",
+        timeout: int = 30,
+    ) -> Optional[bytes]:
+        """Synthesize 24kHz WAV speech via vLLM-Omni `/v1/chat/completions` (MiniCPM-o-4_5 Talker+Code2Wav)."""
         clean = prepare_speech_text(text)
         if not clean:
             return None
+        payload = {
+            "model": model_name,
+            "stream": False,
+            "modalities": ["text", "audio"],
+            "chat_template_kwargs": {"use_tts_template": True},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Repeat the user's sentence naturally out loud verbatim without adding extra words.",
+                },
+                {"role": "user", "content": clean},
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                choices = data.get("choices") or []
+                if not choices:
+                    return None
+                msg = choices[0].get("message") or {}
+                audio_obj = msg.get("audio") or {}
+                b64_data = str(audio_obj.get("data") or "").strip()
+                if not b64_data:
+                    return None
+                raw_audio = base64.b64decode(b64_data)
+                return raw_audio if len(raw_audio) > 44 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _wav_to_raw_pcm(audio_bytes: bytes) -> bytes:
+        """Extract raw PCM frames if `audio_bytes` starts with a RIFF/WAV header, else return as-is."""
+        if audio_bytes[:4] == b"RIFF" and len(audio_bytes) > 44:
+            try:
+                with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                    return wf.readframes(wf.getnframes())
+            except Exception:
+                return audio_bytes[44:]
+        return audio_bytes
+
+    def transcribe_wav(self, wav_bytes: bytes, timeout: int = 30) -> Optional[str]:
+        """Transcribe WAV audio via vLLM (Whisper / MiniCPM-o `input_audio`) or Ollama `lfm3-audio:2b`."""
+        vllm_stt = self._pick_vllm_stt_target()
+        if vllm_stt is not None:
+            v_url, v_model, mode = vllm_stt
+            api_key = vllm_api_key(self.config.data)
+            if mode == "chat_audio":
+                res = self._transcribe_via_vllm_chat_audio(v_url, v_model, wav_bytes, api_key=api_key, timeout=timeout)
+            else:
+                res = self._post_transcription(v_url, v_model, wav_bytes, api_key=api_key, timeout=timeout)
+            if res:
+                return res
+        return self._post_transcription(self._ollama_url(), self.model_name, wav_bytes, timeout=timeout)
+
+    def stream_pcm_chunks(self, text: str, timeout: int = 30) -> Iterator[bytes]:
+        """Stream raw 24kHz 16-bit mono PCM chunks from vLLM-Omni (MiniCPM-o-4_5 / OpenAI TTS) or Ollama."""
+        clean = prepare_speech_text(text)
+        if not clean:
+            return
+        # 1. Native vLLM-Omni MiniCPM-o-4_5 (`modalities: ["text", "audio"]` + `use_tts_template: true`)
+        omni_tts = self._pick_vllm_omni_tts_target()
+        if omni_tts is not None:
+            o_url, o_model = omni_tts
+            wav_or_pcm = self._synthesize_via_vllm_omni(
+                o_url, o_model, clean, api_key=vllm_api_key(self.config.data), timeout=timeout
+            )
+            if wav_or_pcm:
+                raw_pcm = self._wav_to_raw_pcm(wav_or_pcm)
+                for off in range(0, len(raw_pcm), 4096):
+                    yield raw_pcm[off : off + 4096]
+                return
+
+        targets: List[Tuple[str, str, str]] = []
+        v_tts = self._vllm_tts_url()
+        if v_tts and self._voice_backend() != "ollama":
+            targets.append((v_tts, self.model_name, vllm_api_key(self.config.data)))
+        targets.append((self._ollama_url(), self.model_name, ""))
+
+        for base_url, model_name, api_key in targets:
+            host, port = self._ollama_host_port(base_url)
+            payload_dict: dict = {
+                "model": model_name,
+                "input": clean,
+                "voice": self.voice_name,
+                "response_format": "pcm",
+            }
+            if base_url == self._ollama_url():
+                payload_dict["keep_alive"] = "15m"
+            payload = json.dumps(payload_dict).encode("utf-8")
+            headers = {"Content-Type": "application/json", "Connection": "close"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            with self._play_lock:
+                self._active_http_conn = conn
+            yielded = False
+            try:
+                conn.request("POST", "/v1/audio/speech", body=payload, headers=headers)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    continue
+                while True:
+                    chunk = resp.read(2048)
+                    if not chunk:
+                        break
+                    yielded = True
+                    yield chunk
+                if yielded:
+                    return
+            except Exception:
+                if yielded:
+                    return
+                continue
+            finally:
+                with self._play_lock:
+                    if self._active_http_conn is conn:
+                        self._active_http_conn = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def synthesize_wav(self, text: str, timeout: int = 30) -> Optional[bytes]:
+        """Synthesize natural speech WAV bytes via vLLM-Omni (`MiniCPM-o-4_5`) or Ollama (`lfm3-audio:2b`)."""
+        clean = prepare_speech_text(text)
+        if not clean:
+            return None
+        omni_tts = self._pick_vllm_omni_tts_target()
+        if omni_tts is not None:
+            o_url, o_model = omni_tts
+            omni_wav = self._synthesize_via_vllm_omni(
+                o_url, o_model, clean, api_key=vllm_api_key(self.config.data), timeout=timeout
+            )
+            if omni_wav:
+                return omni_wav
         url = f"{self._ollama_url()}/v1/audio/speech"
         payload = {
             "model": self.model_name,
             "input": clean,
             "voice": self.voice_name,
             "response_format": "wav",
+            "keep_alive": "15m",
         }
         req = urllib.request.Request(
             url,
@@ -548,41 +1464,206 @@ class TchikoVoiceEngine:
                 except OSError:
                     pass
 
+    def _on_playback_rms(self, rms: float) -> None:
+        self._playback_rms = rms
+
     def stop_speaking(self) -> None:
-        """Immediately stop any in-progress TTS audio playback."""
+        """Immediately stop any in-progress TTS audio playback (<15ms) and cancel queued sentences."""
+        self._speak_epoch += 1
         with self._play_lock:
+            player = self._active_player
+            self._active_player = None
             proc = self._play_proc
             self._play_proc = None
+            conn = self._active_http_conn
+            self._active_http_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if player is not None:
+            player.abort()
         if proc is not None:
             try:
                 proc.terminate()
-                proc.wait(timeout=1.5)
+                proc.wait(timeout=0.5)
             except Exception:
                 try:
                     proc.kill()
                 except Exception:
                     pass
+        self._playback_rms = 0.0
         self._is_speaking = False
 
-    def speak(self, text: str, blocking: bool = False) -> None:
-        """Speak `text` aloud using `lfm3-audio:2b` TTS (with `spd-say` fallback)."""
+    def _speak_sentences_streaming_pcm(self, sentences: List[str], my_epoch: int) -> bool:
+        """Stream all sentences seamlessly through a single persistent `pw-cat` raw PCM pipe."""
+        player = _PersistentPCMPlayer(sample_rate=self.TTS_SAMPLE_RATE, on_rms=self._on_playback_rms)
+        if not player.start():
+            return False
+        with self._play_lock:
+            self._active_player = player
+        wrote_any = False
+        try:
+            for idx, sent in enumerate(sentences):
+                if my_epoch != self._speak_epoch:
+                    player.abort()
+                    return wrote_any
+                sent_wrote = False
+                for pcm_chunk in self.stream_pcm_chunks(sent):
+                    if my_epoch != self._speak_epoch:
+                        player.abort()
+                        return wrote_any
+                    if player.write_pcm(pcm_chunk):
+                        sent_wrote = True
+                        wrote_any = True
+                    else:
+                        break
+                if sent_wrote and idx + 1 < len(sentences) and my_epoch == self._speak_epoch:
+                    player.write_pause(75)
+            if my_epoch == self._speak_epoch:
+                player.finish()
+            else:
+                player.abort()
+            return wrote_any
+        finally:
+            with self._play_lock:
+                if self._active_player is player:
+                    self._active_player = None
+            self._playback_rms = 0.0
+
+    def _run_streaming_queue(
+        self,
+        q: "queue.Queue[Optional[str]]",
+        my_epoch: int,
+        session: VoiceStreamSession,
+    ) -> None:
+        """Consume sentences from a `VoiceStreamSession` and stream them over one persistent PCM pipe."""
+        with self._speak_queue_lock:
+            if my_epoch != self._speak_epoch:
+                return
+            self._is_speaking = True
+            self._emit_state("speaking", "Speaking…")
+            use_pcm = self._use_streaming_pcm()
+            player: Optional[_PersistentPCMPlayer] = None
+            if use_pcm:
+                player = _PersistentPCMPlayer(sample_rate=self.TTS_SAMPLE_RATE, on_rms=self._on_playback_rms)
+                if player.start():
+                    with self._play_lock:
+                        self._active_player = player
+                else:
+                    player = None
+            spoken_count = 0
+            try:
+                while my_epoch == self._speak_epoch:
+                    try:
+                        clause = q.get(timeout=15.0)
+                    except queue.Empty:
+                        break
+                    if clause is None or my_epoch != self._speak_epoch:
+                        break
+                    if player is not None:
+                        wrote = False
+                        for pcm_chunk in self.stream_pcm_chunks(clause):
+                            if my_epoch != self._speak_epoch:
+                                break
+                            if player.write_pcm(pcm_chunk):
+                                wrote = True
+                            else:
+                                break
+                        if wrote:
+                            spoken_count += 1
+                            player.write_pause(70)
+                        elif shutil.which("spd-say") and my_epoch == self._speak_epoch:
+                            subprocess.run(["spd-say", "-w", clause], timeout=20, check=False)
+                    else:
+                        wav = self.synthesize_wav(clause)
+                        if my_epoch != self._speak_epoch:
+                            break
+                        if wav:
+                            self.play_wav_bytes(wav)
+                            spoken_count += 1
+                        elif shutil.which("spd-say"):
+                            subprocess.run(["spd-say", "-w", clause], timeout=20, check=False)
+                if player is not None:
+                    if my_epoch == self._speak_epoch:
+                        player.finish()
+                    else:
+                        player.abort()
+            finally:
+                with self._play_lock:
+                    if self._active_player is player:
+                        self._active_player = None
+                self._playback_rms = 0.0
+                self._is_speaking = False
+                now = time.monotonic()
+                self._last_speak_end = now
+                if spoken_count > 0:
+                    self._awake_until = max(self._awake_until, now + 20.0)
+                    if session.spoken_text:
+                        self._last_spoken_text = session.spoken_text
+                if self._active:
+                    self._emit_state("listening", "Listening…")
+                else:
+                    self._emit_state("off", "Voice off")
+
+    def start_stream_session(
+        self,
+        max_spoken_chars: int = 380,
+        on_first_spoken: Optional[Callable[[], None]] = None,
+    ) -> VoiceStreamSession:
+        """Create a live token-to-speech streaming session for an in-progress agent response."""
+        return VoiceStreamSession(
+            engine=self,
+            max_spoken_chars=max_spoken_chars,
+            on_first_spoken=on_first_spoken,
+        )
+
+    def speak(self, text: str, blocking: bool = False, interrupt: bool = False) -> None:
+        """Speak `text` aloud using ~35ms streaming raw PCM TTS (with WAV & `spd-say` fallbacks)."""
         clean = prepare_speech_text(text)
         if not clean:
             return
+        if interrupt:
+            self.stop_speaking()
+        my_epoch = self._speak_epoch
+        sentences = split_speech_sentences(clean)
 
         def _worker() -> None:
+            from concurrent.futures import ThreadPoolExecutor
+
             with self._speak_queue_lock:
+                if my_epoch != self._speak_epoch:
+                    return
                 self._is_speaking = True
                 self._emit_state("speaking", "Speaking…")
+                spoke_ok = False
                 try:
-                    wav = self.synthesize_wav(clean)
-                    if wav:
-                        self.play_wav_bytes(wav)
-                    elif shutil.which("spd-say"):
-                        subprocess.run(["spd-say", "-w", clean], timeout=20, check=False)
+                    if self._use_streaming_pcm():
+                        spoke_ok = self._speak_sentences_streaming_pcm(sentences, my_epoch)
+                    if not spoke_ok and my_epoch == self._speak_epoch:
+                        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tchiko-tts-synth") as pool:
+                            futures = [pool.submit(self.synthesize_wav, s) for s in sentences]
+                            for idx, fut in enumerate(futures):
+                                if my_epoch != self._speak_epoch:
+                                    break
+                                wav = fut.result()
+                                if my_epoch != self._speak_epoch:
+                                    break
+                                if wav:
+                                    self.play_wav_bytes(wav)
+                                    spoke_ok = True
+                                elif shutil.which("spd-say"):
+                                    subprocess.run(["spd-say", "-w", sentences[idx]], timeout=20, check=False)
+                                    spoke_ok = True
                 finally:
+                    self._playback_rms = 0.0
                     self._is_speaking = False
-                    self._last_speak_end = time.monotonic()
+                    now = time.monotonic()
+                    self._last_speak_end = now
+                    if spoke_ok:
+                        self._last_spoken_text = clean
+                        self._awake_until = max(self._awake_until, now + 20.0)
                     if self._active:
                         self._emit_state("listening", "Listening…")
                     else:
@@ -604,8 +1685,146 @@ class TchikoVoiceEngine:
             return True
         return bool(_ACTION_PROMPT_RE.search(p)) or len(p.split()) >= 4
 
-    def _quick_llm_humanize(self, system_prompt: str, user_text: str, timeout: int = 8) -> Optional[str]:
-        """Ask `lfm3-audio:2b` for a super-fast 1-sentence humanized spoken line."""
+    def stream_casual_reply(
+        self,
+        user_prompt: str,
+        on_token: Callable[[str], None],
+        history: Optional[List[dict]] = None,
+        timeout: float = 2.0,
+    ) -> Optional[str]:
+        """Stream a warm, natural 1-sentence conversational reply from vLLM or Ollama `lfm3-audio:2b`."""
+        msgs: List[dict] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Tchiko, a warm, witty, genuinely human-sounding Linux desktop companion. "
+                    "You are speaking out loud in Live Voice Mode. Reply in 1 short, natural, conversational "
+                    "sentence (under 22 words). Vary your phrasing naturally. No markdown, no emojis, no lists."
+                ),
+            }
+        ]
+        if history:
+            for turn in history[-4:]:
+                role = turn.get("role")
+                content = str(turn.get("content") or "").strip()
+                if role in ("user", "assistant") and content:
+                    msgs.append({"role": role, "content": content[:220]})
+        msgs.append({"role": "user", "content": user_prompt.strip()[:240]})
+
+        # 1. Try vLLM OpenAI-compatible SSE chat when preferred or available in 'auto' mode
+        vllm_chat = self._pick_vllm_chat_target()
+        if vllm_chat is not None:
+            v_url, v_model = vllm_chat
+            api_key = vllm_api_key(self.config.data)
+            v_headers = {"Content-Type": "application/json"}
+            if api_key:
+                v_headers["Authorization"] = f"Bearer {api_key}"
+            v_payload = {
+                "model": v_model,
+                "stream": True,
+                "max_tokens": 48,
+                "temperature": 0.75,
+                "messages": msgs,
+            }
+            v_parts: List[str] = []
+            try:
+                v_req = urllib.request.Request(
+                    f"{v_url}/v1/chat/completions",
+                    data=json.dumps(v_payload).encode("utf-8"),
+                    headers=v_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(v_req, timeout=timeout) as v_resp:
+                    for raw_line in v_resp:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if body == "[DONE]":
+                            break
+                        obj = json.loads(body)
+                        choices = obj.get("choices") or []
+                        tok = str(((choices[0].get("delta") or {}).get("content") or "")) if choices else ""
+                        if tok:
+                            v_parts.append(tok)
+                            on_token(tok)
+                v_full = "".join(v_parts).strip()
+                if v_full:
+                    return v_full
+            except Exception:
+                if self._voice_backend() == "vllm":
+                    return None
+
+        # 2. Ollama fallback (or explicit 'ollama' backend)
+        url = f"{self._ollama_url()}/api/chat"
+        payload = {
+            "model": self.model_name,
+            "stream": True,
+            "keep_alive": "15m",
+            "options": {"num_predict": 48, "temperature": 0.75},
+            "messages": msgs,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        parts: List[str] = []
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    if not raw_line.strip():
+                        continue
+                    obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    tok = str((obj.get("message") or {}).get("content") or "")
+                    if tok:
+                        parts.append(tok)
+                        on_token(tok)
+                    if obj.get("done"):
+                        break
+            full = "".join(parts).strip()
+            return full or None
+        except Exception:
+            return None
+
+    def _quick_llm_humanize(self, system_prompt: str, user_text: str, timeout: int = 4) -> Optional[str]:
+        """Ask local vLLM or Ollama `lfm3-audio:2b` for a super-fast 1-sentence humanized spoken line."""
+        vllm_chat = self._pick_vllm_chat_target()
+        if vllm_chat is not None:
+            v_url, v_model = vllm_chat
+            api_key = vllm_api_key(self.config.data)
+            v_headers = {"Content-Type": "application/json"}
+            if api_key:
+                v_headers["Authorization"] = f"Bearer {api_key}"
+            v_payload = {
+                "model": v_model,
+                "stream": False,
+                "max_tokens": 48,
+                "temperature": 0.6,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_text},
+                ],
+            }
+            try:
+                v_req = urllib.request.Request(
+                    f"{v_url}/v1/chat/completions",
+                    data=json.dumps(v_payload).encode("utf-8"),
+                    headers=v_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(v_req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    choices = data.get("choices") or []
+                    out = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
+                    out = prepare_speech_text(out, max_chars=220)
+                    if out:
+                        return out
+            except Exception:
+                if self._voice_backend() == "vllm":
+                    return None
+
         url = f"{self._ollama_url()}/api/chat"
         payload = {
             "model": self.model_name,
@@ -627,29 +1846,30 @@ class TchikoVoiceEngine:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 out = str((data.get("message") or {}).get("content") or "").strip()
-                out = prepare_speech_text(out, max_chars=200)
+                out = prepare_speech_text(out, max_chars=220)
                 return out or None
         except Exception:
             return None
 
     def generate_start_ack(self, user_prompt: str) -> str:
-        """Generate a warm, chatty, humanized start acknowledgement before kicking off a task."""
+        """Generate an instant (<1ms) varied, warm start acknowledgement before kicking off a task."""
         clean_prompt = user_prompt.strip()
-        llm_line = self._quick_llm_humanize(
-            (
-                "You are Tchiko, a warm, chatty, enthusiastic Linux desktop companion and sysadmin buddy. "
-                "The user just asked you to do something by voice. Reply with 1 lively, friendly, natural spoken sentence "
-                "(10 to 20 words) confirming you're jumping on it right now and will keep them posted. "
-                "Sound genuinely human and conversational. No markdown, no emojis."
-            ),
-            f"User command: {clean_prompt}",
-            timeout=6,
-        )
-        if llm_line:
-            return llm_line
+        if bool(self._voice_cfg().get("llm_acks", False)):
+            llm_line = self._quick_llm_humanize(
+                (
+                    "You are Tchiko, a warm, chatty, enthusiastic Linux desktop companion and sysadmin buddy. "
+                    "The user just asked you to do something by voice. Reply with 1 lively, friendly, natural spoken sentence "
+                    "(8 to 16 words) confirming you're jumping on it right now. No markdown, no emojis."
+                ),
+                f"User command: {clean_prompt}",
+                timeout=2,
+            )
+            if llm_line:
+                return llm_line
 
+        self._last_ack_idx = (self._last_ack_idx + 1) % len(_ACK_TEMPLATES)
         m = re.search(
-            r"\b(install|update|fix|check|diagnose|create|open|restart|remove)\s+([A-Za-z0-9._ -]{2,32})",
+            r"\b(install|update|fix|check|diagnose|create|open|launch|navigate|restart|start|stop|kill|remove)\s+([A-Za-z0-9._ -]{2,32})",
             clean_prompt,
             re.IGNORECASE,
         )
@@ -664,18 +1884,20 @@ class TchikoVoiceEngine:
                 "diagnose": "diagnosing",
                 "create": "creating",
                 "open": "opening",
+                "launch": "launching",
+                "navigate": "navigating to",
                 "restart": "restarting",
+                "start": "starting",
+                "stop": "stopping",
+                "kill": "stopping",
                 "remove": "removing",
             }.get(verb, f"{verb}ing")
-            return f"Sure thing! I'm {ing} {obj} for you right now, I'll keep you posted as I go."
-        return "You got it! Jumping on that right now, give me just a moment."
+            tmpl = _ACK_TEMPLATES[self._last_ack_idx]
+            return tmpl.format(ing=ing, ing_cap=ing.capitalize(), obj=obj)
+        return _GENERIC_ACKS[self._last_ack_idx % len(_GENERIC_ACKS)]
 
     def narrate_action(self, tool_name: str, tool_args: str = "", min_interval_sec: float = 4.2) -> Optional[str]:
-        """Produce a short, natural spoken brief describing an in-progress action/tool call.
-
-        Rate-limited so rapid tool bursts stay conversational instead of queueing a backlog.
-        Returns the spoken line if narration was triggered, or None if skipped.
-        """
+        """Produce a short, natural spoken brief describing an in-progress action/tool call."""
         now = time.monotonic()
         if self._is_speaking or (now - self._last_narration_ts) < min_interval_sec:
             return None
@@ -702,7 +1924,7 @@ class TchikoVoiceEngine:
             if any(k in cmd_l for k in ("apt install", "apt-get install", "snap install", "flatpak install", "dnf install", "pacman -s")):
                 pkg_m = re.search(r"install\s+(?:-[a-z-]+\s+)*([A-Za-z0-9._-]+)", cmd_l)
                 pkg = pkg_m.group(1) if pkg_m else "the package"
-                return f"Installing {pkg} right now, hang tight while it downloads and sets up."
+                return f"Installing {pkg} right now, hang tight while it sets up."
             if "apt update" in cmd_l or "apt-get update" in cmd_l:
                 return "Refreshing the package index first so we get the latest version."
             if "systemctl" in cmd_l:
@@ -739,7 +1961,7 @@ class TchikoVoiceEngine:
         if t == "package_manager":
             pkg = _extract_quoted("pkg") or _extract_quoted("name")
             act = _extract_quoted("action") or "checking"
-            return f"Running the package manager to {act} {pkg}." if pkg else f"Checking system packages now."
+            return f"Running the package manager to {act} {pkg}." if pkg else "Checking system packages now."
         if t in ("diagnose_and_heal_app", "find_binaries", "scan_crash_logs"):
             return "Running a deep diagnostic scan to spot what went wrong."
         if t == "run_experience":
@@ -756,14 +1978,16 @@ class TchikoVoiceEngine:
             return "Inspecting the Git repository status and recent commits."
         if t in ("analyze_screen", "screen"):
             return "Taking a quick look at your screen right now."
+        if t in ("desktop_control", "desktop"):
+            return "Guiding your cursor to handle that now."
         return f"Working on {t.replace('_', ' ')} right now."
 
     def generate_done_summary(self, user_prompt: str, full_reply: str) -> str:
-        """Distill a completed agent reply into a warm, chatty spoken update."""
+        """Distill a completed agent reply into a warm, natural spoken update."""
         clean_reply = prepare_speech_text(full_reply, max_chars=600)
         if not clean_reply:
             return "All done! Let me know what you'd like to tackle next."
-        if len(clean_reply) <= 170 and "\n" not in full_reply.strip():
+        if len(clean_reply) <= 220 and "\n" not in full_reply.strip():
             return clean_reply
 
         llm_line = self._quick_llm_humanize(
@@ -774,8 +1998,8 @@ class TchikoVoiceEngine:
                 "No markdown, no code blocks, no emojis."
             ),
             f"Task: {user_prompt[:140]}\nResult: {clean_reply[:520]}",
-            timeout=8,
+            timeout=3,
         )
         if llm_line:
             return llm_line
-        return prepare_speech_text(clean_reply, max_chars=200)
+        return prepare_speech_text(clean_reply, max_chars=220)

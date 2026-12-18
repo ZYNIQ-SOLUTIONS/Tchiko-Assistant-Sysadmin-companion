@@ -14,11 +14,18 @@ from tchiko.config_manager import ConfigManager
 from tchiko.voice_engine import (
     VOICE_CHOICES,
     TchikoVoiceEngine,
+    _PersistentPCMPlayer,
     compute_pcm16_rms,
+    compute_pcm16_zcr,
+    detect_instant_voice_control,
     has_wake_word,
+    is_stt_hallucination,
+    is_voice_like_frame,
     normalize_transcript,
     pcm16_to_wav_bytes,
     prepare_speech_text,
+    split_speech_sentences,
+    trim_pcm16_silence,
 )
 
 
@@ -94,6 +101,145 @@ class TestVoiceEngineUnit(unittest.TestCase):
         self.assertTrue(has_wake_word("Hey Tchiko install obsidian"))
         self.assertTrue(has_wake_word("hey tico check disk"))
         self.assertFalse(has_wake_word("random background chatter"))
+
+    def test_natural_speech_normalization_sentences_and_hallucinations(self) -> None:
+        spoken = prepare_speech_text("Updated /home/user/app/config.yaml in 45ms · freed 2.5GB.")
+        self.assertIn("config.yaml", spoken)
+        self.assertNotIn("/home/user", spoken)
+        self.assertIn("45 milliseconds", spoken)
+        self.assertIn("2.5 gigabytes", spoken)
+
+        sents = split_speech_sentences("First sentence. Second sentence! Third one?")
+        self.assertEqual(sents, ["First sentence.", "Second sentence!", "Third one?"])
+
+        self.assertTrue(is_stt_hallucination("[BLANK_AUDIO]"))
+        self.assertTrue(is_stt_hallucination("thank you."))
+        self.assertFalse(is_stt_hallucination("open firefox"))
+
+    def test_ack_rotation_and_pipelined_speak_interrupt(self) -> None:
+        ack1 = self.engine.generate_start_ack("install obsidian")
+        ack2 = self.engine.generate_start_ack("install obsidian")
+        self.assertNotEqual(ack1, ack2)
+
+        played: list[bytes] = []
+        with (
+            patch.object(self.engine, "synthesize_wav", side_effect=[b"RIFF1", b"RIFF2"]),
+            patch.object(self.engine, "play_wav_bytes", side_effect=lambda w: played.append(w) or True),
+        ):
+            self.engine.speak("First sentence. Second sentence.", blocking=True, interrupt=True)
+        self.assertEqual(len(played), 2)
+
+    def test_vad_zcr_trim_and_adaptive_endpointing(self) -> None:
+        # 440Hz tone at 16kHz has ZCR ~0.055 (well inside voice band)
+        tone = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 16000))) for i in range(320))
+        zcr = compute_pcm16_zcr(tone)
+        self.assertGreater(zcr, 0.02)
+        self.assertLess(zcr, 0.20)
+        self.assertTrue(is_voice_like_frame(compute_pcm16_rms(tone), zcr, 300.0))
+
+        # Constant DC offset has high RMS but ZCR=0 -> rejected as non-voice
+        dc = struct.pack("<320h", *([4000] * 320))
+        self.assertEqual(compute_pcm16_zcr(dc), 0.0)
+        self.assertFalse(is_voice_like_frame(compute_pcm16_rms(dc), 0.0, 300.0))
+
+        # Silence trimming removes excess dead audio while preserving speech + margin
+        silence = b"\x00\x00" * 16000  # 1.0s silence on each side
+        padded = silence + (tone * 10) + silence
+        trimmed = trim_pcm16_silence(padded, sample_rate=16000, threshold=300.0, pad_ms=100)
+        self.assertLess(len(trimmed), len(padded) // 2)
+        self.assertGreaterEqual(len(trimmed), len(tone) * 10)
+
+        # Adaptive endpointing: short command < medium < long thought
+        short_c = self.engine._adaptive_silence_chunks(40)   # 0.8s speech
+        med_c = self.engine._adaptive_silence_chunks(150)    # 3.0s speech
+        long_c = self.engine._adaptive_silence_chunks(300)   # 6.0s speech
+        self.assertLessEqual(short_c, med_c)
+        self.assertLess(med_c, long_c)
+
+    def test_real_phonetic_wake_words_and_instant_controls(self) -> None:
+        self.assertTrue(has_wake_word("Hey, Chico, check my disk space."))
+        self.assertTrue(has_wake_word("Hey to choke open firefox"))
+        self.assertTrue(has_wake_word("Hey, teacher, check disk"))
+        self.assertEqual(normalize_transcript("Hey, Chico, check my disk space."), "check my disk space.")
+        self.assertEqual(
+            normalize_transcript("Hey to choke open firefox and navigate to facebook."),
+            "open firefox and navigate to facebook.",
+        )
+        self.assertEqual(normalize_transcript("Hey, teacher, check my disk space."), "check my disk space.")
+
+        self.assertEqual(detect_instant_voice_control("stop talking"), "mute_speech")
+        self.assertEqual(detect_instant_voice_control("please be quiet!"), "mute_speech")
+        self.assertEqual(detect_instant_voice_control("stop desktop control"), "stop_desktop")
+        self.assertEqual(detect_instant_voice_control("repeat that"), "repeat_last")
+        self.assertIsNone(detect_instant_voice_control("open firefox"))
+
+    def test_voice_stream_session_streams_prose_and_skips_code_headers(self) -> None:
+        # 1. Pure markdown heading + code block should NOT count as spoken prose
+        spoken_clauses: list[str] = []
+        with patch.object(self.engine, "_run_streaming_queue", side_effect=lambda q, _e, _s: None):
+            sess = self.engine.start_stream_session()
+            sess.feed("### 💾 Disk Space\n```text\n/dev/nvme0n1 42%\n```\n")
+            spoke = sess.finish()
+            self.assertFalse(spoke)
+
+        # 2. Conversational prose flushes immediately on first sentence boundary
+        first_hit = []
+        with patch.object(self.engine, "_run_streaming_queue", side_effect=lambda q, _e, _s: None):
+            sess2 = self.engine.start_stream_session(on_first_spoken=lambda: first_hit.append(True))
+            sess2.feed("I checked your disk ")
+            self.assertEqual(first_hit, [])
+            sess2.feed("and everything looks healthy. ")
+            self.assertEqual(first_hit, [True])
+            sess2.feed("You have 140GB free.")
+            spoke2 = sess2.finish()
+            self.assertTrue(spoke2)
+            self.assertIn("140 gigabytes", sess2.spoken_text)
+
+    def test_pcm_player_odd_byte_alignment_and_rms(self) -> None:
+        rms_vals: list[float] = []
+        written = bytearray()
+
+        class _FakeStdin:
+            def write(self, b: bytes) -> int:
+                written.extend(b)
+                return len(b)
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _FakeStdin()
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+        player = _PersistentPCMPlayer(sample_rate=24000, on_rms=rms_vals.append)
+        player._proc = _FakeProc()  # type: ignore[assignment]
+        # Send odd-length chunks: 3 bytes then 3 bytes -> 6 bytes total aligned as 2 then 4
+        self.assertTrue(player.write_pcm(b"\x10\x20\x30"))
+        self.assertEqual(len(written), 2)
+        self.assertTrue(player.write_pcm(b"\x40\x50\x60"))
+        self.assertEqual(len(written), 6)
+        self.assertEqual(bytes(written), b"\x10\x20\x30\x40\x50\x60")
+        self.assertTrue(len(rms_vals) >= 2)
+        player.finish()
+
+    def test_self_echo_filter_blocks_bluetooth_tail_echo(self) -> None:
+        import time
+
+        now = time.monotonic()
+        self.engine._last_spoken_text = "I opened Firefox for you. Let me know if you need anything else!"
+        self.engine._last_speak_end = now - 0.5
+        self.assertTrue(self.engine._is_self_echo("anything else", now=now))
+        self.assertFalse(self.engine._is_self_echo("check my disk space", now=now))
+        # Expired echo window (>2.2s) allows even matching words
+        self.assertFalse(self.engine._is_self_echo("anything else", now=now + 3.0))
 
     @unittest.skipUnless(_ollama_has_lfm3_audio(), "Local Ollama lfm3-audio:2b not running")
     def test_live_lfm3_audio_tts_stt_and_humanized_flow(self) -> None:

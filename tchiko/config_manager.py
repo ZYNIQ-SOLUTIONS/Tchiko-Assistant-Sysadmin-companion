@@ -78,6 +78,67 @@ def ollama_base_urls() -> List[str]:
         host = f"[{host}]"
     return [f"{scheme}://{host}{':' + port if port else ''}{path}"]
 
+
+LOCAL_AI_BACKENDS = (
+    ("auto", "Auto (vLLM first, Ollama fallback)"),
+    ("vllm", "vLLM (OpenAI-compatible server)"),
+    ("ollama", "Ollama (Local)"),
+)
+
+
+def vllm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
+    """vLLM OpenAI-compatible endpoints to probe, in priority order.
+
+    Honors `agent.vllm_base_url` from settings, then `VLLM_BASE_URL` / `OPENAI_BASE_URL`,
+    falling back to loopback ports 8000 and 8001. Always returns URLs without trailing `/v1`
+    or `/` so callers can append `/v1/models`, `/v1/chat/completions`, etc.
+    """
+    candidates: List[str] = []
+
+    def _norm(raw: str) -> Optional[str]:
+        s = (raw or "").strip().rstrip("/")
+        if not s:
+            return None
+        if s.endswith("/v1"):
+            s = s[:-3].rstrip("/")
+        if not (s.startswith("http://") or s.startswith("https://")):
+            s = "http://" + s
+        return s
+
+    if isinstance(config_data, dict):
+        cfg_url = _norm(str(config_data.get("agent", {}).get("vllm_base_url", "")))
+        if cfg_url:
+            candidates.append(cfg_url)
+
+    for env_key in ("VLLM_BASE_URL", "OPENAI_BASE_URL"):
+        env_url = _norm(os.environ.get(env_key, ""))
+        if env_url and env_url not in candidates:
+            candidates.append(env_url)
+
+    for default_url in ("http://127.0.0.1:8099", "http://127.0.0.1:8001", "http://127.0.0.1:8000"):
+        if default_url not in candidates:
+            candidates.append(default_url)
+    return candidates
+
+
+def vllm_api_key(config_data: Optional[Dict[str, Any]] = None) -> str:
+    """Return optional Bearer API key for vLLM (`agent.vllm_api_key` or `VLLM_API_KEY`)."""
+    if isinstance(config_data, dict):
+        k = str(config_data.get("agent", {}).get("vllm_api_key", "") or "").strip()
+        if k:
+            return k
+    return os.environ.get("VLLM_API_KEY", "").strip()
+
+
+def local_backend_preference(config_data: Optional[Dict[str, Any]] = None) -> str:
+    """Return preferred local inference backend: 'auto' (vLLM -> Ollama), 'vllm', or 'ollama'."""
+    val = ""
+    if isinstance(config_data, dict):
+        val = str(config_data.get("agent", {}).get("local_backend", "") or "").strip().lower()
+    if val in ("vllm", "ollama", "auto"):
+        return val
+    return "auto"
+
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "app_name": "Tchiko Assistant",
     "version": "2.0.0",
@@ -112,6 +173,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         ),
         "use_antigravity_sdk": True,
         "use_agy_cli_fallback": True,
+        "local_backend": "auto",
+        "vllm_base_url": "http://127.0.0.1:8001",
+        "vllm_api_key": "",
+        "vllm_model": "",
     },
     "ghost_widget": {
         "size": 140,
@@ -138,10 +203,20 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "ask_before_ambiguous": True,
         "max_loop_steps": 14,
         "auto_rollback_on_failure": False,
+        "brain_auto_consolidate": True,
+        "brain_consolidate_interval_min": 15,
+        "brain_inject_adaptation": True,
+        "brain_max_prompt_items": 6,
+    },
+    "live_mode": {
+        "enabled": False,
     },
     "voice": {
         "enabled": False,
+        "backend": "auto",
         "model": "lfm3-audio:2b",
+        "vllm_stt_model": "",
+        "vllm_tts_base_url": "",
         "voice": "female-american-english",
         "wake_word_only": False,
         "barge_in": True,
@@ -149,10 +224,14 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "speak_progress": True,
         "speak_completions": True,
         "vad_sensitivity": 1.0,
+        "silence_cutoff_ms": 500,
+        "stream_tts": True,
+        "llm_acks": False,
     },
     "desktop_control": {
         "enabled": True,
         "vision_model": "lfm3-vl:2b",
+        "vllm_vision_model": "",
         "max_steps": 10,
         "backend": "auto",
         "mcp_server_url": "",

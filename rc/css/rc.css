@@ -3817,3 +3817,107 @@ label.pref-row:hover {
   border: 1px solid rgba(62, 207, 142, 0.72);
   box-shadow: 0 0 12px rgba(62, 207, 142, 0.35);
 }
+
+/* ── Adaptive Brain Section ─────────────────────────────────────────────── */
+.brain-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.brain-subtabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 14px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.brain-subtab {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.brain-subtab:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.brain-subtab.active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.brain-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.brain-pillars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+.brain-pillar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.brain-pillar-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.brain-pillar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.brain-pillar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 260ms ease;
+}
+.brain-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.brain-rule-item {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.brain-teach-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.brain-knowledge-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 10px;
+}
+.brain-k-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.brain-k-card.muted {
+  opacity: 0.6;
+}
+.dot-violet {
+  background: #a78bfa;
+}

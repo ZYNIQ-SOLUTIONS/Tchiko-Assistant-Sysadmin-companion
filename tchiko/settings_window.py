@@ -23,7 +23,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from . import ui_theme as ui
-from .config_manager import ConfigManager
+from .config_manager import ConfigManager, LOCAL_AI_BACKENDS
 from .desktop_agent import DESKTOP_BACKENDS, VISION_MODELS
 from .remote.tunnel import find_cloudflared, install_cloudflared, normalize_tunnel_token
 from .svg_ghost_renderer import SvgGhostRenderer
@@ -249,9 +249,36 @@ class TchikoSettingsWindow(Gtk.Window):
 
     def _build_agent_page(self) -> Gtk.Widget:
         page = self._page("Agent", "The model, conversation clarity, and Python Experience learning behaviour.")
-        card = self._group(page, "Model")
+        card = self._group(page, "Model & Local Backend (vLLM / Ollama)")
         self.model_combo = self._combo([(m, m) for m in MODELS])
         self._row(card, "Preferred model", "Used by the Antigravity backend", self.model_combo)
+        self.local_backend_combo = self._combo(list(LOCAL_AI_BACKENDS))
+        self._row(
+            card,
+            "Local AI backend",
+            "Choose vLLM (OpenAI API), Ollama, or Auto (vLLM first with Ollama fallback)",
+            self.local_backend_combo,
+        )
+        self.vllm_url_entry = Gtk.Entry()
+        self.vllm_url_entry.set_placeholder_text("http://127.0.0.1:8001")
+        self.vllm_url_entry.set_width_chars(28)
+        self.vllm_url_entry.connect("changed", self._on_field_changed)
+        self._row(
+            card,
+            "vLLM server URL",
+            "OpenAI-compatible base URL for `vllm serve` (e.g. http://127.0.0.1:8001)",
+            self.vllm_url_entry,
+        )
+        self.vllm_model_entry = Gtk.Entry()
+        self.vllm_model_entry.set_placeholder_text("auto-detect from /v1/models")
+        self.vllm_model_entry.set_width_chars(28)
+        self.vllm_model_entry.connect("changed", self._on_field_changed)
+        self._row(
+            card,
+            "vLLM model override",
+            "Leave empty to automatically use the active model served by vLLM",
+            self.vllm_model_entry,
+        )
 
         learn = self._group(page, "Learning & Conversation")
         self.ask_ambiguous_switch = self._switch()
@@ -281,6 +308,34 @@ class TchikoSettingsWindow(Gtk.Window):
             "Auto-rollback on loop failure",
             "Automatically restore file snapshots if an agentic loop aborts after repeated failures",
             self.auto_rollback_switch,
+        )
+
+        brain_grp = self._group(page, "Adaptive Brain")
+        self.brain_auto_switch = self._switch()
+        self._row(
+            brain_grp,
+            "Periodic Brain consolidation",
+            "Automatically synthesize chats, commands, memory, skills, experiences, and system facts on a schedule",
+            self.brain_auto_switch,
+        )
+        self.brain_interval_combo = self._combo([
+            ("5", "Every 5 minutes"),
+            ("15", "Every 15 minutes"),
+            ("30", "Every 30 minutes"),
+            ("60", "Every 60 minutes"),
+        ])
+        self._row(
+            brain_grp,
+            "Consolidation interval",
+            "How frequently Tchiko updates its Adaptive Brain in the background",
+            self.brain_interval_combo,
+        )
+        self.brain_inject_switch = self._switch()
+        self._row(
+            brain_grp,
+            "Apply Adaptive Brain to prompts",
+            "Inject learned user habits, pinned rules, and system knowledge into every AI response",
+            self.brain_inject_switch,
         )
         return page
 
@@ -364,9 +419,20 @@ class TchikoSettingsWindow(Gtk.Window):
         reset_btn.connect("clicked", self._on_reset_position)
         self._row(behave, "Screen position", "Snap Tchiko back to the bottom-right corner", reset_btn)
 
-        voice = self._group(page, "Live Voice (Ollama lfm3-audio:2b)")
+        voice = self._group(page, "Live Mode — Voice, Screen & Control (vLLM / Ollama)")
         self.voice_enabled_switch = self._switch()
-        self._row(voice, "Live voice mode", "Hands-free continuous listening and spoken replies", self.voice_enabled_switch)
+        self._row(voice, "Live Mode", "Unified hands-free voice, live screen stream, and desktop control", self.voice_enabled_switch)
+        self.voice_backend_combo = self._combo([
+            ("auto", "Auto (Follow Local AI Backend)"),
+            ("vllm", "vLLM (OpenAI API + Ollama TTS fallback)"),
+            ("ollama", "Ollama (lfm3-audio:2b)"),
+        ])
+        self._row(voice, "Voice backend", "Choose vLLM or Ollama for live voice STT, chat, and TTS", self.voice_backend_combo)
+        self.vllm_tts_url_entry = Gtk.Entry()
+        self.vllm_tts_url_entry.set_placeholder_text("Optional: http://127.0.0.1:8091 (vllm-omni / OpenAI TTS)")
+        self.vllm_tts_url_entry.set_width_chars(28)
+        self.vllm_tts_url_entry.connect("changed", self._on_field_changed)
+        self._row(voice, "vLLM TTS URL", "Optional `/v1/audio/speech` server (falls back to Ollama if empty)", self.vllm_tts_url_entry)
         self.voice_model_combo = self._combo([(m, m) for m in VOICE_MODELS])
         self._row(voice, "Audio model", "Local Ollama model used for STT and TTS", self.voice_model_combo)
         self.voice_preset_combo = self._combo(list(VOICE_CHOICES))
@@ -664,12 +730,23 @@ class TchikoSettingsWindow(Gtk.Window):
                     "Turn this on to grant everything at once."
                 )
 
-            self.model_combo.set_active_id(data.get("agent", {}).get("model", "gemini-2.5-pro"))
+            agent_cfg = data.get("agent", {})
+            self.model_combo.set_active_id(agent_cfg.get("model", "gemini-2.5-pro"))
+            self.local_backend_combo.set_active_id(str(agent_cfg.get("local_backend", "auto")))
+            saved_vllm_url = str(agent_cfg.get("vllm_base_url", "http://127.0.0.1:8001"))
+            if self.vllm_url_entry.get_text() != saved_vllm_url:
+                self.vllm_url_entry.set_text(saved_vllm_url)
+            saved_vllm_model = str(agent_cfg.get("vllm_model", ""))
+            if self.vllm_model_entry.get_text() != saved_vllm_model:
+                self.vllm_model_entry.set_text(saved_vllm_model)
             learn_cfg = data.get("learning", {})
             self.ask_ambiguous_switch.set_active(bool(learn_cfg.get("ask_before_ambiguous", True)))
             self.auto_learn_switch.set_active(bool(learn_cfg.get("auto_learn_experiences", True)))
             self.auto_promote_switch.set_active(bool(learn_cfg.get("auto_promote_verified", True)))
             self.auto_rollback_switch.set_active(bool(learn_cfg.get("auto_rollback_on_failure", False)))
+            self.brain_auto_switch.set_active(bool(learn_cfg.get("brain_auto_consolidate", True)))
+            self.brain_interval_combo.set_active_id(str(learn_cfg.get("brain_consolidate_interval_min", 15)))
+            self.brain_inject_switch.set_active(bool(learn_cfg.get("brain_inject_adaptation", True)))
 
             self.policy_combo.set_active_id(perms.get("tool_execution_policy", "always-proceed"))
             self.file_access_combo.set_active_id(perms.get("non_workspace_file_access", "allow"))
@@ -694,6 +771,10 @@ class TchikoSettingsWindow(Gtk.Window):
             self.auto_hide_delay_scale.set_sensitive(bool(ghost_cfg.get("auto_hide_edge", True)))
             voice_cfg = data.get("voice", {})
             self.voice_enabled_switch.set_active(bool(voice_cfg.get("enabled", False)))
+            self.voice_backend_combo.set_active_id(str(voice_cfg.get("backend", "auto")))
+            saved_vtts = str(voice_cfg.get("vllm_tts_base_url", ""))
+            if self.vllm_tts_url_entry.get_text() != saved_vtts:
+                self.vllm_tts_url_entry.set_text(saved_vtts)
             self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "lfm3-audio:2b")))
             self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
             self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", True)))
@@ -781,13 +862,23 @@ class TchikoSettingsWindow(Gtk.Window):
             and not perms["terminal_sandbox"]
         )
 
-        self.config.data.setdefault("agent", {})["model"] = self.model_combo.get_active_id() or "gemini-2.5-pro"
+        agent_cfg = self.config.data.setdefault("agent", {})
+        agent_cfg["model"] = self.model_combo.get_active_id() or "gemini-2.5-pro"
+        agent_cfg["local_backend"] = self.local_backend_combo.get_active_id() or "auto"
+        agent_cfg["vllm_base_url"] = self.vllm_url_entry.get_text().strip() or "http://127.0.0.1:8001"
+        agent_cfg["vllm_model"] = self.vllm_model_entry.get_text().strip()
 
         learn_cfg = self.config.data.setdefault("learning", {})
         learn_cfg["ask_before_ambiguous"] = self.ask_ambiguous_switch.get_active()
         learn_cfg["auto_learn_experiences"] = self.auto_learn_switch.get_active()
         learn_cfg["auto_promote_verified"] = self.auto_promote_switch.get_active()
         learn_cfg["auto_rollback_on_failure"] = self.auto_rollback_switch.get_active()
+        learn_cfg["brain_auto_consolidate"] = self.brain_auto_switch.get_active()
+        try:
+            learn_cfg["brain_consolidate_interval_min"] = int(self.brain_interval_combo.get_active_id() or "15")
+        except ValueError:
+            learn_cfg["brain_consolidate_interval_min"] = 15
+        learn_cfg["brain_inject_adaptation"] = self.brain_inject_switch.get_active()
 
         ghost_cfg = self.config.data.setdefault("ghost_widget", {})
         ghost_cfg["theme"] = next(
@@ -804,6 +895,8 @@ class TchikoSettingsWindow(Gtk.Window):
 
         voice_cfg = self.config.data.setdefault("voice", {})
         voice_cfg["enabled"] = self.voice_enabled_switch.get_active()
+        voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
+        voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "lfm3-audio:2b"
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"
         voice_cfg["speak_acknowledgements"] = self.voice_ack_switch.get_active()

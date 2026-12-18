@@ -44,8 +44,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent_loop import ResilientAgentLoop
+from .brain import AdaptiveBrain
 from .chat_sessions import CHAT_DB_PATH, PerSessionMem0Store
-from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
+from .config_manager import (
+    ConfigManager,
+    PROJECT_ROOT,
+    local_backend_preference,
+    ollama_base_urls,
+    vllm_api_key,
+    vllm_base_urls,
+)
 from .conversation import (
     ConversationAnalyzer,
     PendingTask,
@@ -53,6 +61,7 @@ from .conversation import (
     is_anaphoric_run_target,
 )
 from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
+from .live_mode import detect_execution_mode, strip_execution_mode_hint
 from .experiences import EXPERIENCES_DIR, ExperienceRegistry
 from .skills_loader import SkillsLoader
 from .system_tools import LinuxSystemToolkit, ToolResult
@@ -136,6 +145,12 @@ class TchikoAgentEngine:
             experiences_dir=experiences_dir or EXPERIENCES_DIR,
             config=self.config,
         )
+        self.brain = AdaptiveBrain(
+            config=self.config,
+            experiences=self.experiences,
+            skills=self.skills,
+            toolkit=self.toolkit,
+        )
         self.conversation = ConversationAnalyzer()
         self.desktop_agent = DesktopVisionAgent(self.config, self.toolkit)
         self._on_desktop_active: Optional[Callable[[bool, str], None]] = None
@@ -160,6 +175,8 @@ class TchikoAgentEngine:
         self._tls_backend_notes = threading.local()  # per-worker thread isolation under concurrency
         # Warm the machine profile off-thread so the very first prompt does not pay for it.
         threading.Thread(target=self._machine_profile, daemon=True).start()
+        # Start periodic Adaptive Brain consolidation scheduler (runs initial warm sync off-thread).
+        self.brain.start_scheduler(initial_delay_sec=1.5)
 
     @property
     def _backend_notes(self) -> List[str]:
@@ -227,6 +244,12 @@ class TchikoAgentEngine:
                 "Things the user asked you to remember:\n"
                 + "\n".join(f"- {k}: {v}" for k, v in notes.items())
             )
+        try:
+            brain_ctx = self.brain.build_prompt_context(prompt_hint)
+            if brain_ctx:
+                parts.append(brain_ctx)
+        except Exception:
+            pass
         if prompt_hint:
             matched_exps = self.experiences.match_experiences(prompt_hint, max_matches=3)
             if matched_exps:
@@ -455,6 +478,17 @@ class TchikoAgentEngine:
                         daemon=True,
                         name="tchiko-mem0-add",
                     ).start()
+                    # Feed live interaction signal into the Adaptive Brain (0ms added latency)
+                    try:
+                        matched_sk = [s.name for s in self.skills.match_skills(user_text, max_matches=2)]
+                        self.brain.record_interaction(
+                            user_prompt=user_text,
+                            assistant_reply=final_text,
+                            mode="chat",
+                            matched_skills=matched_sk,
+                        )
+                    except Exception:
+                        pass
                     suggested = extract_suggested_command(final_text)
                     if suggested:
                         with self._memory_lock:
@@ -525,6 +559,26 @@ class TchikoAgentEngine:
         conv = self.conversation.analyze(prompt, self.memory, ask_before_ambiguous=ask_ambig)
 
         if conv.kind == "casual_chat":
+            live_reply: Optional[str] = None
+            live_enabled = bool(
+                self.config.data.get("live_mode", {}).get("enabled", False)
+                or self.config.data.get("voice", {}).get("enabled", False)
+            )
+            if live_enabled:
+                from .voice_engine import TchikoVoiceEngine
+
+                ve = TchikoVoiceEngine(self.config)
+                live_reply = await asyncio.to_thread(
+                    ve.stream_casual_reply,
+                    prompt,
+                    on_token,
+                    self.memory.get("history", []),
+                    1.5,
+                )
+            if live_reply:
+                on_state_change("happy")
+                on_complete(live_reply)
+                return
             await self._stream_markdown(conv.reply_text, on_token)
             on_state_change("happy")
             on_complete(conv.reply_text)
@@ -642,7 +696,24 @@ class TchikoAgentEngine:
             caps_enabled = all_perms or (
                 self.config.data.get("permissions", {}).get("tool_execution_policy") == "always-proceed"
             )
+            exec_mode = detect_execution_mode(prompt)
             sys_instructions = self._build_context_brief(prompt_hint=prompt)
+            if exec_mode == "cli":
+                sys_instructions += (
+                    "\n\n[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                )
+            else:
+                sys_instructions += (
+                    "\n\n[LIVE MODE FAST-ACTION ROUTING]: You are running in Tchiko Live Mode with both CLI/bash "
+                    "and visual desktop control (<desktop goal=\"...\" />) + live screen vision (<screen question=\"...\" />). "
+                    "ALWAYS choose the FASTEST approach:\n"
+                    "- For opening apps or navigating to websites (e.g. 'open firefox and navigate to facebook'), "
+                    "use a fast non-blocking CLI command (e.g. `nohup firefox https://www.facebook.com >/dev/null 2>&1 &` or `xdg-open`) "
+                    "instead of slow mouse clicking.\n"
+                    "- Use <desktop goal=\"...\" /> ONLY when the task requires interacting with an already-open GUI element.\n"
+                    "- Use <screen question=\"...\" /> when the user asks what is on their screen."
+                )
 
             sdk_config = LocalAgentConfig(
                 system_instructions=sys_instructions,
@@ -674,9 +745,62 @@ class TchikoAgentEngine:
 
                 await asyncio.gather(thought_task, tool_task, return_exceptions=True)
 
+            sdk_reply = "".join(full_text)
+            # Execute any <desktop .../> or <screen .../> action tags chosen by the Antigravity SDK
+            sdk_actions = [
+                a for a in self._extract_tool_actions(sdk_reply) if a.get("tool") in ("desktop", "screen")
+            ]
+            if sdk_actions:
+                extra_parts: list[str] = []
+                for act in sdk_actions:
+                    if act.get("tool") == "screen":
+                        q = act.get("question") or "Describe what is on my screen."
+                        on_tool_call("analyze_screen", f"{{'question': {q!r}}}")
+                        live_jpg = (
+                            self.desktop_agent.screen_stream.get_latest_jpeg(wait_sec=0.3)
+                            if self.desktop_agent.screen_stream.is_running
+                            else None
+                        )
+                        sres = await asyncio.to_thread(self.toolkit.analyze_screen, q, live_jpg)
+                        extra_parts.append(sres.output)
+                    elif act.get("tool") == "desktop":
+                        dgoal = act.get("goal") or prompt
+                        on_state_change("executing")
+                        on_tool_call("desktop_control", f"{{'goal': {dgoal!r}}}")
+                        dres = await asyncio.to_thread(
+                            self.desktop_agent.run_goal,
+                            dgoal,
+                            lambda _i, _k, n: self._on_desktop_narrate and n and self._on_desktop_narrate(n),
+                            self._on_desktop_active,
+                        )
+                        extra_parts.append(dres.output)
+                if extra_parts:
+                    extra_md = "\n\n" + "\n\n".join(extra_parts)
+                    await self._stream_markdown(extra_md, on_token)
+                    sdk_reply += extra_md
+
             on_state_change("idle")
-            on_complete("".join(full_text))
+            on_complete(sdk_reply)
             return
+
+        # 4A-Fallback: Deterministic instant app/URL launcher when Antigravity SDK is unavailable
+        if detect_execution_mode(prompt) != "mouse":
+            smart_launch = try_smart_app_or_url_launch(prompt)
+            if smart_launch is not None:
+                narr, argv = smart_launch
+                on_thought(f"Fast-launching via CLI (`{' '.join(argv)}`)...")
+                on_state_change("executing")
+                on_tool_call("run_shell_command", f"{{'command': {' '.join(argv)!r}}}")
+                res = await asyncio.to_thread(
+                    self.desktop_agent.run_goal,
+                    prompt,
+                    None,
+                    self._on_desktop_active,
+                )
+                await self._stream_markdown(res.output, on_token)
+                on_state_change("happy" if res.ok else "alert")
+                on_complete(res.output)
+                return
 
         # 4B. If Antigravity CLI (`agy`) is installed & enabled, run via `agy -p --output-format stream-json`!
         if self.agy_bin and self.config.data.get("agent", {}).get("use_agy_cli_fallback", True):
@@ -2098,6 +2222,9 @@ class TchikoAgentEngine:
         learning_cfg = self.config.data.get("learning", {})
         gemini_key = (os.getenv("GEMINI_API_KEY") or agent_cfg.get("gemini_api_key", "")).strip()
         has_gemini = bool(gemini_key) and gemini_key != "your_gemini_api_key_here"
+        backend_pref = local_backend_preference(self.config.data)
+        api_key = vllm_api_key(self.config.data)
+        vllm_target: List[Any] = []    # [base_url, model] once a vLLM server has been found
         ollama_target: List[Any] = []  # [base_url, model] once an Ollama server has been found
 
         async def _query_llm(cur_messages: List[Dict[str, str]]) -> Optional[str]:
@@ -2107,26 +2234,56 @@ class TchikoAgentEngine:
                 if res_txt:
                     return res_txt
                 self._backend_notes.append("**Gemini API:** request failed or returned nothing.")
-            if not ollama_target:
-                for base_url in ollama_base_urls():
-                    models = await asyncio.to_thread(self._list_ollama_models, base_url)
-                    model = self._pick_ollama_model(models, str(agent_cfg.get("ollama_model", "")))
-                    if model:
-                        ollama_target.extend([base_url, model])
-                        break
-            if not ollama_target:
-                self._backend_notes.append(
-                    "**Ollama:** no server with a chat model at "
-                    + ", ".join(ollama_base_urls())
-                    + " (run `ollama serve`, or set `OLLAMA_HOST`)."
-                )
-                return None
-            base_url, model = ollama_target
-            on_thought(f"Thinking with local model `{model}`...")
-            res_txt = await asyncio.to_thread(self._call_local_ollama, base_url, model, sys_prompt, cur_messages)
-            if not res_txt:
-                self._backend_notes.append(f"**Local Ollama (`{model}`):** no reply (timed out or errored).")
-            return res_txt
+
+            # 1. vLLM OpenAI-compatible server (when backend is 'vllm' or 'auto')
+            if backend_pref in ("vllm", "auto"):
+                if not vllm_target:
+                    for base_url in vllm_base_urls(self.config.data):
+                        v_models = await asyncio.to_thread(self._list_vllm_models, base_url, api_key)
+                        v_model = self._pick_vllm_model(v_models, str(agent_cfg.get("vllm_model", "")))
+                        if v_model:
+                            vllm_target.extend([base_url, v_model])
+                            break
+                if vllm_target:
+                    v_url, v_model = vllm_target
+                    on_thought(f"Thinking with local vLLM model `{v_model}`...")
+                    res_txt = await asyncio.to_thread(
+                        self._call_local_vllm, v_url, v_model, sys_prompt, cur_messages, api_key
+                    )
+                    if res_txt:
+                        return res_txt
+                    self._backend_notes.append(f"**Local vLLM (`{v_model}`):** no reply (timed out or errored).")
+                elif backend_pref == "vllm":
+                    self._backend_notes.append(
+                        "**vLLM:** no server with a chat model at "
+                        + ", ".join(vllm_base_urls(self.config.data))
+                        + " (run `vllm serve <model> --port 8001` or switch Local Backend to Ollama/Auto in Settings)."
+                    )
+                    return None
+
+            # 2. Ollama local server (when backend is 'ollama' or 'auto' fallback)
+            if backend_pref in ("ollama", "auto"):
+                if not ollama_target:
+                    for base_url in ollama_base_urls():
+                        models = await asyncio.to_thread(self._list_ollama_models, base_url)
+                        model = self._pick_ollama_model(models, str(agent_cfg.get("ollama_model", "")))
+                        if model:
+                            ollama_target.extend([base_url, model])
+                            break
+                if not ollama_target:
+                    self._backend_notes.append(
+                        "**Ollama:** no server with a chat model at "
+                        + ", ".join(ollama_base_urls())
+                        + " (run `ollama serve`, or set `OLLAMA_HOST`)."
+                    )
+                    return None
+                base_url, model = ollama_target
+                on_thought(f"Thinking with local Ollama model `{model}`...")
+                res_txt = await asyncio.to_thread(self._call_local_ollama, base_url, model, sys_prompt, cur_messages)
+                if not res_txt:
+                    self._backend_notes.append(f"**Local Ollama (`{model}`):** no reply (timed out or errored).")
+                return res_txt
+            return None
 
         async def _run_single_action(act: Dict[str, Any]) -> Tuple[str, ToolResult]:
             cwd_snap = self.memory.get("cwd", str(Path.home()))
@@ -2484,6 +2641,118 @@ class TchikoAgentEngine:
         except Exception:
             return None
 
+    _VLLM_MODELS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+
+    @classmethod
+    def _list_vllm_models(cls, base_url: str, api_key: str = "") -> List[str]:
+        now = time.monotonic()
+        cached = cls._VLLM_MODELS_CACHE.get(base_url)
+        if cached is not None and (now - cached[0]) < 20.0:
+            return cached[1]
+        headers: Dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+                cls._VLLM_MODELS_CACHE[base_url] = (now, ids)
+                return ids
+        except Exception:
+            return []
+
+    @staticmethod
+    def _pick_vllm_model(models: List[str], override: str = "") -> Optional[str]:
+        """Choose the active vLLM chat model (explicit override if served, else first non-ASR/embed model)."""
+        if not models:
+            return None
+        if override and override in models:
+            return override
+        chat = [
+            m
+            for m in models
+            if not any(tok in m.lower() for tok in ("embed", "whisper", "asr", "rerank", "tts"))
+        ]
+        return chat[0] if chat else models[0]
+
+    @classmethod
+    def _call_local_vllm(
+        cls,
+        base_url: str,
+        model_name: str,
+        sys_prompt: str,
+        messages: List[Dict[str, str]],
+        api_key: str = "",
+        on_chunk: Optional[Callable[[str], None]] = None,
+        use_native_tools: bool = False,
+    ) -> Optional[str]:
+        """Call a local vLLM OpenAI-compatible `/v1/chat/completions` endpoint with SSE streaming."""
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "stream": True,
+            "temperature": 0.2,
+            "messages": [{"role": "system", "content": sys_prompt}] + messages,
+        }
+        if use_native_tools:
+            payload["tools"] = [
+                {"type": "function", "function": decl}
+                for decl in cls._native_tool_declarations()
+            ]
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            chunks: List[str] = []
+            pending_calls: Dict[int, Dict[str, str]] = {}
+            with urllib.request.urlopen(req, timeout=240) as c_resp:
+                for raw_line in c_resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        c_data = json.loads(body)
+                    except Exception:
+                        continue
+                    choices = c_data.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text_part = delta.get("content") or ""
+                    if text_part:
+                        chunks.append(text_part)
+                        if on_chunk is not None:
+                            on_chunk(text_part)
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0) or 0)
+                        fn = tc.get("function") or {}
+                        entry = pending_calls.setdefault(idx, {"name": "", "arguments": ""})
+                        if fn.get("name"):
+                            entry["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["arguments"] += str(fn["arguments"])
+            for idx in sorted(pending_calls):
+                entry = pending_calls[idx]
+                try:
+                    args = json.loads(entry["arguments"] or "{}")
+                except Exception:
+                    args = {}
+                tag = cls._native_call_to_tag(entry["name"], args)
+                if tag:
+                    chunks.append("\n" + tag + "\n")
+            return "".join(chunks) or None
+        except Exception:
+            return None
+
     _OLLAMA_MODELS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
     @classmethod
@@ -2691,18 +2960,15 @@ class TchikoAgentEngine:
             return True
 
         has_pending_clar = bool(self.memory.get("pending_task"))
+        exec_mode = detect_execution_mode(prompt)
         if (
             lower.startswith("/desktop ")
             or lower.startswith("/use ")
             or (
                 not has_pending_clar
                 and (
-                    try_smart_app_or_url_launch(prompt) is not None
+                    exec_mode == "mouse"
                     or try_instant_desktop_action(prompt) is not None
-                    or re.search(
-                        r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on (?:the )?|double click|right click|visually (?:open|click|navigate))\b",
-                        lower,
-                    )
                 )
             )
         ):
@@ -2710,8 +2976,11 @@ class TchikoAgentEngine:
                 goal = prompt.strip()[9:].strip()
             elif lower.startswith("/use "):
                 goal = prompt.strip()[5:].strip()
+            elif exec_mode == "mouse":
+                goal = strip_execution_mode_hint(prompt)
             else:
                 goal = prompt.strip()
+            force_vis = exec_mode == "mouse"
             on_thought(f"Starting visual desktop control: {goal}")
             on_state_change("executing")
             on_tool_call("desktop_control", f"{{'goal': {goal!r}}}")
@@ -2729,15 +2998,15 @@ class TchikoAgentEngine:
                 goal,
                 _on_dstep,
                 self._on_desktop_active,
+                None,
+                force_vis,
             )
             await self._stream_markdown(res.output, on_token)
             on_state_change("happy" if res.ok else "alert")
             on_complete(res.output)
             return True
 
-        if lower == "/screen" or lower.startswith("/screen ") or re.search(
-            r"\b(?:look at|check|see|inspect|read|what(?:'s| is) on)\s+(?:my\s+)?screen\b", lower
-        ):
+        if lower == "/screen" or lower.startswith("/screen ") or exec_mode == "screen":
             q = prompt.strip()[7:].strip() if lower.startswith("/screen") else prompt.strip()
             q = q or "Describe what is on my screen and highlight any errors or issues."
             on_thought("Capturing your screen and analyzing it with local Ollama vision...")
@@ -3062,6 +3331,107 @@ class TchikoAgentEngine:
                 out = f"### 🧩 Skill: `{skill.name}`\n{skill.body}" if skill else f"⚠️ Skill `{arg}` not found."
             else:
                 out = self.skills.format_skills_index()
+            await self._stream_markdown(out, on_token)
+            on_state_change("idle")
+            on_complete(out)
+            return True
+
+        if (
+            lower == "/brain"
+            or lower.startswith("/brain ")
+            or re.fullmatch(
+                r"(?:please\s+)?(?:update|sync|refresh|consolidate)\s+(?:your\s+)?(?:brain|knowledge|learning)(?:\s+now)?[!?.]*",
+                lower,
+            )
+            or re.fullmatch(
+                r"what\s+have\s+you\s+learned\s+(?:about\s+me|so\s+far)[!?.]*",
+                lower,
+            )
+        ):
+            if lower.startswith("/brain"):
+                parts = prompt.strip().split(None, 2)
+                sub = parts[1].lower() if len(parts) > 1 else ""
+                rest = parts[2].strip() if len(parts) > 2 else ""
+            elif "what have you learned" in lower:
+                sub, rest = "profile", ""
+            else:
+                sub, rest = "sync", ""
+
+            if sub in ("sync", "update", "consolidate", "refresh"):
+                on_thought("Consolidating chats, commands, memory, skills, experiences, and system signals...")
+                on_state_change("executing")
+                on_tool_call("brain_consolidate", f"{{'reason': 'user_order'}}")
+                res = await asyncio.to_thread(self.brain.consolidate, "user_order")
+                out = (
+                    f"### 🧠 Brain Updated\n"
+                    f"{res.summary_text()}\n\n"
+                    f"- **Sources Scanned:** "
+                    + ", ".join(f"`{k}`: {v}" for k, v in res.sources_scanned.items())
+                    + "\n\nOpen the **Brain** tab to explore your updated learning curve and knowledge graph."
+                )
+                await self._stream_markdown(out, on_token)
+                on_state_change("happy")
+                on_complete(out)
+                return True
+
+            if sub == "teach":
+                if not rest:
+                    out = "Usage: `/brain teach <rule, preference, or fact>` — e.g. `/brain teach Always prefer uv over pip in Python projects`"
+                else:
+                    item = await asyncio.to_thread(self.brain.teach, rest)
+                    out = (
+                        f"### 🧠 Learned & Pinned\n"
+                        f"- **Title:** {item.title}\n"
+                        f"- **ID:** `{item.id}` · **Confidence:** `100%` (pinned)\n"
+                        f"- Tchiko will apply this immediately in future responses."
+                    )
+                await self._stream_markdown(out, on_token)
+                on_state_change("happy")
+                on_complete(out)
+                return True
+
+            if sub == "forget":
+                if not rest:
+                    out = "Usage: `/brain forget <knowledge-id or keyword>`"
+                else:
+                    removed = await asyncio.to_thread(self.brain.delete_item, rest)
+                    out = (
+                        f"🧹 Removed Brain knowledge item **{removed.title}** (`{removed.id}`)."
+                        if removed
+                        else f"⚠️ No Brain knowledge item matched `{rest}`."
+                    )
+                await self._stream_markdown(out, on_token)
+                on_state_change("idle")
+                on_complete(out)
+                return True
+
+            if sub == "profile":
+                m = self.brain.brain_metrics()
+                up = m["user_profile"]
+                sp = m["system_profile"]
+                doms = ", ".join(f"`{d['name']}` ({d['count']})" for d in (up.get("top_domains") or [])[:6]) or "learning…"
+                cmds = ", ".join(
+                    f"`{c['name']}` ({c['count']}x · {c['success_rate']}%)"
+                    for c in (up.get("favorite_commands") or [])[:6]
+                ) or "learning…"
+                ws = ", ".join(f"`{w['path']}`" for w in (up.get("active_workspaces") or [])[:3]) or "learning…"
+                out = (
+                    f"### 🧬 Tchiko Adaptive User & System Profile\n"
+                    f"- **Communication Style:** `{up.get('communication_style', 'adaptive')}` "
+                    f"(avg `{up.get('avg_prompt_words', 0)}` words/prompt)\n"
+                    f"- **Top Domains:** {doms}\n"
+                    f"- **Favorite Commands:** {cmds}\n"
+                    f"- **Active Workspaces:** {ws}\n"
+                    f"- **Host:** `{sp.get('hostname', 'localhost')}` · {sp.get('distro', 'Linux')} · "
+                    f"`{sp.get('shell', 'bash')}` · {len(sp.get('toolchains') or [])} detected toolchains\n\n"
+                    f"Run `/brain sync` to refresh or `/brain teach <rule>` to add a permanent preference."
+                )
+                await self._stream_markdown(out, on_token)
+                on_state_change("idle")
+                on_complete(out)
+                return True
+
+            out = self.brain.format_brain_report()
             await self._stream_markdown(out, on_token)
             on_state_change("idle")
             on_complete(out)

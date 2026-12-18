@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Launch openbmb/MiniCPM-o-4_5 (vLLM-Omni STT+TTS) or openbmb/MiniCPM-o-2_6 (vLLM STT) for Tchiko.
+# Usage:
+#   ./scripts/serve_vllm_minicpm.sh 4.5          # MiniCPM-o-4_5 turn-based STT+TTS on :8099
+#   ./scripts/serve_vllm_minicpm.sh 4.5-duplex   # MiniCPM-o-4_5 full-duplex WebSocket on :8099
+#   ./scripts/serve_vllm_minicpm.sh 2.6          # MiniCPM-o-2_6 STT+Vision on :8001
+
+set -euo pipefail
+
+MODE="${1:-4.5}"
+VLLM_PY="/home/level-78/.local/share/uv/tools/vllm/bin/python"
+VLLM_BIN="/home/level-78/.local/bin/vllm"
+VLLM_OMNI_BIN="/home/level-78/.local/share/uv/tools/vllm/bin/vllm-omni"
+
+case "$MODE" in
+  4.5|4_5|omni)
+    PORT="${VLLM_PORT:-8099}"
+    CFG_PATH="$("$VLLM_PY" -c 'import vllm_omni, pathlib; p=list(pathlib.Path(vllm_omni.__file__).parent.rglob("minicpmo_4_5.yaml")); print(p[0] if p else "")' 2>/dev/null || true)"
+    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host 0.0.0.0 --port "$PORT")
+    if [[ -n "$CFG_PATH" && -f "$CFG_PATH" ]]; then
+      ARGS+=(--deploy-config "$CFG_PATH")
+    fi
+    echo "[Tchiko] Launching openbmb/MiniCPM-o-4_5 via vLLM-Omni on http://127.0.0.1:${PORT} ..."
+    if [[ -x "$VLLM_OMNI_BIN" ]]; then
+      exec "$VLLM_OMNI_BIN" "${ARGS[@]}"
+    else
+      exec "$VLLM_BIN" "${ARGS[@]}"
+    fi
+    ;;
+
+  4.5-duplex|duplex)
+    PORT="${VLLM_PORT:-8099}"
+    CFG_PATH="$("$VLLM_PY" -c 'import vllm_omni, pathlib; p=list(pathlib.Path(vllm_omni.__file__).parent.rglob("minicpmo_4_5_duplex.yaml")); print(p[0] if p else "")' 2>/dev/null || true)"
+    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host 0.0.0.0 --port "$PORT")
+    if [[ -n "$CFG_PATH" && -f "$CFG_PATH" ]]; then
+      ARGS+=(--deploy-config "$CFG_PATH")
+    fi
+    echo "[Tchiko] Launching openbmb/MiniCPM-o-4_5 Full-Duplex via vLLM-Omni on http://127.0.0.1:${PORT} ..."
+    if [[ -x "$VLLM_OMNI_BIN" ]]; then
+      exec "$VLLM_OMNI_BIN" "${ARGS[@]}"
+    else
+      exec "$VLLM_BIN" "${ARGS[@]}"
+    fi
+    ;;
+
+  2.6|2_6)
+    PORT="${VLLM_PORT:-8001}"
+    echo "[Tchiko] Launching openbmb/MiniCPM-o-2_6 via vLLM on http://127.0.0.1:${PORT} ..."
+    exec "$VLLM_BIN" serve "openbmb/MiniCPM-o-2_6" \
+      --trust-remote-code \
+      --host 0.0.0.0 \
+      --port "$PORT"
+    ;;
+
+  *)
+    echo "Usage: $0 [4.5 | 4.5-duplex | 2.6]" >&2
+    exit 2
+    ;;
+esac

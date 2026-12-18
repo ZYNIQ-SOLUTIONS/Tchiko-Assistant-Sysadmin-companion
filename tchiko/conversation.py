@@ -329,7 +329,8 @@ class ConversationAnalyzer:
                 reply_text="You're welcome! Let me know whenever you need help with anything else.",
             )
         if re.fullmatch(
-            r"(?:how\s+are\s+you(?:\s+doing)?|how'?s\s+it\s+going|are\s+you\s+(?:there|online|awake|ready))(?:\s+tchiko)?",
+            r"(?:how\s+are\s+you(?:\s+doing)?|how'?s\s+(?:it\s+going|everything)|are\s+you\s+(?:there|online|awake|ready|listening)|"
+            r"good\s+job|nice\s+job|well\s+done|you'?re\s+(?:awesome|the\s+best|great)|tell\s+me\s+a\s+joke|what'?s\s+new)(?:\s+tchiko)?",
             norm_no_q,
         ):
             return ConversationDecision(

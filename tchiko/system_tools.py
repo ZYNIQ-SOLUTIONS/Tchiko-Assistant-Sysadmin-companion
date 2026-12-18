@@ -23,7 +23,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
+from .config_manager import (
+    ConfigManager,
+    PROJECT_ROOT,
+    local_backend_preference,
+    ollama_base_urls,
+    vllm_api_key,
+    vllm_base_urls,
+)
 
 AUDIT_LOG_PATH = PROJECT_ROOT / "config" / "audit_log.jsonl"
 
@@ -1194,8 +1201,9 @@ class LinuxSystemToolkit:
             f"curl -s --max-time 2 {shlex.quote(ollama_url + '/api/tags')} | head -c 600 || echo 'Not running'",
             timeout=6,
         ).output
+        vllm_url = vllm_base_urls(self.config.data)[0]
         vllm_out = self.run_shell_command(
-            "curl -s --max-time 2 http://127.0.0.1:8000/v1/models | head -c 600 || echo 'Not running'",
+            f"curl -s --max-time 2 {shlex.quote(vllm_url + '/v1/models')} | head -c 600 || echo 'Not running'",
             timeout=6,
         ).output
 
@@ -1206,7 +1214,7 @@ class LinuxSystemToolkit:
                 "### 🎮 GPU & Local AI Health\n"
                 f"**GPU:**\n```text\n{gpu_section}\n```\n\n"
                 f"**Ollama (`{ollama_url}`):**\n```text\n{ollama_out or 'No response'}\n```\n\n"
-                f"**vLLM / OpenAI Router (`:8000`):**\n```text\n{vllm_out or 'No response'}\n```"
+                f"**vLLM (`{vllm_url}`):**\n```text\n{vllm_out or 'No response'}\n```"
             ),
             command="nvidia-smi",
         )
@@ -1483,8 +1491,93 @@ class LinuxSystemToolkit:
                 exit_code=1,
             )
 
+        b64_img = base64.b64encode(img_bytes).decode("ascii")
+        prompt_text = question.strip() or "Describe what is on my screen and point out any errors."
+        backend_pref = local_backend_preference(self.config.data)
+
+        # 1. Try vLLM OpenAI-compatible Vision API when preferred or in 'auto' mode
+        if backend_pref in ("vllm", "auto"):
+            api_key = vllm_api_key(self.config.data)
+            v_headers = {"Content-Type": "application/json"}
+            if api_key:
+                v_headers["Authorization"] = f"Bearer {api_key}"
+            pref_v_model = str(
+                self.config.data.get("desktop_control", {}).get("vllm_vision_model")
+                or self.config.data.get("agent", {}).get("vllm_model")
+                or ""
+            ).strip()
+            for v_url in vllm_base_urls(self.config.data):
+                try:
+                    m_req = urllib.request.Request(
+                        f"{v_url}/v1/models",
+                        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(m_req, timeout=1.5) as m_resp:
+                        m_ids = [
+                            str(m.get("id", "")).strip()
+                            for m in (json.loads(m_resp.read().decode("utf-8", errors="replace")).get("data") or [])
+                            if m.get("id")
+                        ]
+                    if not m_ids:
+                        continue
+                    v_model = pref_v_model if (pref_v_model and pref_v_model in m_ids) else next(
+                        (
+                            mid
+                            for mid in m_ids
+                            if any(k in mid.lower() for k in ("vl", "vision", "omni", "gemma-4", "gemma4", "minicpm"))
+                        ),
+                        m_ids[0],
+                    )
+                    v_payload = {
+                        "model": v_model,
+                        "stream": False,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt_text},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                                ],
+                            }
+                        ],
+                    }
+                    start_t = time.monotonic()
+                    v_req = urllib.request.Request(
+                        f"{v_url}/v1/chat/completions",
+                        data=json.dumps(v_payload).encode("utf-8"),
+                        headers=v_headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(v_req, timeout=90) as v_resp:
+                        v_data = json.loads(v_resp.read().decode("utf-8", errors="replace"))
+                        choices = v_data.get("choices") or []
+                        answer = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
+                    elapsed = int((time.monotonic() - start_t) * 1000)
+                    self._append_audit_entry("screen_vision", f"vllm:{v_model}", ok=True, duration_ms=elapsed, risk_tier="SAFE_READONLY")
+                    return ToolResult(
+                        ok=bool(answer),
+                        title=f"Screen Vision (vLLM: {v_model})",
+                        output=f"### 👁️ Screen Analysis (`vllm:{v_model}`)\n{answer or '(No response from vLLM vision model)'}",
+                        command=f"screen_vision:vllm:{v_model}",
+                        duration_ms=elapsed,
+                    )
+                except Exception:
+                    continue
+            if backend_pref == "vllm":
+                return ToolResult(
+                    ok=False,
+                    title="vLLM Screen Vision Unavailable",
+                    output=(
+                        "⚠️ No reachable vLLM vision server found at "
+                        + ", ".join(vllm_base_urls(self.config.data))
+                        + ". Start `vllm serve <vision-model> --port 8001` or switch Local Backend to Auto/Ollama in Settings."
+                    ),
+                    exit_code=1,
+                )
+
         base_url = ollama_base_urls()[0].rstrip("/")
-        # Pick best available vision model on local Ollama
+        # 2. Pick best available vision model on local Ollama
         chosen_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         try:
             with urllib.request.urlopen(f"{base_url}/api/tags", timeout=3) as resp:
@@ -1503,7 +1596,6 @@ class LinuxSystemToolkit:
         except Exception:
             chosen_model = chosen_model or "lfm3-omni:2b"
 
-        b64_img = base64.b64encode(img_bytes).decode("ascii")
         payload = {
             "model": chosen_model,
             "stream": False,
@@ -1511,7 +1603,7 @@ class LinuxSystemToolkit:
             "messages": [
                 {
                     "role": "user",
-                    "content": question.strip() or "Describe what is on my screen and point out any errors.",
+                    "content": prompt_text,
                     "images": [b64_img],
                 }
             ],

@@ -35,7 +35,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .config_manager import ConfigManager, PROJECT_ROOT, ollama_base_urls
+from .config_manager import (
+    ConfigManager,
+    PROJECT_ROOT,
+    local_backend_preference,
+    ollama_base_urls,
+    vllm_api_key,
+    vllm_base_urls,
+)
 from .screen_stream import LiveScreenStream
 from .system_tools import LinuxSystemToolkit, ToolResult
 from .ui_grounding import DesktopUITree
@@ -230,11 +237,15 @@ def try_smart_app_or_url_launch(goal: str) -> Optional[Tuple[str, List[str]]]:
     """Tier-1 deterministic launcher for 'open <browser> and navigate to <site>' or 'open <app>'.
 
     Avoids error-prone dock clicking or typing URLs into the wrong window (e.g. Terminal).
+    Returns ``None`` if the user explicitly requested mouse/cursor/visual control.
     Returns `(narration, argv)` if matched, else None.
     """
     from urllib.parse import quote_plus
+    from .live_mode import detect_execution_mode
 
     g = goal.strip()
+    if detect_execution_mode(g) == "mouse":
+        return None
     low = g.lower()
 
     # 1. "open <browser> and navigate/go/open <site>"
@@ -1272,7 +1283,40 @@ class DesktopVisionAgent:
         """Emergency kill-switch: immediately abort any running visual desktop control loop."""
         self._cancel_event.set()
 
+    def _find_vllm_vision(self) -> Optional[Tuple[str, str]]:
+        """Return `(base_url, model_id)` if a local vLLM server is serving a model."""
+        pref_model = str(
+            self.config.data.get("desktop_control", {}).get("vllm_vision_model")
+            or self.config.data.get("agent", {}).get("vllm_model")
+            or ""
+        ).strip()
+        api_key = vllm_api_key(self.config.data)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        for base_url in vllm_base_urls(self.config.data):
+            try:
+                req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+                if not ids:
+                    continue
+                if pref_model and pref_model in ids:
+                    return base_url, pref_model
+                for mid in ids:
+                    low = mid.lower()
+                    if any(k in low for k in ("vl", "vision", "omni", "gemma-4", "gemma4", "minicpm")):
+                        return base_url, mid
+                return base_url, ids[0]
+            except Exception:
+                continue
+        return None
+
     def _pick_vision_model(self) -> str:
+        backend_pref = local_backend_preference(self.config.data)
+        if backend_pref in ("vllm", "auto"):
+            vllm_hit = self._find_vllm_vision()
+            if vllm_hit is not None:
+                return f"vllm:{vllm_hit[1]}"
         cfg_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         base_url = ollama_base_urls()[0].rstrip("/")
         v_names: List[str] = []
@@ -1334,6 +1378,43 @@ class DesktopVisionAgent:
             + f"Done so far:\n{hist_txt}\n"
             f"Next JSON:"
         )
+        if model.startswith("vllm:"):
+            vllm_hit = self._find_vllm_vision()
+            if vllm_hit is not None:
+                v_url, v_model = vllm_hit
+                api_key = vllm_api_key(self.config.data)
+                content_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_msg}]
+                if jpg_bytes:
+                    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+                    content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                v_payload = {
+                    "model": v_model,
+                    "stream": False,
+                    "temperature": 0.0,
+                    "max_tokens": 220,
+                    "messages": [
+                        {"role": "system", "content": _VISION_SYSTEM_PROMPT},
+                        {"role": "user", "content": content_parts},
+                    ],
+                }
+                v_headers = {"Content-Type": "application/json"}
+                if api_key:
+                    v_headers["Authorization"] = f"Bearer {api_key}"
+                try:
+                    req = urllib.request.Request(
+                        f"{v_url}/v1/chat/completions",
+                        data=json.dumps(v_payload).encode("utf-8"),
+                        headers=v_headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        choices = data.get("choices") or []
+                        raw = str(((choices[0].get("message") or {}).get("content") or "")) if choices else ""
+                        return parse_vision_action_json(raw)
+                except Exception:
+                    return None
+
         msg_obj: Dict[str, Any] = {"role": "user", "content": user_msg}
         if jpg_bytes:
             msg_obj["images"] = [base64.b64encode(jpg_bytes).decode("ascii")]
@@ -1379,6 +1460,7 @@ class DesktopVisionAgent:
         on_step: Optional[Callable[[int, str, str], None]] = None,
         on_active_change: Optional[Callable[[bool, str], None]] = None,
         max_steps: Optional[int] = None,
+        force_visual: bool = False,
     ) -> ToolResult:
         """Execute a desktop goal using the 3-tier hierarchy: Instant -> AT-SPI -> Live Vision."""
         if not self.config.can_execute_capability("desktop_automation"):
@@ -1400,7 +1482,7 @@ class DesktopVisionAgent:
         start_t = time.monotonic()
 
         # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks, host only) ──
-        smart_launch = None if is_remote else try_smart_app_or_url_launch(goal)
+        smart_launch = None if (is_remote or force_visual) else try_smart_app_or_url_launch(goal)
         if smart_launch is not None:
             narr, argv = smart_launch
             if on_step:

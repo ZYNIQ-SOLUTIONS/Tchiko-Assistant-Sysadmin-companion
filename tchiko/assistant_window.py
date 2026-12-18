@@ -30,8 +30,8 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import ui_theme as ui
 from .agent_engine import TchikoAgentEngine
+from .brain_view import BrainView
 from .config_manager import ConfigManager
-from .experiences_view import ExperiencesView
 from .svg_ghost_renderer import SvgGhostRenderer
 from .system_tools import LinuxSystemToolkit
 
@@ -55,6 +55,8 @@ QUICK_ACTIONS: List[Tuple[str, str, str, str]] = [
 ]
 
 SLASH_MENU: List[Tuple[str, str]] = [
+    ("Adaptive Brain status", "/brain"),
+    ("Consolidate Brain now", "/brain sync"),
     ("System doctor", "/doctor"),
     ("Learned experiences", "/experiences"),
     ("Learn from last task", "/learn"),
@@ -105,6 +107,7 @@ class TchikoAssistantWindow(Gtk.Window):
         on_toggle_voice: Optional[Callable[[], None]] = None,
         on_response_done: Optional[Callable[[str, str, bool], None]] = None,
         on_tool_progress: Optional[Callable[[str, str], None]] = None,
+        on_response_token: Optional[Callable[[int, str, bool], None]] = None,
     ) -> None:
         super().__init__(title="Tchiko")
         self.config = config
@@ -116,6 +119,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self.on_toggle_voice = on_toggle_voice
         self.on_response_done = on_response_done
         self.on_tool_progress = on_tool_progress
+        self.on_response_token = on_response_token
         self._last_prompt_text = ""
         self._last_prompt_from_voice = False
 
@@ -250,8 +254,9 @@ class TchikoAssistantWindow(Gtk.Window):
         self.stack.set_transition_duration(160)
         self.stack.add_titled(self._build_chat_page(), "chat", "Chat")
         self.stack.add_titled(self._build_system_page(), "system", "System")
-        self.experiences_view = ExperiencesView(self.engine, on_run_in_chat=self.submit_external_command)
-        self.stack.add_titled(self.experiences_view, "experiences", "Experiences")
+        self.brain_view = BrainView(self.engine, on_run_in_chat=self.submit_external_command)
+        self.experiences_view = self.brain_view.experiences_view
+        self.stack.add_titled(self.brain_view, "brain", "Brain")
         self.stack.add_titled(self._build_activity_page(), "activity", "Activity")
         self.stack.connect("size-allocate", self._on_stack_allocate)
 
@@ -389,7 +394,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self.prompt_entry.connect("focus-out-event", self._on_entry_focus, False)
         self.composer.pack_start(self.prompt_entry, True, True, 0)
 
-        self.voice_btn = ui.icon_button("audio-input-microphone-symbolic", "Toggle Live Voice Mode (lfm3-audio:2b)")
+        self.voice_btn = ui.icon_button("audio-input-microphone-symbolic", "Toggle Live Mode (Voice + Screen + Desktop Control)")
         self.voice_btn.connect("clicked", lambda *_: self.on_toggle_voice and self.on_toggle_voice())
         self.composer.pack_start(self.voice_btn, False, False, 0)
 
@@ -879,14 +884,14 @@ class TchikoAssistantWindow(Gtk.Window):
         self._bubble_listener = callback
 
     def set_voice_active(self, active: bool) -> None:
-        """Highlight the chat composer's microphone button when Live Voice is active."""
+        """Highlight the chat composer's Live Mode button when Live Mode is active."""
         ctx = self.voice_btn.get_style_context()
         if active:
             ctx.add_class("voice-active")
-            self.voice_btn.set_tooltip_text("Live Voice ON (lfm3-audio:2b) · Click to turn off")
+            self.voice_btn.set_tooltip_text("Live Mode ON (Voice + Screen + Control) · Click to turn off")
         else:
             ctx.remove_class("voice-active")
-            self.voice_btn.set_tooltip_text("Toggle Live Voice Mode (lfm3-audio:2b)")
+            self.voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen + Desktop Control)")
 
     def submit_inline_prompt(self, prompt: str, from_voice: bool = False) -> None:
         """Run a prompt typed into the companion's quick-input bar or spoken via live voice."""
@@ -951,11 +956,19 @@ class TchikoAssistantWindow(Gtk.Window):
         self._scroll_feed_to_bottom(force=True)
         self._refresh_multi_status("thinking", "Thinking…")
 
+        def _on_tok_fast(tok: str, _id: int = tid, _fv: bool = from_voice) -> None:
+            if self.on_response_token is not None:
+                try:
+                    self.on_response_token(_id, tok, _fv)
+                except Exception:
+                    pass
+            GLib.idle_add(self._append_token, _id, tok)
+
         self.engine.process_prompt_async(
             prompt=prompt,
             on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
             on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
-            on_token=lambda tok, _id=tid: GLib.idle_add(self._append_token, _id, tok),
+            on_token=_on_tok_fast,
             on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id),
             on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
             on_approval_needed=lambda cmd, yes, no: GLib.idle_add(self._prompt_inline_approval, cmd, yes, no),
@@ -1062,8 +1075,13 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _open_experience(self, slug: str) -> None:
+        self.brain_view.select_subtab("experiences")
         self.experiences_view.select_slug(slug)
-        self.stack.set_visible_child_name("experiences")
+        self.stack.set_visible_child_name("brain")
+
+    def open_brain(self, subtab: str = "overview") -> None:
+        self.brain_view.select_subtab(subtab)
+        self.stack.set_visible_child_name("brain")
 
     def _render_clarification_card(self, container: Gtk.Box, clar: Dict[str, Any]) -> None:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)

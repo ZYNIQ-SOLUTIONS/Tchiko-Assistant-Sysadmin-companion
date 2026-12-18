@@ -104,6 +104,7 @@ class TchikoApplication:
 
         from tchiko.assistant_window import TchikoAssistantWindow
         from tchiko.ghost_widget import FloatingGhostWidget
+        from tchiko.live_mode import LiveModeController
         from tchiko.remote.pair_window import TchikoPairWindow
         from tchiko.remote.service import RemoteControlService
         from tchiko.settings_window import TchikoSettingsWindow
@@ -136,8 +137,14 @@ class TchikoApplication:
         self.voice_engine = TchikoVoiceEngine(
             config=self.config,
             on_transcript=self._on_voice_transcript,
-            on_voice_state=self._on_voice_state,
         )
+        self.live_mode = LiveModeController(
+            config=self.config,
+            voice_engine=self.voice_engine,
+            desktop_agent=self.engine.desktop_agent,
+            on_state_change=self._on_live_mode_state,
+        )
+        self.voice_engine.on_voice_state = self.live_mode.on_voice_state_update
 
         self.settings_win = TchikoSettingsWindow(
             self.config,
@@ -151,10 +158,12 @@ class TchikoApplication:
             on_open_settings=self.show_settings,
             on_ghost_state=self.set_ghost_state,
             on_open_remote=self.show_remote,
-            on_toggle_voice=self.toggle_voice,
+            on_toggle_voice=self.toggle_live_mode,
             on_response_done=self._on_agent_response_done,
             on_tool_progress=self._on_agent_tool_progress,
+            on_response_token=self._on_agent_response_token,
         )
+        self._active_voice_stream = None
         self.ghost_win = FloatingGhostWidget(
             config=self.config,
             on_toggle_chat=self.toggle_chat,
@@ -163,13 +172,12 @@ class TchikoApplication:
             on_inline_prompt=self.run_inline_prompt,
             on_quit=self.quit,
             on_open_remote=self.show_remote,
-            on_toggle_voice=self.toggle_voice,
+            on_toggle_voice=self.toggle_live_mode,
             on_stop_desktop=self.engine.stop_desktop_control,
-            on_toggle_live_vision=self.toggle_live_vision,
         )
-        self.engine.desktop_agent.screen_stream.on_state_change = self.ghost_win.set_live_vision_active
+        self.engine.desktop_agent.screen_stream.on_state_change = self._on_live_vision_state
         self.engine.set_desktop_callbacks(
-            on_active=self.ghost_win.set_desktop_control_active,
+            on_active=self._on_desktop_control_state,
             on_narrate=self._on_desktop_step_narrate,
         )
         self.config.subscribe(self._on_voice_config_sync)
@@ -197,8 +205,8 @@ class TchikoApplication:
 
         self.ghost_win.show_all()
         self.ghost_win.present()
-        if self.config.data.get("voice", {}).get("enabled", False):
-            self.voice_engine.start_live()
+        if self.config.data.get("live_mode", {}).get("enabled", False) or self.config.data.get("voice", {}).get("enabled", False):
+            self.live_mode.start()
         if open_chat:
             self.toggle_chat()
         if open_settings:
@@ -302,8 +310,8 @@ class TchikoApplication:
         if not self.ghost_win.get_visible():
             self.ghost_win.show_all()
         self.ghost_win.present()
-        if self.config.data.get("voice", {}).get("enabled", False):
-            self.voice_engine.start_live()
+        if self.config.data.get("live_mode", {}).get("enabled", False) or self.config.data.get("voice", {}).get("enabled", False):
+            self.live_mode.start()
         self.ghost_win.show_quick_input()
         return False
 
@@ -341,7 +349,7 @@ class TchikoApplication:
             _add("Show / Hide Companion", self._toggle_ghost_visibility)
             _add("Open Chat Window", self.toggle_chat)
             _add("Quick Ask (Super+Shift+T)", self._on_global_summon)
-            _add("Toggle Live Voice (lfm3-audio:2b)", self.toggle_voice)
+            _add("Toggle Live Mode", self.toggle_live_mode)
             menu.append(self.Gtk.SeparatorMenuItem())
 
             mode_item = self.Gtk.CheckMenuItem(label="Autonomous Mode (Full Access)")
@@ -371,11 +379,15 @@ class TchikoApplication:
         self.ghost_win.show_watchdog_alert(msg, trace)
         return False
 
-    def toggle_voice(self) -> None:
-        """Activate or deactivate Live Voice Mode from the companion, chat window, or tray."""
-        now_active = self.voice_engine.toggle_live()
+    def toggle_live_mode(self) -> None:
+        """Activate or deactivate unified Live Mode (Voice + Screen Stream + Desktop Control)."""
+        now_active = self.live_mode.toggle()
         if now_active:
-            self.voice_engine.speak("Hey! I'm awake and listening. What are we working on today?", blocking=False)
+            self.voice_engine.speak("Hey! Live mode is active — I'm listening and ready to help.", blocking=False)
+
+    def toggle_voice(self) -> None:
+        """Backward-compatible alias for `toggle_live_mode`."""
+        self.toggle_live_mode()
 
     def test_voice(self) -> None:
         """Speak a short preview line using the currently selected voice."""
@@ -392,22 +404,15 @@ class TchikoApplication:
             return
         self.voice_engine.narrate_action(tool_name, tool_args)
 
-    def toggle_live_vision(self) -> None:
-        """Start or stop the persistent PipeWire ScreenCast live vision stream off-thread."""
-        import threading
+    def _on_live_vision_state(self, active: bool, detail: str) -> None:
+        self.live_mode.on_vision_state_update(active, detail)
+        if hasattr(self, "ghost_win"):
+            self.ghost_win.set_live_vision_active(active, detail)
 
-        def _worker() -> None:
-            ok, msg = self.engine.desktop_agent.toggle_live_vision()
-            if ok:
-                self.ghost_win.show_speech_bubble(
-                    "👁️ **Live PipeWire Vision active** — zero screenshot popups, ready for instant cursor control!",
-                    is_markup=False,
-                    auto_hide_sec=6,
-                )
-            else:
-                self.ghost_win.show_speech_bubble(f"👁️ {msg}", is_markup=False, auto_hide_sec=5)
-
-        threading.Thread(target=_worker, daemon=True, name="tchiko-live-vision").start()
+    def _on_desktop_control_state(self, active: bool, label: str) -> None:
+        self.live_mode.on_desktop_control_update(active, label)
+        if hasattr(self, "ghost_win"):
+            self.ghost_win.set_desktop_control_active(active, label)
 
     def _on_desktop_step_narrate(self, narration: str) -> None:
         """Show and speak each live visual desktop control step."""
@@ -416,26 +421,61 @@ class TchikoApplication:
             self.voice_engine.speak(narration, blocking=False)
 
     def _on_voice_config_sync(self, new_data: dict) -> None:
-        want = bool(new_data.get("voice", {}).get("enabled", False))
-        if want and not self.voice_engine.is_active:
-            self.voice_engine.start_live()
-        elif not want and self.voice_engine.is_active:
-            self.voice_engine.stop_live()
+        want = bool(new_data.get("live_mode", {}).get("enabled", False) or new_data.get("voice", {}).get("enabled", False))
+        if want and not self.live_mode.is_active:
+            self.live_mode.start()
+        elif not want and self.live_mode.is_active:
+            self.live_mode.stop()
 
-    def _on_voice_state(self, state: str, detail: str) -> None:
+    def _on_live_mode_state(self, state: str, detail: str) -> None:
         if hasattr(self, "ghost_win"):
             self.ghost_win.set_voice_state(state, detail)
         if hasattr(self, "assistant_win"):
             self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
 
     def _on_voice_transcript(self, transcript: str) -> None:
-        """Handle a live spoken command: start execution immediately & speak a humanized ack in parallel."""
+        """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         import threading
+        from tchiko.voice_engine import detect_instant_voice_control
+
+        # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
+        ctrl = detect_instant_voice_control(transcript)
+        if ctrl == "mute_speech":
+            if self._active_voice_stream is not None:
+                self._active_voice_stream.cancel()
+                self._active_voice_stream = None
+            self.voice_engine.stop_speaking()
+            return
+        if ctrl == "stop_desktop":
+            self.engine.stop_desktop_control()
+            self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+            return
+        if ctrl == "repeat_last":
+            last = self.voice_engine.last_spoken_text
+            self.voice_engine.speak(last or "I haven't said anything yet.", blocking=False, interrupt=True)
+            return
 
         voice_cfg = self.config.data.get("voice", {})
         speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
+        speak_done = bool(voice_cfg.get("speak_completions", True))
 
-        # Kick off the task immediately without waiting for ack LLM/TTS round-trip!
+        # Stop any previous speech/stream and mark agent busy
+        if self._active_voice_stream is not None:
+            self._active_voice_stream.cancel()
+            self._active_voice_stream = None
+        self.voice_engine.stop_speaking()
+        self.voice_engine.set_agent_busy(True)
+
+        ack_cancel = threading.Event()
+        self._ack_cancel_event = ack_cancel
+
+        # Prepare a live token-to-speech streaming session so sentence 1 speaks while sentence 2 generates
+        if speak_done and bool(voice_cfg.get("stream_tts", True)):
+            self._active_voice_stream = self.voice_engine.start_stream_session(
+                on_first_spoken=ack_cancel.set,
+            )
+
+        # Kick off the task immediately without waiting for ack/TTS!
         self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
 
         def _speak_ack() -> None:
@@ -444,7 +484,9 @@ class TchikoApplication:
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*\n\n{ack}", is_markup=False, auto_hide_sec=0
                 )
-                self.voice_engine.speak(ack, blocking=False)
+                # Wait briefly so ultra-fast (<180ms) commands or immediate streamed tokens skip redundant acks
+                if not ack_cancel.wait(timeout=0.18):
+                    self.voice_engine.speak(ack, blocking=False)
             else:
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
@@ -452,11 +494,30 @@ class TchikoApplication:
 
         threading.Thread(target=_speak_ack, daemon=True, name="tchiko-voice-ack").start()
 
+    def _on_agent_response_token(self, _tid: int, token: str, from_voice: bool) -> None:
+        """Stream LLM tokens directly into the active live PCM speech session with zero GTK delay."""
+        stream = self._active_voice_stream
+        if stream is None:
+            return
+        if not (from_voice or self.voice_engine.is_active):
+            return
+        stream.feed(token)
+
     def _on_agent_response_done(self, prompt: str, full_reply: str, from_voice: bool) -> None:
-        """Speak a short humanized completion summary when a voice task finishes."""
+        """Finish live speech stream or speak a concise completion summary when a voice task finishes."""
         import threading
 
+        ack_ev = getattr(self, "_ack_cancel_event", None)
+        if ack_ev is not None:
+            ack_ev.set()
         self.voice_engine.set_agent_busy(False)
+
+        stream = self._active_voice_stream
+        self._active_voice_stream = None
+        if stream is not None:
+            if stream.finish():
+                return
+
         voice_cfg = self.config.data.get("voice", {})
         if not (from_voice or self.voice_engine.is_active):
             return
@@ -468,15 +529,15 @@ class TchikoApplication:
         def _speak_done() -> None:
             summary = self.voice_engine.generate_done_summary(prompt, full_reply)
             if summary:
-                self.voice_engine.speak(summary, blocking=False)
+                self.voice_engine.speak(summary, blocking=False, interrupt=self.voice_engine.is_speaking)
 
         threading.Thread(target=_speak_done, daemon=True, name="tchiko-voice-done").start()
 
     def quit(self) -> None:
+        if hasattr(self, "live_mode"):
+            self.live_mode.stop()
         if hasattr(self, "engine") and hasattr(self.engine, "desktop_agent"):
             self.engine.desktop_agent.shutdown()
-        if hasattr(self, "voice_engine"):
-            self.voice_engine.stop_live()
         if hasattr(self, "remote_service"):
             self.remote_service.stop()
         if hasattr(self, "watchdog"):
