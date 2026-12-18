@@ -18,7 +18,7 @@
   "maturity": "DRAFT",
   "risk_tier": "PRIVILEGED_DESTRUCTIVE",
   "version": 1,
-  "enabled": true,
+  "enabled": false,
   "source_prompt": "install openrgb",
   "created_at": 1797538236.6669319,
   "updated_at": 1797546963.771301,

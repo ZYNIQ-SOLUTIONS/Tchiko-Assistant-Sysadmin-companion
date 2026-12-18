@@ -21,7 +21,7 @@
   "maturity": "DRAFT",
   "risk_tier": "PRIVILEGED_DESTRUCTIVE",
   "version": 1,
-  "enabled": true,
+  "enabled": false,
   "source_prompt": "try to open Mozilla using the cursor.",
   "created_at": 1797543607.3989875,
   "updated_at": 1797543607.3989875,

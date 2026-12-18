@@ -525,6 +525,31 @@ class ExperienceRegistry:
         items.sort(key=lambda e: (order.get(e.maturity, 9), -e.runs, e.slug))
         return items
 
+    def maintainer_self_check(
+        self,
+        *,
+        verified_only_enabled: bool = True,
+        run_enabled_tool_smoke: bool = True,
+    ) -> List[str]:
+        """Catalog checks for `main.py --self-test` (AC-002): VERIFIED/HARDENED-only enablement + tool smoke."""
+        errors: List[str] = []
+        runnable = (MATURITY_VERIFIED, MATURITY_HARDENED)
+        for exp in self.list_experiences():
+            tool = Path(exp.script_path)
+            if not tool.is_file():
+                errors.append(f"{exp.slug}: missing script {tool}")
+                continue
+            if verified_only_enabled and exp.enabled and exp.maturity not in runnable:
+                errors.append(
+                    f"{exp.slug}: enabled=true but maturity={exp.maturity} "
+                    "(only VERIFIED/HARDENED may be enabled in catalog)"
+                )
+            if run_enabled_tool_smoke and exp.enabled and exp.maturity in runnable:
+                ok, msg = ExperienceValidator.run_self_test(tool)
+                if not ok:
+                    errors.append(f"{exp.slug}: `tool.py --self-test` failed: {msg}")
+        return errors
+
     def get_experience(self, slug: str) -> Optional[Experience]:
         target = slugify(slug)
         for exp in self.list_experiences():

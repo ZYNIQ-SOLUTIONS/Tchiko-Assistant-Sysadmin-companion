@@ -47,5 +47,16 @@ run_unit_gate() {
   fi
 }
 
+run_maintainer_self_test() {
+  echo "== maintainer self-test (main.py --self-test) =="
+  if ((${#XVFBRUN[@]})); then
+    "${XVFBRUN[@]}" python3 main.py --self-test
+  else
+    echo "WARN: xvfb-run missing — running self-test without virtual display"
+    python3 main.py --self-test
+  fi
+}
+
 run_unit_gate
-echo "e2e_verify: unit/lint gate OK (extended stages wired in S13)"
+run_maintainer_self_test
+echo "e2e_verify: unit/lint + maintainer self-test OK (extended stages wired in S13)"

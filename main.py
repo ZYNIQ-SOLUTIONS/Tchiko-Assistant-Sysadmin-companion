@@ -21,38 +21,84 @@ os.environ.setdefault("GDK_BACKEND", "x11,wayland")
 os.environ.setdefault("DISPLAY", ":0")
 
 from tchiko.agent_engine import TchikoAgentEngine
-from tchiko.config_manager import ConfigManager, PROJECT_ROOT
+from tchiko.config_manager import CONFIG_PATH, ConfigManager, PROJECT_ROOT, supervised_permissions_template
 from tchiko.system_tools import LinuxSystemToolkit
+
+# Documented maintainer self-test stages (AC-002); stage labels are printed in run_self_test().
+SELF_TEST_STAGES: tuple[str, ...] = (
+    "ConfigManager supervised policy & validate-config",
+    "LinuxSystemToolkit read-only shell smoke",
+    "TchikoAgentEngine bootstrap",
+    "SvgGhostRenderer Cairo/SVG/GdkPixbuf pipeline",
+    "Experience catalog (VERIFIED-only enablement + tool smoke)",
+)
+
+
+def _assert_tracked_supervised_policy(cfg: ConfigManager) -> None:
+    """When using repo `config/settings.json`, enforce supervised RBAC template (S02)."""
+    try:
+        if cfg.config_path.resolve() != CONFIG_PATH.resolve():
+            return
+    except OSError:
+        return
+    perms = cfg.data.get("permissions", {})
+    template = supervised_permissions_template()
+    for key in (
+        "approve_all_system_permissions",
+        "tool_execution_policy",
+        "terminal_sandbox",
+        "non_workspace_file_access",
+        "internet_access_policy",
+        "artifact_review_mode",
+    ):
+        if perms.get(key) != template.get(key):
+            raise AssertionError(
+                f"Tracked config/settings.json permissions.{key}={perms.get(key)!r} "
+                f"expected supervised {template.get(key)!r}"
+            )
+    if "*" in perms.get("command_allowlist", []):
+        raise AssertionError("Tracked settings must not use command_allowlist wildcard '*'")
 
 
 def run_self_test() -> int:
-    """Verify ConfigManager, LinuxSystemToolkit, AgentEngine, and GdkPixbuf rendering."""
+    """Verify ConfigManager, toolkit, engine, renderer, and experience catalog (see SELF_TEST_STAGES)."""
+    from tchiko.experiences import ExperienceRegistry
     from tchiko.svg_ghost_renderer import SvgGhostRenderer
 
-    print("🔍 [1/4] Testing ConfigManager & Permission Policies...")
-    cfg = ConfigManager()
-    cfg.set_all_permissions(True)
-    assert cfg.is_all_permissions_approved() is True
-    allowed, reason = cfg.is_command_allowed("uname -a")
-    assert allowed is True, reason
-    print(f"    ✓ Master permissions approved: {cfg.is_all_permissions_approved()} ({reason})")
+    total = len(SELF_TEST_STAGES)
 
-    print("🔍 [2/4] Testing LinuxSystemToolkit on Ubuntu...")
+    print(f"🔍 [1/{total}] Testing ConfigManager & Permission Policies...")
+    cfg = ConfigManager()
+    validate_errors = cfg.validate_config()
+    assert not validate_errors, validate_errors
+    _assert_tracked_supervised_policy(cfg)
+    assert cfg.requires_manual_review("touch /tmp/tchiko-selftest-marker")
+    allowed, reason = cfg.is_command_allowed("echo 'Tchiko Linux Execution OK'")
+    assert allowed is True, reason
+    print(
+        f"    ✓ Supervised policy active (approve_all={cfg.is_all_permissions_approved()}); "
+        f"read-only echo allowed ({reason})"
+    )
+
+    print(f"🔍 [2/{total}] Testing LinuxSystemToolkit on Ubuntu...")
     toolkit = LinuxSystemToolkit(cfg)
     telemetry = toolkit.get_system_telemetry()
     print(
         f"    ✓ Host: {telemetry['hostname']} | OS: {telemetry['distro']} | "
         f"RAM: {telemetry['ram_used_gb']}/{telemetry['ram_total_gb']} GB"
     )
-    cmd_res = toolkit.run_shell_command("echo 'Tchiko Linux Execution OK'")
+    cmd_res = toolkit.run_shell_command(
+        "echo 'Tchiko Linux Execution OK'",
+        bypass_check=False,
+    )
     assert cmd_res.ok is True and "Tchiko Linux Execution OK" in cmd_res.output
     print(f"    ✓ Shell command execution verified ({cmd_res.duration_ms}ms)")
 
-    print("🔍 [3/4] Testing TchikoAgentEngine...")
+    print(f"🔍 [3/{total}] Testing TchikoAgentEngine...")
     engine = TchikoAgentEngine(cfg, toolkit)
     print(f"    ✓ Engine status: {engine.get_engine_status_label()}")
 
-    print("🔍 [4/4] Testing SvgGhostRenderer Cairo + SVG + GdkPixbuf pipeline...")
+    print(f"🔍 [4/{total}] Testing SvgGhostRenderer Cairo + SVG + GdkPixbuf pipeline...")
     renderer = SvgGhostRenderer()
     renderer.step(0.5)
     pixbuf = renderer.render_to_pixbuf(220, 220, theme_name="phantom_cyan")
@@ -80,6 +126,14 @@ def run_self_test() -> int:
                 theme_name="phantom_cyan",
             )
     print(f"    ✓ Exported exact desktop assistant SVGs to: {logo_svg_path} & {landing_assets}")
+
+    print(f"🔍 [5/{total}] Testing Experience catalog & VERIFIED-only enablement...")
+    registry = ExperienceRegistry(config=cfg, seed_starters=False)
+    catalog_errors = registry.maintainer_self_check()
+    assert not catalog_errors, "Experience catalog self-check failed:\n  - " + "\n  - ".join(catalog_errors)
+    enabled = [e.slug for e in registry.list_experiences() if e.enabled]
+    print(f"    ✓ {len(enabled)} enabled experience(s): {', '.join(enabled)}")
+
     print("\n✅ All Tchiko Assistant self-tests passed!")
     return 0
 
@@ -455,30 +509,63 @@ class TchikoApplication:
             self.voice_engine.speak(last or "I haven't said anything yet.", blocking=False, interrupt=True)
             return
 
-        voice_cfg = self.config.data.get("voice", {})
-        speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
-        speak_done = bool(voice_cfg.get("speak_completions", True))
-
-        # Stop any previous speech/stream and mark agent busy
+        # Stop any previous speech/stream
         if self._active_voice_stream is not None:
             self._active_voice_stream.cancel()
             self._active_voice_stream = None
         self.voice_engine.stop_speaking()
-        self.voice_engine.set_agent_busy(True)
 
-        ack_cancel = threading.Event()
-        self._ack_cancel_event = ack_cancel
+        def _route_and_execute() -> None:
+            voice_cfg = self.config.data.get("voice", {})
+            speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
+            speak_done = bool(voice_cfg.get("speak_completions", True))
+            history = self.engine.memory.get("history", [])
 
-        # Prepare a live token-to-speech streaming session so sentence 1 speaks while sentence 2 generates
-        if speak_done and bool(voice_cfg.get("stream_tts", True)):
-            self._active_voice_stream = self.voice_engine.start_stream_session(
-                on_first_spoken=ack_cancel.set,
-            )
+            # 2. Understand meaning: is this casual talk (answer locally in ~90ms) or a real task for Gemini?
+            intent = self.voice_engine.classify_voice_turn(transcript, history=history)
+            if intent == "talk":
+                stream = (
+                    self.voice_engine.start_stream_session()
+                    if (speak_done and bool(voice_cfg.get("stream_tts", True)))
+                    else None
+                )
+                self._active_voice_stream = stream
+                tokens: list[str] = []
 
-        # Kick off the task immediately without waiting for ack/TTS!
-        self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
+                def _on_talk_tok(tok: str) -> None:
+                    tokens.append(tok)
+                    if stream is not None:
+                        stream.feed(tok)
 
-        def _speak_ack() -> None:
+                reply = self.voice_engine.stream_casual_reply(transcript, on_token=_on_talk_tok, history=history, timeout=3.0)
+                if not reply:
+                    reply = "I'm right here! Let me know if you want me to do something on your system."
+                    if stream is not None:
+                        stream.feed(reply)
+                spoke_live = stream.finish() if stream is not None else False
+                if self._active_voice_stream is stream:
+                    self._active_voice_stream = None
+                if speak_done and not spoke_live:
+                    self.voice_engine.speak(reply, blocking=False)
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*\n\n{reply}", is_markup=False, auto_hide_sec=8
+                )
+                self.engine.record_turn("user", transcript)
+                self.engine.record_turn("assistant", reply)
+                return
+
+            # 3. Actionable task -> hand off ONCE as a clean combined prompt to Gemini / Antigravity SDK
+            self.voice_engine.set_agent_busy(True)
+            ack_cancel = threading.Event()
+            self._ack_cancel_event = ack_cancel
+
+            if speak_done and bool(voice_cfg.get("stream_tts", True)):
+                self._active_voice_stream = self.voice_engine.start_stream_session(
+                    on_first_spoken=ack_cancel.set,
+                )
+
+            self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
+
             if speak_ack and self.voice_engine.should_speak_ack(transcript):
                 ack = self.voice_engine.generate_start_ack(transcript)
                 self.ghost_win.show_speech_bubble(
@@ -492,7 +579,7 @@ class TchikoApplication:
                     f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
                 )
 
-        threading.Thread(target=_speak_ack, daemon=True, name="tchiko-voice-ack").start()
+        threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
     def _on_agent_response_token(self, _tid: int, token: str, from_voice: bool) -> None:
         """Stream LLM tokens directly into the active live PCM speech session with zero GTK delay."""
