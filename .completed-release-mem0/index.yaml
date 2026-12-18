@@ -1,0 +1,124 @@
+# Catalog of every .md file in .completed-release-mem0/ (gates/ optional).
+# Agents: read this FIRST, then open only the files you need.
+generated_at: "2026-12-18 15:12:00 +04"
+docs:
+  - file: 01-overview-and-wiring.md
+    title: System overview & wiring
+    summary: Python GTK desktop + headless RC on :8765; boot via run_tchiko.sh or main.py --remote; health at GET /health.
+    covers: [main.py, run_tchiko.sh, compose.yaml, tchiko/, rc/, boot/stop/health commands]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: 02-infrastructure-and-config.md
+    title: Infrastructure & configuration
+    summary: Dockerfile/Compose, CI workflows, env var names, config volumes, pyproject vs requirements split.
+    covers: [Dockerfile, compose.yaml, docker/, .github/workflows/, pyproject.toml, requirements.txt, config/settings.json]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: 03-backend-and-pipelines.md
+    title: Backend & pipelines
+    summary: 5-tier agent engine, toolkit, experiences, brain, voice, desktop automation, RC service dispatch.
+    covers: [tchiko/agent_engine.py, tchiko/system_tools.py, tchiko/experiences.py, tchiko/remote/service.py]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: 04-api-data-and-contracts.md
+    title: APIs, protocols & data contracts
+    summary: RC HTTP/WS handshake, E2EE frames, WS message types, CLI flags, SQLite/JSON models.
+    covers: [tchiko/remote/, rc/js/channel.js, docs/API.md, main.py argparse]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: 05-frontend-and-ui.md
+    title: Frontend & UI surfaces
+    summary: GTK3 windows, RC ES-module SPA, landing static sites; no frontend bundler.
+    covers: [tchiko/ghost_widget.py, tchiko/assistant_window.py, rc/, landing/]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: 06-quality-and-tests.md
+    title: Quality & tests
+    summary: unittest suite, ruff in CI, optional mypy; Node RC crypto E2E; scripts/e2e_verify.sh unit gate (S01).
+    covers: [tests/, Makefile, .github/workflows/ci.yml, benchmarks/, scripts/e2e_verify.sh]
+    last_updated: "2026-12-18 15:12:00 +04"
+  - file: 07-completeness-gaps.md
+    title: Completeness gaps
+    summary: Unfinished RBAC template, untracked experience, IMPROVEMENTS roadmap vs code, CI E2E gaps.
+    covers: [config/settings.json, experiences/index.json, IMPROVEMENTS.md, 07-completeness-gaps.md#candidate-questions-for-the-user]
+    last_updated: "2026-12-18 14:52:00 +04"
+  - file: interview.md
+    title: Gap-closing interview
+    summary: User answers and accepted defaults for v2.0.x hardening scope (desktop+RC, supervised RBAC).
+    covers: [interview.md, release branch release/auto-20251218]
+    last_updated: "2026-12-18 14:55:00 +04"
+  - file: 00-master-goal.md
+    title: Master goal (locked)
+    summary: v2.0.x hardening ACs J-01..J-07 and AC-001..AC-015; supervised defaults, RC/Docker CI, experiences hygiene.
+    covers: [00-master-goal.md, AC-001 through AC-015]
+    last_updated: "2026-12-18 14:55:00 +04"
+  - file: plan.md
+    title: Release plan
+    summary: Ordered S01–S13 vertical slices, dependency graph, AC coverage matrix, risks.
+    covers: [plan.md, slices/]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S01-walking-skeleton.md
+    title: "S01: Walking skeleton & unit gate"
+    summary: Done — CI aligned, e2e_verify fail-closed ruff, compileall+benchmarks, parallel barrier test; AC-008.
+    covers: [.github/workflows/ci.yml, scripts/e2e_verify.sh, tests/, Makefile]
+    last_updated: "2026-12-18 15:12:00 +04"
+  - file: slices/S02-supervised-config-template.md
+    title: "S02: Supervised RBAC config template"
+    summary: Safe settings.json, validate-config, invalid JSON fallback; AC-001, AC-003, AC-014.
+    covers: [config/settings.json, tchiko/config_manager.py]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S03-self-test-stages.md
+    title: "S03: Maintainer self-test"
+    summary: Green main.py --self-test under supervised config; AC-002.
+    covers: [main.py, experiences/index.json]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S04-desktop-gtk-smoke.md
+    title: "S04: Desktop GTK/Xvfb smoke"
+    summary: Bounded desktop smoke under xvfb; AC-004.
+    covers: [main.py, run_tchiko.sh, scripts/e2e_verify.sh]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S05-rc-health-security.md
+    title: "S05: RC health & security headers"
+    summary: GET /health JSON and CSP/frame/nosniff headers; AC-005.
+    covers: [tchiko/remote/server.py, tests/test_security_and_enhancements.py]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S06-rc-e2ee-node-e2e.md
+    title: "S06: RC E2EE Node channel E2E"
+    summary: tests/rc/e2e_channel.test.mjs full pairing lifecycle; AC-006.
+    covers: [tests/test_remote_e2e.py, rc/js/channel.js]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S07-supervised-rbac-approval.md
+    title: "S07: Supervised RBAC & approval gate"
+    summary: Block/queue privileged ops, RC approval, audit log; AC-007.
+    covers: [tchiko/config_manager.py, tchiko/remote/service.py]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S08-experience-catalog-hygiene.md
+    title: "S08: Experience catalog hygiene"
+    summary: Track open-chrome, VERIFIED-only enablement; AC-012.
+    covers: [experiences/, tchiko/experiences.py]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S09-docker-headless-rc.md
+    title: "S09: Docker headless RC deploy"
+    summary: Compose health, supervised seed, root DEPLOYMENT.md; AC-011.
+    covers: [Dockerfile, compose.yaml, docker/]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S10-landing-canonical.md
+    title: "S10: Landing canonical site"
+    summary: landing/ canonical, root index redirect/remove; AC-013.
+    covers: [landing/, index.html, netlify.toml]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S11-playwright-rc-smoke.md
+    title: "S11: Playwright RC pair+chat CI"
+    summary: Minimal browser smoke in CI; AC-010.
+    covers: [rc/, .github/workflows/ci.yml, tests/]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S12-optional-backends-degrade.md
+    title: "S12: Optional Antigravity/mem0 degrade"
+    summary: Clear status when SDK/memory absent; AC-015.
+    covers: [tchiko/agent_engine.py, tchiko/chat_sessions.py]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S13-full-e2e-verify-gate.md
+    title: "S13: Full e2e_verify & double-green gate"
+    summary: scripts/e2e_verify.sh two consecutive passes; AC-009.
+    covers: [scripts/e2e_verify.sh, Makefile, .github/workflows/ci.yml]
+    last_updated: "2026-12-18 15:00:00 +04"
+  - file: to_do.md
+    title: Release task board
+    summary: Open/in-progress/blocked/done items and gate log. Line 1 is Last Updated.
+    covers: [tasks, status]
+    last_updated: "2026-12-18 15:12:00 +04"

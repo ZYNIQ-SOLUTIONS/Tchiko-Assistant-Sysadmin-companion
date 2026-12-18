@@ -222,37 +222,75 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
         self.assertTrue(svc._is_pairing_rate_limited("10.0.0.5"))
 
     def test_parallel_concurrent_tasks_run_simultaneously(self) -> None:
+        import re
         import threading
         import time
+        from unittest.mock import patch
+
+        from tchiko.system_tools import ToolResult
 
         engine = TchikoAgentEngine(self.cfg, self.toolkit)
         done_events = [threading.Event() for _ in range(3)]
         results: list[str] = ["", "", ""]
+        active_lock = threading.Lock()
+        active_count = 0
+        peak_concurrent = 0
+        start_barrier = threading.Barrier(3)
+
+        def mock_run_shell(cmd: str, *args, **kwargs) -> ToolResult:
+            nonlocal active_count, peak_concurrent
+            m = re.search(r"task_(\d+)", cmd)
+            task_id = m.group(1) if m else "?"
+            with active_lock:
+                active_count += 1
+                peak_concurrent = max(peak_concurrent, active_count)
+            try:
+                start_barrier.wait(timeout=5.0)
+                time.sleep(0.2)
+                return ToolResult(
+                    ok=True,
+                    title="mock shell",
+                    output=f"task_{task_id}\n",
+                    command=cmd,
+                    exit_code=0,
+                    duration_ms=200,
+                )
+            finally:
+                with active_lock:
+                    active_count -= 1
 
         t0 = time.monotonic()
-        for idx in range(3):
-            def _make_done(i: int):
-                def _cb(full: str) -> None:
-                    results[i] = full
-                    done_events[i].set()
-                return _cb
+        with patch.object(self.toolkit, "run_shell_command", side_effect=mock_run_shell):
+            for idx in range(3):
 
-            engine.process_prompt_async(
-                prompt=f"$ sleep 0.25 && echo task_{idx}",
-                on_thought=lambda _t: None,
-                on_tool_call=lambda _n, _a: None,
-                on_token=lambda _tok: None,
-                on_complete=_make_done(idx),
-                on_state_change=lambda _st: None,
-            )
+                def _make_done(i: int):
+                    def _cb(full: str) -> None:
+                        results[i] = full
+                        done_events[i].set()
 
-        for ev in done_events:
-            self.assertTrue(ev.wait(timeout=5.0), "Parallel task timed out")
+                    return _cb
+
+                engine.process_prompt_async(
+                    prompt=f"$ sleep 0.25 && echo task_{idx}",
+                    on_thought=lambda _t: None,
+                    on_tool_call=lambda _n, _a: None,
+                    on_token=lambda _tok: None,
+                    on_complete=_make_done(idx),
+                    on_state_change=lambda _st: None,
+                )
+
+            for ev in done_events:
+                self.assertTrue(ev.wait(timeout=5.0), "Parallel task timed out")
         elapsed = time.monotonic() - t0
         for idx in range(3):
             self.assertIn(f"task_{idx}", results[idx])
-        # 3 x 0.25s tasks running in parallel should complete well under sequential 0.75s + overhead
-        self.assertLess(elapsed, 0.72, f"Expected parallel execution, took {elapsed:.2f}s")
+        self.assertGreaterEqual(
+            peak_concurrent,
+            3,
+            f"Expected three overlapping shell runs, peak={peak_concurrent}",
+        )
+        # Parallel ~0.2s after barrier; sequential mock work would be ≥0.6s.
+        self.assertLess(elapsed, 0.55, f"Expected parallel execution, took {elapsed:.2f}s")
 
 
 if __name__ == "__main__":

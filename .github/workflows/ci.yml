@@ -33,7 +33,7 @@ jobs:
             xvfb
 
       - name: Verify Python syntax compilation
-        run: python3 -m compileall -q main.py tchiko tests
+        run: python3 -m compileall -q main.py tchiko tests benchmarks
 
       - name: Run unit & integration test suite
         run: xvfb-run -a python3 -m unittest discover -s tests -v

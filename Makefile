@@ -46,8 +46,8 @@ export-svg: ## Re-export all procedural Cairo vector poses to assets/ and landin
 	$(PYTHON) main.py --self-test
 
 lint: ## Run Python syntax check and ruff linter (if installed)
-	$(PYTHON) -m compileall -q main.py tchiko tests
-	@if command -v ruff >/dev/null 2>&1; then ruff check main.py tchiko tests; fi
+	$(PYTHON) -m compileall -q main.py tchiko tests benchmarks
+	@if command -v ruff >/dev/null 2>&1; then ruff check main.py tchiko tests benchmarks; fi
 
 typecheck: ## Run mypy type checker (if installed)
 	@if command -v mypy >/dev/null 2>&1; then mypy main.py tchiko; fi
