@@ -1,6 +1,6 @@
 # Catalog of every .md file in .completed-release-mem0/ (gates/ optional).
 # Agents: read this FIRST, then open only the files you need.
-generated_at: "2026-12-18 15:12:00 +04"
+generated_at: "2026-12-18 15:22:00 +04"
 docs:
   - file: 01-overview-and-wiring.md
     title: System overview & wiring
@@ -11,7 +11,7 @@ docs:
     title: Infrastructure & configuration
     summary: Dockerfile/Compose, CI workflows, env var names, config volumes, pyproject vs requirements split.
     covers: [Dockerfile, compose.yaml, docker/, .github/workflows/, pyproject.toml, requirements.txt, config/settings.json]
-    last_updated: "2026-12-18 14:52:00 +04"
+    last_updated: "2026-12-18 15:20:00 +04"
   - file: 03-backend-and-pipelines.md
     title: Backend & pipelines
     summary: 5-tier agent engine, toolkit, experiences, brain, voice, desktop automation, RC service dispatch.
@@ -59,9 +59,9 @@ docs:
     last_updated: "2026-12-18 15:12:00 +04"
   - file: slices/S02-supervised-config-template.md
     title: "S02: Supervised RBAC config template"
-    summary: Safe settings.json, validate-config, invalid JSON fallback; AC-001, AC-003, AC-014.
+    summary: Done — supervised settings.json + supervised_permissions_template(); corrupt JSON fallback; AC-001, AC-003, AC-014.
     covers: [config/settings.json, tchiko/config_manager.py]
-    last_updated: "2026-12-18 15:00:00 +04"
+    last_updated: "2026-12-18 15:22:00 +04"
   - file: slices/S03-self-test-stages.md
     title: "S03: Maintainer self-test"
     summary: Green main.py --self-test under supervised config; AC-002.

@@ -73,6 +73,7 @@ class TestSecurityAndConfigValidation(unittest.TestCase):
         self.assertFalse(reloaded.is_all_permissions_approved())
         self.assertEqual(reloaded.data["permissions"]["tool_execution_policy"], "request-review")
         self.assertTrue(reloaded.data["permissions"]["terminal_sandbox"])
+        self.assertNotIn("*", reloaded.data["permissions"].get("command_allowlist", []))
 
     def test_schema_validation_catches_invalid_values(self) -> None:
         self.assertEqual(self.config.validate_config(), [])

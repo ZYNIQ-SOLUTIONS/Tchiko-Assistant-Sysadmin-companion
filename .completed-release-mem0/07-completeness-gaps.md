@@ -13,7 +13,7 @@
 
 | Gap | Evidence | Impact | Open question |
 | :-- | :------- | :----- | :------------ |
-| Permissive tracked `settings.json` | `config/settings.json`: `approve_all_system_permissions: true`, `command_allowlist: ["*"]`, `workspace_dir` points at a developer home path | Fresh clones inherit unsafe RBAC; contradicts Docker supervised seeding (`docker/entrypoint.sh`) | Ship supervised template in git and document migration for existing users? |
+| Permissive tracked `settings.json` | **Resolved in S02** — git template is supervised; local overrides may still be permissive on developer machines | — | Existing users keep merged settings until they reset or edit permissions in Settings |
 | Modified local config not reconciled | Git dirty: `config/settings.json`, `experiences/index.json` | Release verify may not match contributor machines | Reset tracked config to safe defaults before tag? |
 | Optional SDK not in default install | `pyproject.toml` `dependencies = []`; `google-antigravity` only in `[sdk]`; absent from `requirements.txt` | Tier 4 Antigravity silently disabled when `HAS_ANTIGRAVITY_SDK` false (`agent_engine.py:L73-78`) | Make SDK optional with clear UI status only, or bundle in requirements? |
 

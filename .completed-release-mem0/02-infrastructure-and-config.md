@@ -1,6 +1,6 @@
 # Infrastructure, Containers & Configuration
 
-- **Last Updated**: 2026-12-18 14:52:00 +04
+- **Last Updated**: 2026-12-18 15:20:00 +04
 
 ## Purpose & Scope
 
@@ -46,7 +46,7 @@ Containers, Compose, CI/CD workflows, systemd desktop unit, static site publishi
 
 | Path | Notes |
 | :--- | :---- |
-| `config/settings.json` | Tracked defaults; runtime copy often gitignored behaviors for secrets |
+| `config/settings.json` | Tracked **supervised** RBAC template (`slices/S02-supervised-config-template.md`); no wildcard allowlist or tunnel secrets in git |
 | `config/agent_memory.json`, `chat_sessions.db`, `audit_log.jsonl`, `rc_pair.json` | **gitignored** (`.gitignore`) |
 | Docker volumes | `tchiko-config`, `tchiko-experiences`, `tchiko-tls` (`compose.yaml`) |
 | TLS material | `~/.config/tchiko/rc-cert.pem`, `rc-key.pem` (container: `/home/tchiko/.config/tchiko`) |
@@ -58,5 +58,5 @@ Containers, Compose, CI/CD workflows, systemd desktop unit, static site publishi
 
 ## Known Fragile Areas
 
-- Docker entrypoint forces supervised mode unless `TCHIKO_PERMISSIONS=autonomous` (`docker/entrypoint.sh:L33-49`); tracked `config/settings.json` currently has permissive desktop defaults (see `07-completeness-gaps.md`).
+- Docker entrypoint and tracked `config/settings.json` both seed supervised RBAC unless the operator opts into `TCHIKO_PERMISSIONS=autonomous` or enables master permissions in Settings.
 - Optional Antigravity SDK not installed by `requirements.txt`; requires `pip install .[sdk]` or manual install for Tier 4.

@@ -1,4 +1,4 @@
-Last Updated: 2026-12-18 15:15:13 +04
+Last Updated: 2026-12-18 15:19:34 +04
 
 # Release To-Do
 
@@ -6,7 +6,6 @@ Last Updated: 2026-12-18 15:15:13 +04
 
 ## Open / To Do
 
-- [ ] [High] S02 — Supervised RBAC config template (`slices/S02-supervised-config-template.md`)
 - [ ] [High] S03 — Maintainer self-test (`slices/S03-self-test-stages.md`)
 - [ ] [Medium] S04 — Desktop GTK/Xvfb smoke (`slices/S04-desktop-gtk-smoke.md`)
 - [ ] [High] S05 — RC health & security headers (`slices/S05-rc-health-security.md`)
@@ -29,6 +28,7 @@ Last Updated: 2026-12-18 15:15:13 +04
 ## Done
 
 - [x] S01 — Walking skeleton & unit gate — evidence: `scripts/e2e_verify.sh`, 151 tests OK (1 skip); AR pass 1: parallel barrier test, ruff fail-closed, compileall benchmarks
+- [x] S02 — Supervised RBAC config template — evidence: `config/settings.json`, `supervised_permissions_template()`, `--validate-config` OK, stabilization/security tests
 - [x] Phase-1 discovery docs 01–07 + index — evidence: `.completed-release-mem0/`
 - [x] Phase-2 interview.md with accepted defaults
 - [x] Phase-4 plan.md + slices S01–S13 — evidence: `plan.md`, `slices/`

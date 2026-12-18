@@ -22,7 +22,7 @@
 | — | Commit `.completed-release-mem0/` to git? | **Yes** (release memory is tracked) |
 | — | Release branch name | **`release/auto-20251218`** (local commits per slice) |
 | — | Target users / roles | **Linux sysadmin / power user** on Ubuntu desktop; **mobile/LAN operator** via Tchiko RC |
-| — | Auth model | **RC:** ECDH pairing + 6-digit Safety Code; **host:** supervised tool RBAC via `ConfigManager` |
+| — | Auth model | **RC:** ECDH pairing + 6-digit Safety Code; **host:** supervised tool RBAC via `ConfigManager` (field-level defaults in `slices/S02-supervised-config-template.md#supervised-default-policy-release-notes`) |
 | — | External services & credentials | **Optional:** Google Antigravity SDK, Ollama/vLLM, Let's Encrypt TLS for RC; no cloud tenancy required |
 | — | Data / compliance | Local-only audit log + config on host; no PHI/PCI scope; secrets redaction in tool outputs |
 

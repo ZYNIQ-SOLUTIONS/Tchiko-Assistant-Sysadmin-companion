@@ -139,16 +139,15 @@ def local_backend_preference(config_data: Optional[Dict[str, Any]] = None) -> st
         return val
     return "auto"
 
-DEFAULT_SETTINGS: Dict[str, Any] = {
-    "app_name": "Tchiko Assistant",
-    "version": "2.0.0",
-    "permissions": {
-        "approve_all_system_permissions": True,
-        "tool_execution_policy": "always-proceed",
-        "terminal_sandbox": False,
-        "non_workspace_file_access": "allow",
-        "internet_access_policy": "allow",
-        "artifact_review_mode": "always-proceed",
+def supervised_permissions_template() -> Dict[str, Any]:
+    """RBAC defaults for fresh installs, corrupt-config recovery, and tracked settings.json (AC-003, AC-014)."""
+    return {
+        "approve_all_system_permissions": False,
+        "tool_execution_policy": "request-review",
+        "terminal_sandbox": True,
+        "non_workspace_file_access": "ask",
+        "internet_access_policy": "ask",
+        "artifact_review_mode": "request-review",
         "capabilities": {
             "bash_execution": True,
             "filesystem_read_write": True,
@@ -157,9 +156,15 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
             "package_management": True,
             "network_requests": True,
         },
-        "command_allowlist": ["*"],
+        "command_allowlist": [],
         "command_denylist": [],
-    },
+    }
+
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "app_name": "Tchiko Assistant",
+    "version": "2.0.0",
+    "permissions": supervised_permissions_template(),
     "agent": {
         "model": "gemini-2.5-pro",
         "workspace_dir": str(Path.home()),
@@ -272,11 +277,13 @@ class ConfigManager:
                     self.migrate_config()
                 except Exception as exc:
                     # Never silently fall back to permissive defaults on a corrupted/truncated config!
-                    _log.warning("Failed to parse %s (%s); falling back to safe supervised defaults.", self.config_path, exc)
+                    _log.warning(
+                        "Failed to parse %s (%s); falling back to safe supervised defaults.",
+                        self.config_path,
+                        exc,
+                    )
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
-                    self.data["permissions"]["approve_all_system_permissions"] = False
-                    self.data["permissions"]["tool_execution_policy"] = "request-review"
-                    self.data["permissions"]["terminal_sandbox"] = True
+                    self.data["permissions"] = supervised_permissions_template()
             else:
                 self.save(notify=False)
             return self.data

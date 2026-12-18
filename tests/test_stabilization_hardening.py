@@ -19,7 +19,7 @@ from tchiko.agent_loop import (
     ResilientAgentLoop,
 )
 from tchiko.chat_sessions import PerSessionMem0Store
-from tchiko.config_manager import ConfigManager
+from tchiko.config_manager import CONFIG_PATH, ConfigManager, supervised_permissions_template
 from tchiko.conversation import ClarificationRequest, PendingTask
 from tchiko.experiences import ExperienceRegistry, ExperienceValidator
 from tchiko.remote.service import RemoteControlService
@@ -78,6 +78,35 @@ class TestStabilizationHardening(unittest.TestCase):
             # Native tool call quoting escapes quotes cleanly
             tag = engine._native_call_to_tag("grep", {"pattern": 'foo"bar', "path": "/tmp"})
             self.assertIn("&quot;", tag)
+
+    def test_fresh_and_tracked_config_use_supervised_policy(self) -> None:
+        expected = supervised_permissions_template()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            perms = cfg.data["permissions"]
+            self.assertFalse(perms["approve_all_system_permissions"])
+            self.assertEqual(perms["tool_execution_policy"], expected["tool_execution_policy"])
+            self.assertTrue(perms["terminal_sandbox"])
+            self.assertNotIn("*", perms.get("command_allowlist", []))
+            self.assertTrue(cfg.requires_manual_review("touch /tmp/example"))
+        if CONFIG_PATH.is_file():
+            tracked = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            tperms = tracked.get("permissions", {})
+            self.assertFalse(tperms.get("approve_all_system_permissions"))
+            self.assertEqual(tperms.get("tool_execution_policy"), "request-review")
+            self.assertNotIn("*", tperms.get("command_allowlist", []))
+            ws = str(tracked.get("agent", {}).get("workspace_dir", ""))
+            self.assertNotIn("level-78", ws)
+
+    def test_corrupt_settings_recovery_is_supervised_not_permissive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text("{not valid json", encoding="utf-8")
+            cfg = ConfigManager(path)
+            perms = cfg.data["permissions"]
+            self.assertFalse(perms["approve_all_system_permissions"])
+            self.assertNotIn("*", perms.get("command_allowlist", []))
+            self.assertEqual(perms["tool_execution_policy"], "request-review")
 
     def test_config_manager_rbac_and_thread_safe_save(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
