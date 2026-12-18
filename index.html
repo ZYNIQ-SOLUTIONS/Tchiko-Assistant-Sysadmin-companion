@@ -2514,7 +2514,8 @@ python3 main.py --remote     <span class="t-muted"># Headless HTTPS/WSS server</
           boop.stopWaiting?.();
           boop.play('success');
           lastCopyText = val;
-          bubbleText.innerHTML = `<b>Completed (SAFE_READONLY):</b> Executed <code>${val.replace(/</g, '&lt;')}</code> on host.`;
+          const esc = val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+          bubbleText.innerHTML = `<b>Completed (SAFE_READONLY):</b> Executed <code>${esc}</code> on host.`;
         }, 600);
       }
     };
@@ -2554,23 +2555,27 @@ python3 main.py --remote     <span class="t-muted"># Headless HTTPS/WSS server</
     };
 
     window.copyBubble = function () {
-      navigator.clipboard.writeText(lastCopyText);
       const btn = document.getElementById('copy-btn');
-      btn.textContent = 'Copied';
-      setTimeout(() => (btn.textContent = 'Copy'), 1400);
+      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+      navigator.clipboard.writeText(lastCopyText).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => (btn.textContent = 'Copy'), 1400);
+      }).catch(() => {});
     };
 
     window.copyCli = function (btn) {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
       navigator.clipboard.writeText(
         `sudo apt update && sudo apt install -y python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 xclip\n` +
         `git clone https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion.git\n` +
         `cd Tchiko-Assistant-Sysadmin-companion\n` +
         `make self-test && make test\n` +
         `./run_tchiko.sh`
-      );
-      const orig = btn.textContent;
-      btn.textContent = 'Copied';
-      setTimeout(() => (btn.textContent = orig), 1500);
+      ).then(() => {
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => (btn.textContent = orig), 1500);
+      }).catch(() => {});
     };
 
     const TIER_OUTPUTS = {

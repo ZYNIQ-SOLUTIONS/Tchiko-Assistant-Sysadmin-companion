@@ -2,11 +2,17 @@
 // Strips hidden model tags (<think>, <output>), builds code cards with language label + Copy,
 // and renders prose headings, lists, blockquotes, tables, inline code, bold, italic, and safe links.
 
-const HIDDEN_BLOCKS = /<(?:think|output|channel\|)>[\s\S]*?(?:<\/(?:think|output)>|$)/gi;
+const HIDDEN_BLOCKS = /<(?:think|output)>[\s\S]*?(?:<\/(?:think|output)>|$)/gi;
 const FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g;
 
 export function stripHiddenBlocks(text) {
-  return String(text || '').replace(HIDDEN_BLOCKS, '');
+  let s = String(text || '');
+  const idx = s.indexOf('<channel|>');
+  if (idx !== -1) {
+    const after = s.slice(idx + '<channel|>'.length);
+    s = after.trim() ? after : s.replace('<channel|>', '');
+  }
+  return s.replace(HIDDEN_BLOCKS, '');
 }
 
 export function splitMarkdownBlocks(text) {

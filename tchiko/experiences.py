@@ -287,16 +287,26 @@ class ExperienceValidator:
             tier, _ = ConfigManager.classify_command(cmd_str)
             _bump_risk(tier)
 
+        subproc_module_aliases = {"subprocess", "os"}
+        subproc_direct_funcs: set[str] = set()
+        _subproc_fn_names = {"run", "Popen", "check_output", "check_call", "call", "system", "popen"}
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top_mod = alias.name.split(".")[0]
                     if top_mod in BANNED_MODULES:
                         errors.append(f"Disallowed module import `{top_mod}` detected.")
+                    if top_mod in ("subprocess", "os") and alias.asname:
+                        subproc_module_aliases.add(alias.asname)
             elif isinstance(node, ast.ImportFrom):
                 top_mod = (node.module or "").split(".")[0]
                 if top_mod in BANNED_MODULES:
                     errors.append(f"Disallowed module import `{top_mod}` detected.")
+                if top_mod in ("subprocess", "os"):
+                    for alias in node.names:
+                        if alias.name in _subproc_fn_names or alias.name == "*":
+                            subproc_direct_funcs.add(alias.asname or alias.name)
 
             if isinstance(node, ast.FunctionDef) and node.name == "run":
                 has_run_fn = True
@@ -330,9 +340,17 @@ class ExperienceValidator:
                     errors.append(f"Disallowed dynamic execution call `{fn_name}()` detected.")
 
                 # Check subprocess / os.system commands for risk classification
-                if fn_name in ("run", "Popen", "check_output", "check_call", "call", "system"):
-                    is_subproc = isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in ("subprocess", "os")
-                    if is_subproc and node.args:
+                if fn_name in _subproc_fn_names or (isinstance(node.func, ast.Name) and node.func.id in subproc_direct_funcs):
+                    is_subproc_attr = (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in subproc_module_aliases
+                    )
+                    is_subproc_direct = (
+                        isinstance(node.func, ast.Name)
+                        and (node.func.id in subproc_direct_funcs or ("*" in subproc_direct_funcs and node.func.id in _subproc_fn_names))
+                    )
+                    if (is_subproc_attr or is_subproc_direct) and node.args:
                         cmd_str = ExperienceValidator._extract_cmd_literal(node.args[0])
                         if cmd_str:
                             _inspect_cmd_string(cmd_str)
@@ -441,6 +459,12 @@ class ExperienceRegistry:
     def subscribe(self, callback: Callable[[str, Optional[Experience]], None]) -> None:
         if callback not in self._listeners:
             self._listeners.append(callback)
+
+    def unsubscribe(self, callback: Callable[[str, Optional[Experience]], None]) -> None:
+        try:
+            self._listeners.remove(callback)
+        except ValueError:
+            pass
 
     def _notify(self, event: str, exp: Optional[Experience] = None) -> None:
         for cb in list(self._listeners):
@@ -688,6 +712,10 @@ class ExperienceRegistry:
         src = exp_dir / "versions" / f"v{prev_v}.py"
         dst = exp_dir / "tool.py"
         shutil.copy2(src, dst)
+        try:
+            src.unlink()
+        except OSError:
+            pass
         exp.version = prev_v
         exp.updated_at = time.time()
         exp.evolution_notes.append({"version": prev_v, "ts": exp.updated_at, "note": f"Rolled back to v{prev_v}"})
@@ -1071,7 +1099,7 @@ def run(params: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="{title}")
+    parser = argparse.ArgumentParser(description={json.dumps(title)})
     parser.add_argument("--params", default="{{}}", help="JSON parameters")
     parser.add_argument("--dry-run", action="store_true", help="Validate without mutating host")
     parser.add_argument("--self-test", action="store_true", help="Run built-in smoke check")
@@ -1119,7 +1147,7 @@ if __name__ == "__main__":
         cum_runs = 0
         cum_ok = 0
 
-        for ts, kind, ok in all_events[-24:]:
+        for ts, kind, ok in all_events:
             if kind == "learned":
                 cum_learned += 1
             else:
@@ -1135,6 +1163,7 @@ if __name__ == "__main__":
                 "runs": cum_runs,
                 "success_rate": rate,
             })
+        curve_points = curve_points[-24:]
 
         # Ensure at least 2 points so charts render gracefully even before runs accumulate
         if len(curve_points) == 1:

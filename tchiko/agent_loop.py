@@ -41,19 +41,20 @@ class FailureClass:
 KNOWN_TOOL_TAGS = frozenset({
     "bash", "view_file", "grep", "patch_file", "write_file",
     "containers", "systemd", "network_audit", "disk", "gpu",
-    "tls", "git", "experience", "ask_user", "search", "replace", "option",
+    "tls", "git", "k8s", "logs", "pkg", "screen", "desktop",
+    "experience", "ask_user", "search", "replace", "option",
 })
 
 READONLY_TOOLS = frozenset({
     "view_file", "grep", "containers", "systemd", "network_audit",
-    "disk", "gpu", "tls", "git",
+    "disk", "gpu", "tls", "git", "k8s", "screen",
 })
 
 MUTATING_TOOLS = frozenset({
-    "patch_file", "write_file", "bash", "experience",
+    "patch_file", "write_file", "bash", "experience", "logs", "pkg", "desktop",
 })
 
-_TX_ID_RE = re.compile(r"\[`(tx_[a-zA-Z0-9_-]+)`\]")
+_TX_ID_RE = re.compile(r"\[`(tx[-_][a-zA-Z0-9_-]+)`\]")
 
 
 @dataclass
@@ -408,7 +409,9 @@ class ResilientAgentLoop:
         cleaned = re.sub(
             r"(<bash>.*?</bash>|<view_file[^>]*/?>|<grep[^>]*/?>|<patch_file.*?</patch_file>|"
             r"<write_file.*?</write_file>|<containers[^>]*/?>|<systemd[^>]*/?>|<network_audit[^>]*/?>|"
-            r"<disk\s*/?>|<gpu\s*/?>|<tls[^>]*/?>|<git[^>]*/?>|<experience[^>]*/?>|<experience.*?</experience>)",
+            r"<disk\s*/?>|<gpu\s*/?>|<tls[^>]*/?>|<git[^>]*/?>|<k8s[^>]*/?>|<logs[^>]*/?>|"
+            r"<pkg[^>]*/?>|<screen[^>]*/?>|<desktop.*?</desktop>|<desktop[^>]*/?>|"
+            r"<experience.*?</experience>|<experience[^>]*/?>)",
             "",
             visible_text,
             flags=re.DOTALL | re.IGNORECASE,

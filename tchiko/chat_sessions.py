@@ -125,6 +125,9 @@ class PerSessionMem0Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init_db(self) -> None:
@@ -351,7 +354,10 @@ class PerSessionMem0Store:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT role, content, ts, tools_count, elapsed_sec FROM messages WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                    "SELECT role, content, ts, tools_count, elapsed_sec FROM ("
+                    "  SELECT id, role, content, ts, tools_count, elapsed_sec FROM messages"
+                    "  WHERE session_id = ? ORDER BY id DESC LIMIT ?"
+                    ") ORDER BY id ASC",
                     (session_id, int(limit)),
                 ).fetchall()
                 return [

@@ -129,8 +129,16 @@ def ensure_tls_cert(
     """
     env_cert = custom_cert or (Path(os.environ["TCHIKO_RC_TLS_CERT"]) if os.environ.get("TCHIKO_RC_TLS_CERT") else None)
     env_key = custom_key or (Path(os.environ["TCHIKO_RC_TLS_KEY"]) if os.environ.get("TCHIKO_RC_TLS_KEY") else None)
-    if env_cert and env_key and env_cert.exists() and env_key.exists():
-        return env_cert, env_key
+    if env_cert or env_key:
+        if env_cert and env_key and env_cert.exists() and env_key.exists():
+            return env_cert, env_key
+        import sys as _sys
+
+        print(
+            f"[Tchiko RC] Warning: custom TLS cert/key not found "
+            f"(cert={env_cert}, key={env_key}); falling back to self-signed certificate.",
+            file=_sys.stderr,
+        )
 
     cert_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -308,17 +316,25 @@ class WebSocketConnection:
                 await self.close(1002, "protocol error")
                 raise WebSocketClosed(1002, "protocol error")
 
-            if length == 126:
-                (length,) = struct.unpack(">H", await self._reader.readexactly(2))
-            elif length == 127:
-                (length,) = struct.unpack(">Q", await self._reader.readexactly(8))
+            if opcode >= 0x8 and (not fin or length > 125):
+                await self.close(1002, "invalid control frame")
+                raise WebSocketClosed(1002, "invalid control frame")
 
-            if length > MAX_WS_MESSAGE_BYTES or total + length > MAX_WS_MESSAGE_BYTES:
-                await self.close(1009, "message too large")
-                raise WebSocketClosed(1009, "message too large")
+            try:
+                if length == 126:
+                    (length,) = struct.unpack(">H", await self._reader.readexactly(2))
+                elif length == 127:
+                    (length,) = struct.unpack(">Q", await self._reader.readexactly(8))
 
-            mask = await self._reader.readexactly(4)
-            payload = bytearray(await self._reader.readexactly(length)) if length else bytearray()
+                if length > MAX_WS_MESSAGE_BYTES or total + length > MAX_WS_MESSAGE_BYTES:
+                    await self.close(1009, "message too large")
+                    raise WebSocketClosed(1009, "message too large")
+
+                mask = await self._reader.readexactly(4)
+                payload = bytearray(await self._reader.readexactly(length)) if length else bytearray()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+                self._closed = True
+                raise WebSocketClosed(1006, "connection lost") from exc
             for i in range(length):
                 payload[i] ^= mask[i & 3]
             data = bytes(payload)
@@ -497,6 +513,10 @@ class RemoteHttpWsServer:
                 if not ws_key:
                     await self._send_http(writer, 400, "Bad Request", b"Missing Sec-WebSocket-Key")
                     return
+                ws_ver = headers.get("sec-websocket-version", "13")
+                if ws_ver != "13":
+                    await self._send_http(writer, 426, "Upgrade Required", b"Unsupported Sec-WebSocket-Version")
+                    return
                 accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
                 resp = (
                     "HTTP/1.1 101 Switching Protocols\r\n"
@@ -542,7 +562,10 @@ class RemoteHttpWsServer:
         return parsed.netloc.lower() == host.lower()
 
     async def _serve_static(self, writer: asyncio.StreamWriter, req_path: str, head: bool = False) -> None:
-        rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
+        from urllib.parse import unquote
+
+        decoded = unquote(req_path)
+        rel = "index.html" if decoded in ("/", "") else decoded.lstrip("/")
         candidate = (self.static_dir / rel).resolve()
         try:
             candidate.relative_to(self.static_dir)

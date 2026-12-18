@@ -423,12 +423,14 @@ export class TchikoChannel {
   send(obj) {
     if (!this.connected || !this._channel) return Promise.reject(new Error('Not connected'));
     const payload = JSON.stringify(obj);
-    this._sendChain = this._sendChain.then(async () => {
-      if (!this.connected || !this._channel) return;
+    const next = this._sendChain.then(async () => {
+      if (!this.connected || !this._channel) throw new Error('Not connected');
       const frame = await this._channel.seal(payload);
       this._ws.send(frame);
     });
-    return this._sendChain;
+    // Prevent a single send error from permanently poisoning subsequent queued sends.
+    this._sendChain = next.catch(() => {});
+    return next;
   }
 
   disconnect() {

@@ -208,12 +208,15 @@ class TchikoPairWindow(Gtk.Window):
         logical = 250
         scale = max(1, self.get_scale_factor())
         svg_bytes = session.svg(size=logical * scale).encode("utf-8")
-        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-        loader.write(svg_bytes)
-        loader.close()
-        pixbuf = loader.get_pixbuf()
-        if pixbuf is not None:
-            ui.set_hidpi_pixbuf(self.sigil_image, pixbuf, logical)
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+            loader.write(svg_bytes)
+            loader.close()
+            pixbuf = loader.get_pixbuf()
+            if pixbuf is not None:
+                ui.set_hidpi_pixbuf(self.sigil_image, pixbuf, logical)
+        except Exception:
+            self.sigil_image.clear()
 
     def _render_url_qr(self, url: str) -> None:
         """Show `url` as a QR code (re-rendered only when the address changes)."""
@@ -231,12 +234,15 @@ class TchikoPairWindow(Gtk.Window):
         logical = modules * module_px
         scale = max(1, self.get_scale_factor())
         svg_bytes = qr.render_svg(matrix, module_px=module_px * scale).encode("utf-8")
-        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-        loader.write(svg_bytes)
-        loader.close()
-        pixbuf = loader.get_pixbuf()
-        if pixbuf is not None:
-            ui.set_hidpi_pixbuf(self.qr_image, pixbuf, logical)
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+            loader.write(svg_bytes)
+            loader.close()
+            pixbuf = loader.get_pixbuf()
+            if pixbuf is not None:
+                ui.set_hidpi_pixbuf(self.qr_image, pixbuf, logical)
+        except Exception:
+            self.qr_image.clear()
 
     def _on_tick(self) -> bool:
         if not self.get_visible():

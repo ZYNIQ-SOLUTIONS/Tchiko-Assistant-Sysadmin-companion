@@ -123,12 +123,12 @@ sequenceDiagram
 
     Desktop->>Sigil: Generate 24B codeword (16B payload + CRC-16 + 6B RS GF(256)), 120s TTL
     Browser->>Sigil: Scan camera / drop image / #pair= fragment -> Berlekamp-Massey decode
-    Browser->>Desktop: WSS /ws client_hello (ephemeral ECDH P-256 pub, mode=pair|resume)
-    Desktop->>Browser: server_hello (ephemeral ECDH P-256 pub, salt, HMAC transcript proof)
+    Desktop->>Browser: hello (ephemeral ECDH P-256 server_pub, server_nonce, host)
     Note over Desktop,Browser: Both sides derive directional AES-256-GCM keys via HKDF-SHA256<br/>and compute matching 6-digit Safety Code
-    Browser->>Desktop: client_auth (HMAC proof over transcript + pairing secret / resume_secret)
-    Desktop-->>Browser: auth_ok (issues device_id + resume_secret -> config/rc_pair.json 0600)
-    Note over Desktop,Browser: Encrypted bidirectional frames with monotonic 64-bit counters
+    Browser->>Desktop: auth (mode=pair|resume, client_pub, client_nonce, HMAC client_proof)
+    Desktop->>Browser: auth_ok (HMAC server_proof, safety_code, host)
+    Desktop-->>Browser: [AES-256-GCM] paired (device_id + resume_secret -> config/rc_pair.json 0600) + state_sync
+    Note over Desktop,Browser: Encrypted bidirectional binary frames with monotonic 64-bit counters
 ```
 
 ### 6.1. Optical Tchiko Sigil (`tchiko/remote/sigil.py`, `rc/js/sigil.js`)
@@ -193,7 +193,7 @@ Both **Desktop GTK3** (`ExperiencesView` + `LearningCurveChart` via PyCairo) and
 
 ---
 
-## 7. Live Voice (`tchiko/voice_engine.py`) & Screen Vision (`analyze_screen`)
+## 9. Live Voice (`tchiko/voice_engine.py`) & Screen Vision (`analyze_screen`)
 
 - **Hands-Free Local Voice Pipeline**: Streams 16 kHz mono PCM from PipeWire (`pw-record`, with `arecord` fallback) through an adaptive RMS Voice Activity Detector (VAD) with a 400 ms pre-speech ring buffer, optional `"Hey Tchiko"` wake-word gating (with a 15-second conversational follow-up window), and instant barge-in interruption.
 - **Ollama `lfm3-audio:2b` STT & TTS**: Utterances are transcribed via `POST /v1/audio/transcriptions` and spoken replies (warm start acknowledgements, rate-limited live action narration briefs, and completion wrap-ups) are synthesized via `POST /v1/audio/speech` across 40 voices in 20 languages, played via `pw-play` / `aplay`.

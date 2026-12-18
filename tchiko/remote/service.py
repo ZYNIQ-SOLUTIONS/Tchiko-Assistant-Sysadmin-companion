@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from ..agent_engine import TchikoAgentEngine
-from ..config_manager import ConfigManager, PROJECT_ROOT
+from ..config_manager import (
+    ConfigManager,
+    PROJECT_ROOT,
+    VALID_ACCESS_POLICIES,
+    VALID_TOOL_POLICIES,
+)
+from ..svg_ghost_renderer import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
 from . import PROTOCOL_VERSION
 from .crypto import (
@@ -166,6 +172,16 @@ class RemoteControlService:
 
     def stop(self) -> None:
         """Cleanly shut down active connection, tasks, and the asyncio loop."""
+        try:
+            self.config.unsubscribe(self._on_config_changed)
+        except Exception:
+            pass
+        try:
+            if hasattr(self.engine.experiences, "unsubscribe"):
+                self.engine.experiences.unsubscribe(self._on_experiences_changed)
+        except Exception:
+            pass
+        self._cancel_pending_approvals()
         loop = self._loop
         if loop is not None and loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop)
@@ -477,10 +493,25 @@ class RemoteControlService:
         except WebSocketClosed:
             pass
         finally:
+            was_active = False
             with self._lock:
                 if self._active is client:
                     self._active = None
+                    was_active = True
+            if was_active:
+                self._cancel_pending_approvals()
+                self._busy = False
             self._emit_status()
+
+    def _cancel_pending_approvals(self) -> None:
+        """Deny and clear any orphaned approval requests so worker threads never hang."""
+        pending = list(self._pending_approvals.items())
+        self._pending_approvals.clear()
+        for _req_id, (_cmd, _approve_cb, deny_cb) in pending:
+            try:
+                threading.Thread(target=deny_cb, daemon=True).start()
+            except Exception:
+                pass
 
     async def _authenticate(self, ws: WebSocketConnection, peer_ip: str) -> Optional[ActiveClient]:
         server_kp = EcdhKeyPair()
@@ -529,6 +560,19 @@ class RemoteControlService:
 
         new_pair_record: Optional[Dict[str, Any]] = None
         if mode == "pair":
+            if self._is_pairing_rate_limited(peer_ip):
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "auth_error",
+                            "code": "rate_limited",
+                            "message": "Too many pairing attempts. Please wait a minute and try again.",
+                        }
+                    )
+                )
+                await ws.close(4029, "Too many pairing attempts")
+                return None
+            self._record_pairing_attempt(peer_ip)
             try:
                 session_bytes = b64u_decode(auth.get("session_id", ""))
             except CryptoError:
@@ -589,6 +633,7 @@ class RemoteControlService:
                 new_pair_record = {
                     "device_id": device_id,
                     "device_name": device_name,
+                    "device_fingerprint": self.compute_device_fingerprint(device_name, client_pub.hex()),
                     "resume_secret": b64u_encode(resume_secret_bytes),
                     "paired_at": time.time(),
                     "last_seen": time.time(),
@@ -786,7 +831,8 @@ class RemoteControlService:
             return
 
         if mtype == "trigger_mood":
-            mood = str(msg.get("mood") or "idle")
+            raw_mood = str(msg.get("mood") or "idle").strip().lower()
+            mood = raw_mood if raw_mood in EMOTION_LIST else "idle"
             self._agent_mood = mood
             if self._on_remote_mood is not None:
                 try:
@@ -1034,14 +1080,19 @@ class RemoteControlService:
     def _apply_config_patch(self, patch: Dict[str, Any]) -> None:
         if "approve_all_system_permissions" in patch:
             self.config.set_all_permissions(bool(patch["approve_all_system_permissions"]))
-            return
+            if len(patch) == 1:
+                return
 
         perms = self.config.data.setdefault("permissions", {})
         if isinstance(patch.get("permissions"), dict):
             p = patch["permissions"]
-            for key in ("tool_execution_policy", "non_workspace_file_access", "internet_access_policy"):
-                if key in p and isinstance(p[key], str):
-                    perms[key] = p[key]
+            pol = p.get("tool_execution_policy")
+            if isinstance(pol, str) and pol in VALID_TOOL_POLICIES:
+                perms["tool_execution_policy"] = pol
+            for key in ("non_workspace_file_access", "internet_access_policy"):
+                val = p.get(key)
+                if isinstance(val, str) and val in VALID_ACCESS_POLICIES:
+                    perms[key] = val
             if "terminal_sandbox" in p:
                 perms["terminal_sandbox"] = bool(p["terminal_sandbox"])
             if isinstance(p.get("capabilities"), dict):
@@ -1061,12 +1112,15 @@ class RemoteControlService:
                 bool(caps_now)
                 and all(caps_now.values())
                 and perms.get("tool_execution_policy") == "always-proceed"
+                and perms.get("non_workspace_file_access", "allow") == "allow"
+                and perms.get("internet_access_policy", "allow") == "allow"
+                and not bool(perms.get("terminal_sandbox", False))
             )
 
         if isinstance(patch.get("agent"), dict):
             model = patch["agent"].get("model")
-            if isinstance(model, str) and model:
-                self.config.data.setdefault("agent", {})["model"] = model
+            if isinstance(model, str) and model.strip():
+                self.config.data.setdefault("agent", {})["model"] = model.strip()
 
         if isinstance(patch.get("learning"), dict):
             lp = patch["learning"]
@@ -1086,9 +1140,15 @@ class RemoteControlService:
             if gp.get("theme") in ("phantom_cyan", "astral_violet", "emerald_matrix", "solar_gold"):
                 gw["theme"] = gp["theme"]
             if "size" in gp:
-                gw["size"] = max(90, min(220, int(gp["size"])))
+                try:
+                    gw["size"] = max(90, min(220, int(gp["size"])))
+                except (ValueError, TypeError):
+                    pass
             if "opacity" in gp:
-                gw["opacity"] = round(max(0.4, min(1.0, float(gp["opacity"]))), 2)
+                try:
+                    gw["opacity"] = round(max(0.4, min(1.0, float(gp["opacity"]))), 2)
+                except (ValueError, TypeError):
+                    pass
             if "always_on_top" in gp:
                 gw["always_on_top"] = bool(gp["always_on_top"])
             if "show_speech_bubble" in gp:

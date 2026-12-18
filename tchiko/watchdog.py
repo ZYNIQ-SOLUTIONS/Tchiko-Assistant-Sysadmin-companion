@@ -211,11 +211,16 @@ class SystemWatchdog:
         """Signal all watchdog threads and any journalctl subprocess to exit."""
         self._stop_event.set()
         proc = self._journal_proc
+        self._journal_proc = None
         if proc is not None:
             try:
                 proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def _loop(self) -> None:
         if self._stop_event.wait(12.0):

@@ -101,23 +101,42 @@ SHIFT_CHAR_MAP: Dict[str, str] = {
 }
 
 
+_CACHED_SCREEN_SIZE: Optional[Tuple[int, int]] = None
+
+
 def get_screen_size() -> Tuple[int, int]:
-    """Return primary desktop (width, height) in logical pixels."""
-    try:
-        import gi
+    """Return primary desktop (width, height) in logical pixels (thread-safe)."""
+    global _CACHED_SCREEN_SIZE
+    if threading.current_thread() is threading.main_thread():
+        try:
+            import gi
 
-        gi.require_version("Gdk", "3.0")
-        from gi.repository import Gdk
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gdk
 
-        display = Gdk.Display.get_default()
-        if display is not None:
-            mon = display.get_primary_monitor() or display.get_monitor(0)
-            if mon is not None:
-                geo = mon.get_geometry()
-                if geo.width > 200 and geo.height > 200:
-                    return int(geo.width), int(geo.height)
-    except Exception:
-        pass
+            display = Gdk.Display.get_default()
+            if display is not None:
+                mon = display.get_primary_monitor() or display.get_monitor(0)
+                if mon is not None:
+                    geo = mon.get_geometry()
+                    if geo.width > 200 and geo.height > 200:
+                        _CACHED_SCREEN_SIZE = (int(geo.width), int(geo.height))
+                        return _CACHED_SCREEN_SIZE
+        except Exception:
+            pass
+    if _CACHED_SCREEN_SIZE is not None:
+        return _CACHED_SCREEN_SIZE
+    if shutil.which("xrandr"):
+        try:
+            out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+            m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 200 and h > 200:
+                    _CACHED_SCREEN_SIZE = (w, h)
+                    return _CACHED_SCREEN_SIZE
+        except Exception:
+            pass
     return 1920, 1080
 
 
@@ -640,9 +659,24 @@ class DesktopInputController:
                 elif kind == "right_click":
                     subprocess.run(["xdotool", "click", "3"], check=False, timeout=5)
                 return f"{kind} at ({px}, {py})"
+            if kind == "drag":
+                nx2 = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
+                ny2 = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+                px2, py2 = int(nx2 * sw), int(ny2 * sh)
+                subprocess.run(
+                    ["xdotool", "mousemove", str(px), str(py), "mousedown", "1", "mousemove", str(px2), str(py2), "mouseup", "1"],
+                    check=False,
+                    timeout=5,
+                )
+                return f"Dragged to ({px2}, {py2})"
             if kind == "type":
                 txt = str(act.get("text") or "")
+                if has_xy:
+                    subprocess.run(["xdotool", "mousemove", str(px), str(py), "click", "1"], check=False, timeout=5)
+                    time.sleep(0.05)
                 subprocess.run(["xdotool", "type", "--delay", "14", "--", txt], check=False, timeout=15)
+                if act.get("press_enter"):
+                    subprocess.run(["xdotool", "key", "Return"], check=False, timeout=5)
                 return f"Typed {len(txt)} chars"
             if kind in ("key", "hotkey"):
                 raw_keys = act.get("keys") or act.get("text") or []
@@ -651,9 +685,44 @@ class DesktopInputController:
                 return f"Pressed {combo}"
             if kind == "scroll":
                 amt = int(act.get("scroll_y", -4) or -4)
+                if has_xy:
+                    subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=5)
                 btn = "4" if amt > 0 else "5"
                 subprocess.run(["xdotool", "click", "--repeat", str(min(10, abs(amt))), btn], check=False, timeout=5)
                 return f"Scrolled {amt:+d}"
+            if kind == "wait":
+                secs = max(0.15, min(4.0, float(act.get("seconds", 0.5) or 0.5)))
+                time.sleep(secs)
+                return f"Waited {secs:.1f}s"
+
+        if self.backend == "ydotool":
+            if kind in ("move", "click", "double_click", "right_click"):
+                subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
+                if kind == "click":
+                    subprocess.run(["ydotool", "click", "0xC0"], check=False, timeout=5)
+                elif kind == "double_click":
+                    subprocess.run(["ydotool", "click", "--repeat", "2", "0xC0"], check=False, timeout=5)
+                elif kind == "right_click":
+                    subprocess.run(["ydotool", "click", "0xC1"], check=False, timeout=5)
+                return f"{kind} at ({px}, {py})"
+            if kind == "type":
+                txt = str(act.get("text") or "")
+                if has_xy:
+                    subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
+                    subprocess.run(["ydotool", "click", "0xC0"], check=False, timeout=5)
+                    time.sleep(0.05)
+                subprocess.run(["ydotool", "type", "--", txt], check=False, timeout=15)
+                if act.get("press_enter"):
+                    subprocess.run(["ydotool", "key", "28:1", "28:0"], check=False, timeout=5)
+                return f"Typed {len(txt)} chars"
+            if kind == "scroll":
+                amt = int(act.get("scroll_y", -4) or -4)
+                subprocess.run(["ydotool", "mousemove", "--wheel", "--", "0", str(amt)], check=False, timeout=5)
+                return f"Scrolled {amt:+d}"
+            if kind == "wait":
+                secs = max(0.15, min(4.0, float(act.get("seconds", 0.5) or 0.5)))
+                time.sleep(secs)
+                return f"Waited {secs:.1f}s"
         return f"Skipped ({kind})"
 
 
@@ -765,8 +834,14 @@ def capture_wayland_portal_png(timeout_sec: float = 5.0) -> Optional[bytes]:
             deadline = time.monotonic() + timeout_sec
             ctx = GLib.MainContext.default()
             while not done.is_set() and time.monotonic() < deadline:
-                ctx.iteration(False)
-                time.sleep(0.02)
+                if ctx.acquire():
+                    try:
+                        ctx.iteration(False)
+                    finally:
+                        ctx.release()
+                    time.sleep(0.02)
+                else:
+                    done.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
         finally:
             bus.signal_unsubscribe(sub_id)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,7 +79,7 @@ class TestRemoteSigil(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             r1 = subprocess.run(
-                ["/usr/bin/python3", str(PROJECT_ROOT / "tests" / "rc" / "render_sigils.py"), str(out_dir)],
+                [sys.executable, str(PROJECT_ROOT / "tests" / "rc" / "render_sigils.py"), str(out_dir)],
                 capture_output=True,
                 text=True,
                 check=False,

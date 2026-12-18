@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import html
 import os
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -122,6 +123,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self._bubble_listener: Optional[Callable[[str], None]] = None
         self._approve_cb: Optional[Callable[[], None]] = None
         self._deny_cb: Optional[Callable[[], None]] = None
+        self._approval_queue: List[Tuple[str, Callable[[], None], Callable[[], None]]] = []
 
         # Active concurrent reply tasks (supports multiple parallel jobs at once).
         self._task_seq = 0
@@ -828,6 +830,9 @@ class TchikoAssistantWindow(Gtk.Window):
         )
 
     def _on_config_changed(self, _data: Dict[str, Any]) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            GLib.idle_add(self._on_config_changed, _data)
+            return
         all_ok = self.config.is_all_permissions_approved()
         ctx = self.perm_pill.get_style_context()
         ctx.remove_class("ok")
@@ -1280,6 +1285,15 @@ class TchikoAssistantWindow(Gtk.Window):
     def _prompt_inline_approval(
         self, cmd: str, approve_cb: Callable[[], None], deny_cb: Callable[[], None]
     ) -> bool:
+        if self._approve_cb is not None or self._deny_cb is not None:
+            self._approval_queue.append((cmd, approve_cb, deny_cb))
+            return False
+        self._show_approval_entry(cmd, approve_cb, deny_cb)
+        return False
+
+    def _show_approval_entry(
+        self, cmd: str, approve_cb: Callable[[], None], deny_cb: Callable[[], None]
+    ) -> None:
         self._approve_cb = approve_cb
         self._deny_cb = deny_cb
         self.approval_cmd_lbl.set_text(cmd)
@@ -1288,7 +1302,6 @@ class TchikoAssistantWindow(Gtk.Window):
         self.approval_bar.set_no_show_all(False)
         self.approval_bar.show_all()
         self.approval_bar.set_no_show_all(True)
-        return False
 
     def _resolve_approval(self, approved: bool) -> None:
         self.approval_bar.hide()
@@ -1297,6 +1310,9 @@ class TchikoAssistantWindow(Gtk.Window):
         self._deny_cb = None
         if cb:
             cb()
+        if self._approval_queue:
+            next_cmd, next_approve, next_deny = self._approval_queue.pop(0)
+            self._show_approval_entry(next_cmd, next_approve, next_deny)
 
     def _on_approve_clicked(self, *_args: Any) -> None:
         self._resolve_approval(True)

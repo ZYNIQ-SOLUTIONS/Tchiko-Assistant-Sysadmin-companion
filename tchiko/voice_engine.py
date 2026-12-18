@@ -256,8 +256,10 @@ class TchikoVoiceEngine:
 
         self._active = True
         self._stop_event.clear()
-        self.config.data.setdefault("voice", {})["enabled"] = True
-        self.config.save(notify=True)
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if not bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = True
+            self.config.save(notify=True)
 
         self._listen_thread = threading.Thread(
             target=self._listen_loop, daemon=True, name="tchiko-live-voice"
@@ -274,8 +276,10 @@ class TchikoVoiceEngine:
         self._terminate_recorder()
         self.stop_speaking()
         if was_active:
-            self.config.data.setdefault("voice", {})["enabled"] = False
-            self.config.save(notify=True)
+            voice_cfg = self.config.data.setdefault("voice", {})
+            if bool(voice_cfg.get("enabled", False)):
+                voice_cfg["enabled"] = False
+                self.config.save(notify=True)
         self._emit_state("off", "Voice off")
 
     def toggle_live(self) -> bool:
@@ -353,7 +357,13 @@ class TchikoVoiceEngine:
         try:
             while not self._stop_event.is_set() and self._active:
                 chunk = proc.stdout.read(self.CHUNK_BYTES)
-                if not chunk or len(chunk) < self.CHUNK_BYTES // 2:
+                if not chunk:
+                    if proc.poll() is not None:
+                        self._emit_state("error", "Microphone recorder exited unexpectedly")
+                        break
+                    time.sleep(0.02)
+                    continue
+                if len(chunk) < self.CHUNK_BYTES // 2:
                     time.sleep(0.02)
                     continue
 
@@ -546,8 +556,12 @@ class TchikoVoiceEngine:
         if proc is not None:
             try:
                 proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         self._is_speaking = False
 
     def speak(self, text: str, blocking: bool = False) -> None:

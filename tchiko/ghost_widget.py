@@ -18,6 +18,7 @@ Styling comes from `tchiko/ui_theme.py`.
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import cairo
@@ -783,6 +784,9 @@ class FloatingGhostWidget(Gtk.Window):
         return False
 
     def _on_config_updated(self, new_data: Dict[str, Any]) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            GLib.idle_add(self._on_config_updated, new_data)
+            return
         ghost_cfg = new_data.get("ghost_widget", {})
         size = int(ghost_cfg.get("size", 150))
         self._width = size + 36

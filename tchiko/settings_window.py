@@ -12,12 +12,14 @@ Every change is written straight to `config/settings.json` (and mirrored to `ant
 
 from __future__ import annotations
 
+import html
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager
@@ -169,7 +171,9 @@ class TchikoSettingsWindow(Gtk.Window):
         if description:
             desc = Gtk.Label(xalign=0.0)
             desc.set_line_wrap(True)
-            desc.set_markup(f"<span size='small' foreground='{ui.TEXT_SECONDARY}'>{description}</span>")
+            desc.set_markup(
+                f"<span size='small' foreground='{ui.TEXT_SECONDARY}'>{html.escape(description)}</span>"
+            )
             text.pack_start(desc, False, False, 0)
         row.pack_start(text, True, True, 0)
         control.set_valign(Gtk.Align.CENTER)
@@ -375,6 +379,9 @@ class TchikoSettingsWindow(Gtk.Window):
 
     # ── Config sync ──────────────────────────────────────────────────────────
     def _sync_from_config(self, data: Dict[str, Any]) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            GLib.idle_add(self._sync_from_config, data)
+            return
         self._updating_ui = True
         try:
             perms = data.get("permissions", {})
@@ -472,9 +479,13 @@ class TchikoSettingsWindow(Gtk.Window):
         for key, sw in self._cap_switches.items():
             caps[key] = sw.get_active()
 
-        # Full access means every capability on and no review step; anything less is supervised.
+        # Full access means every capability on, no review step, no sandbox, and full file/net access.
         perms["approve_all_system_permissions"] = (
-            all(caps.values()) and perms["tool_execution_policy"] == "always-proceed"
+            all(caps.values())
+            and perms["tool_execution_policy"] == "always-proceed"
+            and perms["non_workspace_file_access"] == "allow"
+            and perms["internet_access_policy"] == "allow"
+            and not perms["terminal_sandbox"]
         )
 
         self.config.data.setdefault("agent", {})["model"] = self.model_combo.get_active_id() or "gemini-2.5-pro"

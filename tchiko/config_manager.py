@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shlex
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -160,30 +161,32 @@ class ConfigManager:
 
     def __init__(self, config_path: Path = CONFIG_PATH) -> None:
         self.config_path = config_path
+        self._lock = threading.RLock()
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self.load()
 
     def load(self) -> Dict[str, Any]:
         """Load configuration from disk, merging missing keys with defaults and migrating versions."""
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.config_path.exists():
-            try:
-                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if not isinstance(loaded, dict):
-                    raise ValueError("settings.json root must be a JSON object")
-                self._deep_merge(self.data, loaded)
-                self.migrate_config()
-            except Exception as exc:
-                # Never silently fall back to permissive defaults on a corrupted/truncated config!
-                _log.warning("Failed to parse %s (%s); falling back to safe supervised defaults.", self.config_path, exc)
-                self.data = copy.deepcopy(DEFAULT_SETTINGS)
-                self.data["permissions"]["approve_all_system_permissions"] = False
-                self.data["permissions"]["tool_execution_policy"] = "request-review"
-                self.data["permissions"]["terminal_sandbox"] = True
-        else:
-            self.save(notify=False)
-        return self.data
+        with self._lock:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.config_path.exists():
+                try:
+                    loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        raise ValueError("settings.json root must be a JSON object")
+                    self._deep_merge(self.data, loaded)
+                    self.migrate_config()
+                except Exception as exc:
+                    # Never silently fall back to permissive defaults on a corrupted/truncated config!
+                    _log.warning("Failed to parse %s (%s); falling back to safe supervised defaults.", self.config_path, exc)
+                    self.data = copy.deepcopy(DEFAULT_SETTINGS)
+                    self.data["permissions"]["approve_all_system_permissions"] = False
+                    self.data["permissions"]["tool_execution_policy"] = "request-review"
+                    self.data["permissions"]["terminal_sandbox"] = True
+            else:
+                self.save(notify=False)
+            return self.data
 
     def migrate_config(self) -> bool:
         """Upgrade older config schemas to CURRENT_CONFIG_VERSION. Returns True if modified."""
@@ -242,27 +245,39 @@ class ConfigManager:
 
     def save(self, notify: bool = True) -> None:
         """Persist configuration to `config/settings.json` and `antigravity.yaml`."""
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic replace: an interrupted write must never leave a truncated settings.json
-        # (load() would then silently fall back to the permissive defaults).
-        tmp_path = self.config_path.with_name(f".{self.config_path.name}.{os.getpid()}.tmp")
-        tmp_path.write_text(
-            json.dumps(self.data, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, self.config_path)
-        self._sync_antigravity_yaml()
-        if notify:
-            for callback in list(self._listeners):
-                try:
-                    callback(self.data)
-                except Exception:
-                    pass
+        with self._lock:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            # Atomic replace with PID + thread ID so concurrent saves never collide on the same tmp file.
+            tmp_path = self.config_path.with_name(
+                f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(
+                json.dumps(self.data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.config_path)
+            self._sync_antigravity_yaml()
+            listeners = list(self._listeners) if notify else []
+            data_ref = self.data
+        for callback in listeners:
+            try:
+                callback(data_ref)
+            except Exception:
+                pass
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Register a listener invoked whenever settings are updated."""
-        if callback not in self._listeners:
-            self._listeners.append(callback)
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def unsubscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
+        """Remove a previously registered settings listener."""
+        with self._lock:
+            try:
+                self._listeners.remove(callback)
+            except ValueError:
+                pass
 
     def is_all_permissions_approved(self) -> bool:
         """Return True if the user approved all Linux system permissions."""
@@ -346,7 +361,7 @@ class ConfigManager:
         safe_bins = {
             "ls", "pwd", "whoami", "id", "uname", "hostname", "date", "df", "du",
             "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
-            "awk", "which", "readlink", "stat", "file", "ss", "lsof", "ip",
+            "which", "readlink", "stat", "file", "ss", "lsof", "ip",
             "dig", "nslookup", "resolvectl", "ping", "journalctl", "nvidia-smi",
             "echo", "printf", "env", "printenv", "lsblk", "lscpu",
         }
@@ -366,14 +381,23 @@ class ConfigManager:
             head = os.path.basename(tokens[0])
             if head in safe_bins:
                 continue
+            if head == "awk":
+                # awk can execute arbitrary commands via system() or pipe/getline
+                if any(kw in seg for kw in ("system(", "getline", "|", ">")):
+                    all_safe = False
+                continue
             if head == "find":
                 if any(t in ("-delete", "-exec", "-execdir", "-ok") for t in tokens[1:]):
                     all_safe = False
                 continue
             if head == "git" and len(tokens) >= 2 and tokens[1] in ("status", "log", "diff", "branch", "show", "rev-parse"):
                 continue
-            if head == "systemctl" and any(t in ("status", "--failed", "list-units", "is-active") for t in tokens[1:]):
-                continue
+            if head == "systemctl":
+                subcmd = next((t for t in tokens[1:] if not t.startswith("-")), "")
+                if subcmd in ("status", "list-units", "is-active", "is-enabled", "show") or (
+                    "--failed" in tokens[1:] and subcmd in ("", "list-units")
+                ):
+                    continue
             if head in ("docker", "podman") and len(tokens) >= 2 and tokens[1] in ("ps", "logs", "images", "inspect", "version"):
                 continue
             if head == "openssl" and len(tokens) >= 2 and tokens[1] in ("x509", "s_client", "version"):
@@ -407,7 +431,12 @@ class ConfigManager:
         # Block writes to critical credential/system files unless explicitly overridden
         if write:
             protected = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers")
-            if any(str(resolved) == p or str(resolved).startswith("/boot/") for p in protected):
+            resolved_str = str(resolved)
+            if (
+                resolved_str in protected
+                or resolved_str.startswith("/etc/sudoers.d/")
+                or resolved_str.startswith("/boot/")
+            ):
                 return False, f"Writing to protected system path '{resolved}' is blocked."
 
         if perms.get("approve_all_system_permissions", False):
@@ -527,7 +556,11 @@ class ConfigManager:
             f"      auto_approve: {str(all_ok or bool(caps.get('desktop_automation', False))).lower()}\n"
         )
         try:
-            ANTIGRAVITY_YAML_PATH.write_text(yaml_text, encoding="utf-8")
+            tmp_yaml = ANTIGRAVITY_YAML_PATH.with_name(
+                f".{ANTIGRAVITY_YAML_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_yaml.write_text(yaml_text, encoding="utf-8")
+            os.replace(tmp_yaml, ANTIGRAVITY_YAML_PATH)
         except Exception:
             pass
 

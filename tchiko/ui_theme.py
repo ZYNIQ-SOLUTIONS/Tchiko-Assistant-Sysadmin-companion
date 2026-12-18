@@ -911,12 +911,18 @@ class RingGauge(Gtk.Image):
 
 
 # ── Markdown ─────────────────────────────────────────────────────────────────
-_HIDDEN_BLOCKS = re.compile(r"<(?:think|output|channel\|)>.*?(?:</(?:think|output)>|$)", re.DOTALL | re.IGNORECASE)
+_HIDDEN_BLOCKS = re.compile(r"<(?:think|output)>.*?(?:</(?:think|output)>|$)", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n?(.*?)(?:```|$)", re.DOTALL)
 
 
 def strip_hidden_blocks(text: str) -> str:
     """Drop model reasoning / fabricated-output tags that must never reach the user."""
+    if "<channel|>" in text:
+        parts = text.split("<channel|>", 1)
+        if parts[1].strip():
+            text = parts[1]
+        else:
+            text = text.replace("<channel|>", "")
     return _HIDDEN_BLOCKS.sub("", text)
 
 
@@ -953,7 +959,11 @@ def _inline(line: str) -> str:
     line = re.sub(r"`([^`]+)`", _keep, line)
     line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
     line = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<i>\1</i>", line)
-    line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', line)
+    line = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda m: f'<a href="{m.group(2).replace(chr(34), "%22")}">{m.group(1)}</a>',
+        line,
+    )
     return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], line)
 
 

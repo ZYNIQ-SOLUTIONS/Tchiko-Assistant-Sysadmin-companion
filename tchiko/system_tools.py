@@ -409,6 +409,9 @@ class LinuxSystemToolkit:
                 title="Filesystem Access Disabled",
                 output="🔒 Enable 'Filesystem Read/Write' or 'Grant All System Permissions' in Tchiko Settings.",
             )
+        path_ok, path_reason = self.config.is_path_allowed(path_str, write=False)
+        if not path_ok:
+            return ToolResult(ok=False, title="Path Blocked", output=f"🔒 {path_reason}", exit_code=126)
         target = Path(os.path.expanduser(os.path.expandvars(path_str))).resolve()
         if not target.exists():
             return ToolResult(ok=False, title="Path Not Found", output=f"Path does not exist: {target}")
@@ -446,6 +449,9 @@ class LinuxSystemToolkit:
                 subprocess.Popen(["xdg-open", expanded], start_new_session=True)
                 return ToolResult(ok=True, title="Opened Target", output=f"🚀 Opened `{target}` via xdg-open.")
             else:
+                allowed, reason = self.config.is_command_allowed(target)
+                if not allowed:
+                    return ToolResult(ok=False, title="Launch Blocked", output=f"🔒 {reason}", exit_code=126)
                 subprocess.Popen(["/bin/bash", "-lc", target], start_new_session=True)
                 return ToolResult(ok=True, title="Launched App", output=f"🚀 Launched application: `{target}`")
         except Exception as exc:
@@ -520,8 +526,11 @@ class LinuxSystemToolkit:
                 title="Filesystem Access Disabled",
                 output="🔒 Enable 'Filesystem Read/Write' in Tchiko Settings.",
             )
+        path_ok, path_reason = self.config.is_path_allowed(path_str, write=False)
+        if not path_ok:
+            return ToolResult(ok=False, title="Path Blocked", output=f"🔒 {path_reason}", exit_code=126)
         target = os.path.expanduser(os.path.expandvars(path_str.strip()))
-        cmd = f"grep -rnI -- {pattern!r} {target!r} 2>/dev/null | head -n {int(max_matches)}"
+        cmd = f"grep -rnI -- {shlex.quote(pattern)} {shlex.quote(target)} 2>/dev/null | head -n {int(max_matches)}"
         res = self.run_shell_command(cmd, bypass_check=True)
         if (res.output.startswith("(Command completed") or pattern not in res.output[:4000]) and os.path.exists(target):
             # Fallback for minified single-line JS bundles where grep line output is huge
@@ -762,12 +771,12 @@ class LinuxSystemToolkit:
                 continue
             for cert_file in list(sdir.rglob("*.pem")) + list(sdir.rglob("*.crt")):
                 res_cert = self.run_shell_command(
-                    f"openssl x509 -in '{cert_file}' -noout -subject -dates -checkend 0 2>&1",
+                    f"openssl x509 -in {shlex.quote(str(cert_file))} -noout -subject -dates -checkend 0 2>&1",
                     bypass_check=True,
                 )
                 out_c = res_cert.output.strip()
                 cert_reports.append(f"`{cert_file}`:\n{out_c}")
-                if "Certificate will expire" in out_c or not res_cert.ok or "2026" in out_c:
+                if "Certificate will expire" in out_c or not res_cert.ok:
                     findings.append(
                         f"Bundled localhost TLS certificate `{cert_file.name}` has expired (`{out_c.splitlines()[-2] if len(out_c.splitlines()) >= 2 else out_c}`), causing `ConnectError: [internal] certificate has expired` and `TLS handshake error`."
                     )

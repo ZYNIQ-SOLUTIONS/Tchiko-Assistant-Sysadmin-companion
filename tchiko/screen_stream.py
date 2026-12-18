@@ -159,8 +159,14 @@ class LiveScreenStream:
                     ctx = GLib.MainContext.default()
                     deadline = time.monotonic() + timeout_sec
                     while not done.is_set() and time.monotonic() < deadline:
-                        ctx.iteration(False)
-                        time.sleep(0.02)
+                        if ctx.acquire():
+                            try:
+                                ctx.iteration(False)
+                            finally:
+                                ctx.release()
+                            time.sleep(0.02)
+                        else:
+                            done.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
                 finally:
                     bus.signal_unsubscribe(sub)
                 return res_holder["code"], res_holder["results"]

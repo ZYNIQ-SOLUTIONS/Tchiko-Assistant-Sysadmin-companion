@@ -673,11 +673,25 @@ class ExperiencesView(Gtk.Box):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_approve_clicked(self, *_args: Any) -> None:
-        if self._selected_slug:
-            exp = self.engine.experiences.approve_experience(self._selected_slug)
-            if exp:
-                self._show_output("Approved", f"Experience `{exp.slug}` promoted to {exp.maturity}.")
+        slug = self._selected_slug
+        if not slug:
+            return
+        self._show_output("Verifying…", f"Validating & approving `{slug}`…")
+
+        def _worker() -> None:
+            exp = self.engine.experiences.approve_experience(slug)
+
+            def _done() -> bool:
+                if exp:
+                    self._show_output("Approved", f"Experience `{exp.slug}` promoted to {exp.maturity}.")
+                else:
+                    self._show_output("Approval Failed", f"Could not approve `{slug}`.")
                 self.refresh()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_toggle_clicked(self, *_args: Any) -> None:
         if not self._selected_slug:
@@ -730,10 +744,20 @@ class ExperiencesView(Gtk.Box):
             )
             return
 
-        exp, msg = self.engine.experiences.learn_from_episode(ep, force=True)
-        if exp is None:
-            self._show_output("Learning Skipped", msg)
-            return
-        self._selected_slug = exp.slug
-        self._show_output("Experience Learned", msg)
-        self.refresh()
+        self._show_output("Learning…", "Distilling and self-testing Python Experience…")
+
+        def _worker() -> None:
+            exp, msg = self.engine.experiences.learn_from_episode(ep, force=True)
+
+            def _done() -> bool:
+                if exp is None:
+                    self._show_output("Learning Skipped", msg)
+                    return False
+                self._selected_slug = exp.slug
+                self._show_output("Experience Learned", msg)
+                self.refresh()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()

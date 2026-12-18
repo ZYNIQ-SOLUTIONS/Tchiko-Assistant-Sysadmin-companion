@@ -141,6 +141,7 @@ class TchikoRCApp {
     this._initAppShell();
     this._initPopovers();
     this._initGlobalPaste();
+    this._bindVisualViewport();
 
     // 1. One-step link (#pair=<token>) takes immediate priority.
     const hashPair = consumeHashPairToken();
@@ -298,6 +299,14 @@ class TchikoRCApp {
       onStatus: (status, detail, code) => {
         if (status === 'disconnected') {
           this._stopPing();
+          const intentionalUnpair = Boolean(this._unpairing);
+          this._unpairing = false;
+          this.state.busy = false;
+          this._syncSend();
+          if (intentionalUnpair) {
+            this._showPairScreen('');
+            return;
+          }
           this._showPairScreen(detail || 'Disconnected from Tchiko Desktop');
           if (code === 4009) {
             showToast('Session moved to another Tchiko RC connection', 'warn');
@@ -352,11 +361,16 @@ class TchikoRCApp {
   }
 
   _onAuthenticated({ host, safetyCode }) {
+    this._unpairing = false;
     this._setPairBusy(false);
+    this._setPairError('');
     this.state.host = host;
     this.state.safetyCode = safetyCode;
     $('pair-screen').hidden = true;
     $('app-shell').hidden = false;
+    this.avatars.pair?.stop();
+    this.avatars.mini?.start();
+    if (!$('chat-welcome').hidden) this.avatars.welcome?.start();
     $('safety-code-value').textContent = safetyCode;
     $('remote-safety-code').textContent = safetyCode;
     $('remote-host-name').textContent = host || 'Tchiko Desktop';
@@ -367,10 +381,14 @@ class TchikoRCApp {
   }
 
   _showPairScreen(reason) {
+    $('session-modal').hidden = true;
     $('app-shell').hidden = true;
     $('pair-screen').hidden = false;
+    this.avatars.mini?.stop();
+    this.avatars.welcome?.stop();
+    this.avatars.pair?.start();
     this._setPairBusy(false);
-    if (reason) this._setPairError(reason);
+    this._setPairError(reason || '');
     const saved = loadSavedPair();
     if (saved) this._showSavedBanner(saved);
   }
@@ -391,6 +409,46 @@ class TchikoRCApp {
       clearInterval(this._pingTimer);
       this._pingTimer = null;
     }
+  }
+
+  // Keep the shell inside the visible viewport when the mobile keyboard opens.
+  // Android already shrinks window.innerHeight; iOS does not, so follow visualViewport.
+  _bindVisualViewport() {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    const apply = () => {
+      root.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+      root.style.setProperty('--app-offset', `${Math.round(vv.offsetTop)}px`);
+    };
+    vv.addEventListener('resize', apply);
+    vv.addEventListener('scroll', apply);
+    window.addEventListener('orientationchange', () => setTimeout(apply, 280));
+    apply();
+  }
+
+  _bindSheetSwipe(el, close) {
+    if (!el || !close) return;
+    let startY = 0;
+    let tracking = false;
+    el.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const handle = el.querySelector('.sheet-handle');
+      const fromHandle = Boolean(handle && (handle === e.target || handle.contains(e.target)));
+      const fromTop = touch.clientY - el.getBoundingClientRect().top < 36;
+      if (!fromHandle && !fromTop) {
+        tracking = false;
+        return;
+      }
+      startY = touch.clientY;
+      tracking = true;
+    }, { passive: true });
+    el.addEventListener('touchend', (e) => {
+      if (!tracking || !e.changedTouches || !e.changedTouches.length) return;
+      tracking = false;
+      if (e.changedTouches[0].clientY - startY > 72) close();
+    }, { passive: true });
   }
 
   // ── App shell setup ────────────────────────────────────────────────────────
@@ -589,6 +647,11 @@ class TchikoRCApp {
         closeSheets();
       });
     }
+    this._bindSheetSwipe(slashPop, closeSheets);
+    this._bindSheetSwipe(moodPop, closeSheets);
+    this._bindSheetSwipe(document.querySelector('#session-modal .modal-card'), () => {
+      $('session-modal').hidden = true;
+    });
     slashPop.addEventListener('click', (e) => e.stopPropagation());
     moodPop.addEventListener('click', (e) => e.stopPropagation());
     document.addEventListener('click', closeSheets);
@@ -735,9 +798,28 @@ class TchikoRCApp {
         },
       });
     };
-    for (const id of ['set-size', 'set-opacity', 'set-always-top', 'set-bubble']) {
-      $(id).addEventListener('input', sendGhostPatch);
-      $(id).addEventListener('change', sendGhostPatch);
+    let ghostPatchTimer = null;
+    const flushGhostPatch = () => {
+      if (ghostPatchTimer) {
+        clearTimeout(ghostPatchTimer);
+        ghostPatchTimer = null;
+      }
+      sendGhostPatch();
+    };
+    const scheduleGhostPatch = () => {
+      const size = Number($('set-size').value);
+      const opacity = Number($('set-opacity').value);
+      $('set-size-val').textContent = `${size} px`;
+      $('set-opacity-val').textContent = `${Math.round(opacity * 100)}%`;
+      if (ghostPatchTimer) clearTimeout(ghostPatchTimer);
+      ghostPatchTimer = setTimeout(flushGhostPatch, 120);
+    };
+    for (const id of ['set-size', 'set-opacity']) {
+      $(id).addEventListener('input', scheduleGhostPatch);
+      $(id).addEventListener('change', flushGhostPatch);
+    }
+    for (const id of ['set-always-top', 'set-bubble']) {
+      $(id).addEventListener('change', flushGhostPatch);
     }
     syncRangeFill($('set-size'));
     syncRangeFill($('set-opacity'));
@@ -793,9 +875,14 @@ class TchikoRCApp {
   }
 
   // ── Outbound commands ──────────────────────────────────────────────────────
-  _send(msg) {
-    if (!this.channel || !this.channel.connected) return;
-    this.channel.send(msg).catch(() => {});
+  _send(msg, onFail) {
+    if (!this.channel || !this.channel.connected) {
+      if (typeof onFail === 'function') onFail(new Error('Not connected'));
+      return;
+    }
+    this.channel.send(msg).catch((err) => {
+      if (typeof onFail === 'function') onFail(err);
+    });
   }
 
   _submitComposer() {
@@ -813,7 +900,12 @@ class TchikoRCApp {
     this.state.busy = true;
     this._syncSend();
     this._setStatus('thinking', 'Thinking…');
-    this._send({ type: 'prompt', text: text.trim() });
+    this._send({ type: 'prompt', text: text.trim() }, () => {
+      this.state.busy = false;
+      this._syncSend();
+      this._setStatus('idle', 'Ready');
+      showToast('Could not send message — check connection', 'error');
+    });
   }
 
   _submitClarificationReply(text) {
@@ -821,7 +913,12 @@ class TchikoRCApp {
     this.state.busy = true;
     this._syncSend();
     this._setStatus('thinking', 'Continuing…');
-    this._send({ type: 'clarification_reply', text: text.trim() });
+    this._send({ type: 'clarification_reply', text: text.trim() }, () => {
+      this.state.busy = false;
+      this._syncSend();
+      this._setStatus('idle', 'Ready');
+      showToast('Could not send clarification — check connection', 'error');
+    });
   }
 
   _sendApproval(decision) {
@@ -846,6 +943,7 @@ class TchikoRCApp {
   }
 
   _unpairDevice() {
+    this._unpairing = true;
     this._send({ type: 'unpair' });
     clearSavedPair();
     $('saved-pair-card').hidden = true;
@@ -885,7 +983,7 @@ class TchikoRCApp {
         );
         if (!this._stream && this.state.view === 'chat') {
           const feed = $('chat-feed');
-          if (feed && feed.lastElementChild) {
+          if (feed && feed.lastElementChild && feed.lastElementChild.classList.contains('assistant')) {
             feed.lastElementChild.append(this._buildExperienceBanner(msg));
             this._pendingExpEvents.pop();
             this._scrollChatToBottom(false);
@@ -954,6 +1052,11 @@ class TchikoRCApp {
         this._appendActivity('think', msg.message);
         break;
       case 'error':
+        if (!this._stream) {
+          this.state.busy = false;
+          this._syncSend();
+          this._setStatus('idle', 'Ready');
+        }
         showToast(msg.message || 'Error', 'error');
         break;
       case 'pong':
@@ -964,7 +1067,9 @@ class TchikoRCApp {
         break;
       case 'replaced':
       case 'kicked':
-        showToast(msg.reason || 'Disconnected', 'warn');
+        if (!this._unpairing) {
+          showToast(msg.reason || 'Disconnected', 'warn');
+        }
         break;
     }
   }
@@ -1138,11 +1243,13 @@ class TchikoRCApp {
   // ── Chat rendering ─────────────────────────────────────────────────────────
   _hideWelcome() {
     $('chat-welcome').hidden = true;
+    this.avatars.welcome?.stop();
   }
 
   _resetChatUi() {
     $('chat-feed').innerHTML = '';
     $('chat-welcome').hidden = false;
+    this.avatars.welcome?.start();
     this._stream = null;
     this._pendingClarification = null;
     this._pendingExpEvents = [];
@@ -1471,14 +1578,21 @@ class TchikoRCApp {
     this.state.experiences = Array.isArray(experiences) ? experiences : [];
     if (metrics) this.state.learningMetrics = metrics;
 
+    let selectionChanged = false;
     if (
       this.state.selectedExpSlug &&
       !this.state.experiences.some((e) => e.slug === this.state.selectedExpSlug)
     ) {
       this.state.selectedExpSlug = '';
+      selectionChanged = true;
     }
     if (!this.state.selectedExpSlug && this.state.experiences.length > 0) {
       this.state.selectedExpSlug = this.state.experiences[0].slug;
+      selectionChanged = true;
+    }
+    if (selectionChanged) {
+      const box = $('exp-run-output');
+      if (box) box.hidden = true;
     }
     this._renderExperiencesPage();
   }
@@ -1645,6 +1759,9 @@ class TchikoRCApp {
         this._renderExperiencesList();
         this._renderExperienceInspector();
         $('exp-run-output').hidden = true;
+        if (window.matchMedia('(max-width: 767px)').matches) {
+          document.querySelector('.exp-inspector-col')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
       });
       list.append(btn);
     }
@@ -1841,7 +1958,7 @@ class TchikoRCApp {
       const input = $('prompt-input');
       input.value = (finalTxt || interimTxt).trim();
       this._syncSend?.();
-      if (finalTxt.trim()) {
+      if (finalTxt.trim() && !this.state.busy) {
         this._rcVoiceReplyPending = true;
         this._submitComposer();
       }

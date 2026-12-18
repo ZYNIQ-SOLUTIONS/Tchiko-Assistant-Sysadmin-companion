@@ -29,9 +29,11 @@ daemon worker thread while marshaling UI updates (`on_thought`, `on_tool_call`,
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -155,9 +157,21 @@ class TchikoAgentEngine:
         self._task_seq = 0
         self._prompt_lock = threading.Lock()  # kept for backward compatibility
         self._machine_profile_cache: Optional[str] = None
-        self._backend_notes: List[str] = []  # why each AI backend was skipped/failed for the current prompt
+        self._tls_backend_notes = threading.local()  # per-worker thread isolation under concurrency
         # Warm the machine profile off-thread so the very first prompt does not pay for it.
         threading.Thread(target=self._machine_profile, daemon=True).start()
+
+    @property
+    def _backend_notes(self) -> List[str]:
+        notes = getattr(self._tls_backend_notes, "notes", None)
+        if notes is None:
+            notes = []
+            self._tls_backend_notes.notes = notes
+        return notes
+
+    @_backend_notes.setter
+    def _backend_notes(self, value: List[str]) -> None:
+        self._tls_backend_notes.notes = list(value)
 
     # ── Context briefing: what every AI backend is told before the first request ──
     def _machine_profile(self) -> str:
@@ -997,12 +1011,17 @@ class TchikoAgentEngine:
                 key_file = ssh_dir / f"id_rsa_{key_label}"
 
             comment = f"{key_label}@{hostname}"
+            q_key = shlex.quote(str(key_file))
+            q_key_bak = shlex.quote(f"{key_file}.bak")
+            q_pub = shlex.quote(f"{key_file}.pub")
+            q_pub_bak = shlex.quote(f"{key_file}.pub.bak")
+            q_comment = shlex.quote(comment)
             gen_cmd = (
                 f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-                f"if [ -f '{key_file}' ]; then mv '{key_file}' '{key_file}.bak' && mv '{key_file}.pub' '{key_file}.pub.bak' 2>/dev/null || true; fi && "
-                f"ssh-keygen -t {key_type} -f '{key_file}' -N '' -C '{comment}' >/dev/null && "
-                f"chmod 600 '{key_file}' && chmod 644 '{key_file}.pub' && "
-                f"cat '{key_file}.pub'"
+                f"if [ -f {q_key} ]; then mv {q_key} {q_key_bak} && mv {q_pub} {q_pub_bak} 2>/dev/null || true; fi && "
+                f"ssh-keygen -t {key_type} -f {q_key} -N '' -C {q_comment} >/dev/null && "
+                f"chmod 600 {q_key} && chmod 644 {q_pub} && "
+                f"cat {q_pub}"
             )
 
             on_thought(f"Generating OpenSSH keypair `{key_file}` for `{key_label}`...")
@@ -1083,12 +1102,15 @@ class TchikoAgentEngine:
                 if not os.path.isabs(target_path):
                     target_path = os.path.join(self.memory.get("cwd", str(Path.home())), target_path)
 
-            steps = [f"mkdir -p {target_path!r}"]
+            q_target = shlex.quote(target_path)
+            steps = [f"mkdir -p {q_target}"]
             if "git" in lower and any(w in lower for w in ("init", "repo", "repository")):
-                steps.append(f"git -C {target_path!r} init")
+                steps.append(f"git -C {q_target} init")
             if "readme" in lower:
-                steps.append(f"echo '# {Path(target_path).name}' > {os.path.join(target_path, 'README.md')!r}")
-            steps.append(f"ls -la {target_path!r}")
+                q_title = shlex.quote(f"# {Path(target_path).name}")
+                q_readme = shlex.quote(os.path.join(target_path, "README.md"))
+                steps.append(f"printf '%s\\n' {q_title} > {q_readme}")
+            steps.append(f"ls -la {q_target}")
             cmd = " && ".join(steps)
 
             self.memory["last_artifact_path"] = target_path
@@ -1117,7 +1139,8 @@ class TchikoAgentEngine:
             if where.lower() == "desktop":
                 where = "~/Desktop"
             search_dir = os.path.expanduser(where)
-            cmd = f"find {search_dir!r} -maxdepth 4 -iname {f'*{pattern}*' if '*' not in pattern else pattern!r} 2>/dev/null | head -n 40"
+            glob_pat = f"*{pattern}*" if "*" not in pattern else pattern
+            cmd = f"find {shlex.quote(search_dir)} -maxdepth 4 -iname {shlex.quote(glob_pat)} 2>/dev/null | head -n 40"
             await self._run_and_report(
                 f"Searching for files matching `{pattern}` in `{search_dir}`:",
                 cmd,
@@ -1482,10 +1505,12 @@ class TchikoAgentEngine:
             )
             return True
 
+        q_slug = shlex.quote(slug)
         cmd = (
-            f"dpkg -l | grep -i {slug!r} || true; "
-            f"apt-cache policy {slug!r} 2>/dev/null || true; "
-            f"pkexec apt-get install --only-upgrade -y {slug!r} 2>&1 || echo 'Run: sudo apt update && sudo apt install --only-upgrade {slug}'"
+            f"dpkg -l | grep -i -- {q_slug} || true; "
+            f"apt-cache policy -- {q_slug} 2>/dev/null || true; "
+            f"pkexec apt-get install --only-upgrade -y -- {q_slug} 2>&1 || "
+            f"echo {shlex.quote(f'Run: sudo apt update && sudo apt install --only-upgrade {slug}')}"
         )
         await self._run_and_report(
             f"Updating package `{app_target}`:",
@@ -2316,10 +2341,11 @@ class TchikoAgentEngine:
         if trace.asked_user is not None:
             clar = trace.asked_user
             self.memory["pending_task"] = PendingTask(
+                id=clar.id,
                 original_prompt=prompt,
                 question=clar.question,
-                options=clar.options,
-                reason=clar.reason,
+                options=list(clar.options),
+                context=clar.context,
                 created_at=time.time(),
             ).to_dict()
             self._save_memory()
@@ -2395,13 +2421,15 @@ class TchikoAgentEngine:
         if n == "view_file" and args.get("path"):
             s = int(args.get("start", 1) or 1)
             e = int(args.get("end", 120) or 120)
-            return f'<view_file path="{args["path"]}" start="{s}" end="{e}" />'
+            p_esc = html.escape(str(args["path"]), quote=True)
+            return f'<view_file path="{p_esc}" start="{s}" end="{e}" />'
         if n == "grep" and args.get("pattern"):
-            p = args.get("path", ".")
-            return f'<grep pattern="{args["pattern"]}" path="{p}" />'
+            pat_esc = html.escape(str(args["pattern"]), quote=True)
+            p_esc = html.escape(str(args.get("path", ".")), quote=True)
+            return f'<grep pattern="{pat_esc}" path="{p_esc}" />'
         if n in ("diagnose_kubernetes", "k8s"):
-            ns = args.get("namespace", "")
-            return f'<k8s namespace="{ns}" />'
+            ns_esc = html.escape(str(args.get("namespace", "")), quote=True)
+            return f'<k8s namespace="{ns_esc}" />'
         return ""
 
     @classmethod
@@ -2662,14 +2690,20 @@ class TchikoAgentEngine:
             on_complete(out)
             return True
 
+        has_pending_clar = bool(self.memory.get("pending_task"))
         if (
             lower.startswith("/desktop ")
             or lower.startswith("/use ")
-            or try_smart_app_or_url_launch(prompt) is not None
-            or try_instant_desktop_action(prompt) is not None
-            or re.search(
-                r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on (?:the )?|double click|right click|visually (?:open|click|navigate))\b",
-                lower,
+            or (
+                not has_pending_clar
+                and (
+                    try_smart_app_or_url_launch(prompt) is not None
+                    or try_instant_desktop_action(prompt) is not None
+                    or re.search(
+                        r"\b(?:use (?:my |the )?(?:desktop|mouse|cursor)|control (?:my |the )?(?:desktop|mouse|cursor)|click on (?:the )?|double click|right click|visually (?:open|click|navigate))\b",
+                        lower,
+                    )
+                )
             )
         ):
             if lower.startswith("/desktop "):
@@ -3129,8 +3163,9 @@ class TchikoAgentEngine:
             on_complete(formatted)
             return True
 
+        stripped = prompt.strip()
         if lower.startswith("/files"):
-            arg = prompt[6:].strip() or self.memory.get("cwd", "~")
+            arg = stripped[6:].strip() or self.memory.get("cwd", "~")
             on_thought(f"Listing directory contents for `{arg}`...")
             on_state_change("executing")
             on_tool_call("list_directory", f"{{'path': '{arg}'}}")
@@ -3142,7 +3177,7 @@ class TchikoAgentEngine:
             return True
 
         if lower.startswith("/open "):
-            target = prompt[6:].strip()
+            target = stripped[6:].strip()
             on_thought(f"Launching desktop target `{target}`...")
             on_state_change("executing")
             on_tool_call("launch_application", f"{{'target': '{target}'}}")
@@ -3152,8 +3187,8 @@ class TchikoAgentEngine:
             on_complete(res.output)
             return True
 
-        if lower.startswith("/run ") or prompt.startswith("$ "):
-            cmd = prompt[5:].strip() if lower.startswith("/run ") else prompt[2:].strip()
+        if lower.startswith("/run ") or stripped.startswith("$ "):
+            cmd = stripped[5:].strip() if lower.startswith("/run ") else stripped[2:].strip()
             await self._execute_command_with_policy(
                 cmd,
                 on_thought,
@@ -3188,23 +3223,39 @@ class TchikoAgentEngine:
                 f"Command queued: `{cmd}`\n"
             )
 
+            loop = asyncio.get_running_loop()
+            decision_fut: asyncio.Future[bool] = loop.create_future()
+
             def _approve() -> None:
-                res = self.toolkit.run_shell_command(cmd, cwd=active_cwd, bypass_check=True)
-                self.memory["last_command"] = cmd
-                self.memory["last_output"] = res.output
-                self._save_memory()
-                out = f"\n✅ **Approved & Executed** (`{cmd}` — {res.duration_ms}ms):\n```text\n{res.output}\n```\n"
-                on_token(out)
-                on_state_change("idle" if res.ok else "alert")
-                on_complete(out)
+                if not decision_fut.done():
+                    loop.call_soon_threadsafe(decision_fut.set_result, True)
 
             def _deny() -> None:
+                if not decision_fut.done():
+                    loop.call_soon_threadsafe(decision_fut.set_result, False)
+
+            on_approval_needed(cmd, _approve, _deny)
+            approved = await decision_fut
+            if not approved:
                 out = f"\n❌ **Cancelled execution of** `{cmd}`.\n"
                 on_token(out)
                 on_state_change("idle")
                 on_complete(out)
+                return
 
-            on_approval_needed(cmd, _approve, _deny)
+            on_state_change("executing")
+            on_tool_call("run_shell_command", f"{{'command': {cmd!r}, 'cwd': {active_cwd!r}}}")
+            res = await asyncio.to_thread(
+                self.toolkit.run_shell_command, cmd, cwd=active_cwd, bypass_check=True
+            )
+            with self._memory_lock:
+                self.memory["last_command"] = cmd
+                self.memory["last_output"] = res.output
+            self._save_memory()
+            out = f"\n✅ **Approved & Executed** (`{cmd}` — {res.duration_ms}ms):\n```text\n{res.output}\n```\n"
+            on_token(out)
+            on_state_change("idle" if res.ok else "alert")
+            on_complete(out)
             return
 
         on_state_change("executing")
