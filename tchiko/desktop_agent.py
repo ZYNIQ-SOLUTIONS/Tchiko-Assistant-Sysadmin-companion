@@ -51,6 +51,26 @@ VISION_MODELS = (
     "llama3.2-vision:11b",
 )
 
+DESKTOP_BACKENDS: Tuple[Tuple[str, str], ...] = (
+    ("auto", "Auto (Wayland: uinput/ydotool/wtype · X11: uinput/xdotool)"),
+    ("uinput", "Linux /dev/uinput (Wayland + X11 native)"),
+    ("ydotool", "ydotool (Wayland native)"),
+    ("wtype", "wtype (Wayland keyboard)"),
+    ("xdotool", "xdotool (X11 / XWayland)"),
+    ("mcp", "MCP Streamable HTTP (Direct Host / Remote)"),
+    ("screenenv", "Hugging Face screenenv (Isolated Docker Ubuntu)"),
+)
+
+
+def detect_display_session() -> str:
+    """Detect the active Linux desktop display server ('wayland', 'x11', or 'headless')."""
+    sess = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
+    if sess == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if sess == "x11" or os.environ.get("DISPLAY"):
+        return "x11"
+    return "headless"
+
 # ── Linux input-event-codes & uinput ioctl constants ─────────────────────────
 EV_SYN = 0x00
 EV_KEY = 0x01
@@ -570,20 +590,142 @@ class _UInputDriver:
             time.sleep(0.011)
 
 
+_WTYPE_MODIFIERS = {"ctrl": "ctrl", "leftctrl": "ctrl", "alt": "alt", "leftalt": "alt", "shift": "shift", "leftshift": "shift", "super": "logo", "meta": "logo", "win": "logo"}
+_WTYPE_KEY_NAMES = {
+    "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
+    "tab": "Tab", "backspace": "BackSpace", "space": "space", " ": "space",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+    "delete": "Delete", "insert": "Insert",
+}
+
+
 class DesktopInputController:
-    """Unified human-like cursor & keyboard controller (`uinput` primary, `xdotool`/`ydotool` fallback)."""
+    """Unified session-aware cursor & keyboard controller.
+
+    - **Wayland (`auto`)**: `/dev/uinput` -> `ydotool` -> `wtype` -> `xdotool` (XWayland last resort)
+    - **X11 (`auto`)**: `/dev/uinput` -> `xdotool` -> `ydotool`
+    - **MCP / `screenenv`**: Streamable HTTP MCP client (`tchiko.desktop_mcp.MCPDesktopClient`)
+    """
 
     def __init__(self) -> None:
         self._uinput = _UInputDriver()
+        self._mcp_client: Any = None
+        self._screenenv: Any = None
         self.backend = "none"
+        self._configured_mode = "auto"
+        self._configured_mcp_url = ""
 
-    def ensure_ready(self) -> Tuple[bool, str]:
+    @property
+    def is_remote_mcp(self) -> bool:
+        return self.backend in ("mcp", "screenenv") and self._mcp_client is not None
+
+    def capture_remote_jpeg(self, max_width: int = 960, quality: int = 72) -> Optional[bytes]:
+        """Capture a JPEG frame from the remote MCP / `screenenv` desktop when active."""
+        if self._mcp_client is not None:
+            return self._mcp_client.capture_jpeg(max_width=max_width, quality=quality)
+        return None
+
+    def _connect_mcp(self, mode: str, mcp_server_url: str) -> Tuple[bool, str]:
+        from .desktop_mcp import DEFAULT_MCP_URL, MCPDesktopClient, ScreenEnvSandbox
+
+        url = (mcp_server_url or "").strip()
+        if mode == "screenenv" and not url:
+            sandbox = ScreenEnvSandbox()
+            ok_sb, msg_sb = sandbox.start()
+            if ok_sb and sandbox.mcp_url:
+                self._screenenv = sandbox
+                url = sandbox.mcp_url
+            else:
+                # Fallback: try connecting to default local screenenv Streamable HTTP endpoint
+                url = DEFAULT_MCP_URL
+                client = MCPDesktopClient(server_url=url)
+                ok_c, msg_c = client.connect()
+                if ok_c:
+                    self._mcp_client = client
+                    self.backend = "screenenv"
+                    return True, f"Hugging Face screenenv ({msg_c})"
+                return False, msg_sb
+
+        target_url = url or DEFAULT_MCP_URL
+        client = MCPDesktopClient(server_url=target_url)
+        ok, info = client.connect()
+        if ok:
+            self._mcp_client = client
+            self.backend = mode
+            return True, info
+        return False, info
+
+    def ensure_ready(
+        self,
+        preferred_backend: str = "auto",
+        mcp_server_url: str = "",
+    ) -> Tuple[bool, str]:
+        mode = (preferred_backend or "auto").strip().lower()
+        url = (mcp_server_url or "").strip()
+
+        # Re-initialize if backend preference or MCP URL changed
+        if self.backend != "none" and (mode != self._configured_mode or url != self._configured_mcp_url):
+            self.close()
+
+        self._configured_mode = mode
+        self._configured_mcp_url = url
+
+        if mode in ("mcp", "screenenv"):
+            if self._mcp_client is not None and self._mcp_client.is_connected:
+                return True, f"{mode} ({self._mcp_client.server_url})"
+            return self._connect_mcp(mode, url)
+
+        session = detect_display_session()
+
+        if mode == "uinput":
+            if self._uinput.open():
+                self.backend = "uinput"
+                return True, f"Linux /dev/uinput ({session} native)"
+            return False, "Cannot open /dev/uinput (add user to 'input' group)."
+
+        if mode == "ydotool":
+            if shutil.which("ydotool"):
+                self.backend = "ydotool"
+                return True, f"ydotool ({session})"
+            return False, "ydotool is not installed (install with: sudo apt install ydotool)."
+
+        if mode == "wtype":
+            if shutil.which("wtype"):
+                self.backend = "wtype"
+                return True, "wtype (Wayland keyboard)"
+            return False, "wtype is not installed (install with: sudo apt install wtype)."
+
+        if mode == "xdotool":
+            if shutil.which("xdotool"):
+                self.backend = "xdotool"
+                return True, f"xdotool ({session})"
+            return False, "xdotool is not installed (install with: sudo apt install xdotool)."
+
+        # Auto mode: session-aware priority
         if self._uinput.open():
             self.backend = "uinput"
-            return True, "Linux /dev/uinput (Wayland + X11 native)"
+            return True, f"Linux /dev/uinput ({session} native)"
+
+        if session == "wayland":
+            if shutil.which("ydotool"):
+                self.backend = "ydotool"
+                return True, "ydotool (Wayland native)"
+            if shutil.which("wtype"):
+                self.backend = "wtype"
+                return True, "wtype (Wayland keyboard)"
+            if shutil.which("xdotool"):
+                self.backend = "xdotool"
+                return True, "xdotool (XWayland fallback — cannot click native Wayland windows)"
+            return (
+                False,
+                "No Wayland input driver available (add user to 'input' group for /dev/uinput, or install ydotool/wtype).",
+            )
+
+        # X11 / headless default ordering
         if shutil.which("xdotool"):
             self.backend = "xdotool"
-            return True, "xdotool (X11/XWayland)"
+            return True, "xdotool (X11)"
         if shutil.which("ydotool"):
             self.backend = "ydotool"
             return True, "ydotool"
@@ -591,9 +733,45 @@ class DesktopInputController:
 
     def close(self) -> None:
         self._uinput.close()
+        if self._mcp_client is not None:
+            try:
+                self._mcp_client.close()
+            except Exception:
+                pass
+            self._mcp_client = None
+        if self._screenenv is not None:
+            try:
+                self._screenenv.stop()
+            except Exception:
+                pass
+            self._screenenv = None
+        self.backend = "none"
+
+    @staticmethod
+    def _run_wtype_keys(keys: Sequence[str]) -> None:
+        cmd = ["wtype"]
+        mods: List[str] = []
+        regular: List[str] = []
+        for raw in keys:
+            k = raw.lower().strip()
+            if k in _WTYPE_MODIFIERS:
+                mods.append(_WTYPE_MODIFIERS[k])
+            elif k:
+                regular.append(_WTYPE_KEY_NAMES.get(k, raw.strip()))
+        for m in mods:
+            cmd.extend(["-M", m])
+        for rk in regular:
+            cmd.extend(["-k", rk])
+        for m in reversed(mods):
+            cmd.extend(["-m", m])
+        if len(cmd) > 1:
+            subprocess.run(cmd, check=False, timeout=5)
 
     def execute_action(self, act: Dict[str, Any]) -> str:
         """Execute one structured desktop action with normalized 0..1000 coordinates."""
+        if self.backend in ("mcp", "screenenv") and self._mcp_client is not None:
+            return self._mcp_client.execute_action(act)
+
         kind = str(act.get("action") or "").strip().lower()
         has_xy = act.get("x") is not None and act.get("y") is not None
         nx = max(0.0, min(1000.0, float(act.get("x", 500) or 500))) / 1000.0
@@ -705,24 +883,66 @@ class DesktopInputController:
                 elif kind == "right_click":
                     subprocess.run(["ydotool", "click", "0xC1"], check=False, timeout=5)
                 return f"{kind} at ({px}, {py})"
+            if kind == "drag":
+                nx2 = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
+                ny2 = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+                px2, py2 = int(nx2 * sw), int(ny2 * sh)
+                subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
+                subprocess.run(["ydotool", "click", "0x40"], check=False, timeout=5)  # left button down
+                time.sleep(0.04)
+                subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px2), "-y", str(py2)], check=False, timeout=5)
+                time.sleep(0.04)
+                subprocess.run(["ydotool", "click", "0x80"], check=False, timeout=5)  # left button up
+                return f"Dragged to ({px2}, {py2})"
             if kind == "type":
                 txt = str(act.get("text") or "")
                 if has_xy:
                     subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
                     subprocess.run(["ydotool", "click", "0xC0"], check=False, timeout=5)
                     time.sleep(0.05)
-                subprocess.run(["ydotool", "type", "--", txt], check=False, timeout=15)
+                if shutil.which("wtype") and detect_display_session() == "wayland":
+                    subprocess.run(["wtype", "--", txt], check=False, timeout=15)
+                else:
+                    subprocess.run(["ydotool", "type", "--", txt], check=False, timeout=15)
                 if act.get("press_enter"):
                     subprocess.run(["ydotool", "key", "28:1", "28:0"], check=False, timeout=5)
                 return f"Typed {len(txt)} chars"
+            if kind in ("key", "hotkey"):
+                raw_keys = act.get("keys") or act.get("text") or []
+                keys = [k.strip() for k in raw_keys.split("+")] if isinstance(raw_keys, str) else list(raw_keys)
+                codes = [KEY_MAP[k.lower().strip()] for k in keys if k.lower().strip() in KEY_MAP]
+                if codes:
+                    seq = [f"{c}:1" for c in codes] + [f"{c}:0" for c in reversed(codes)]
+                    subprocess.run(["ydotool", "key", *seq], check=False, timeout=5)
+                return f"Pressed {'+'.join(keys)}"
             if kind == "scroll":
                 amt = int(act.get("scroll_y", -4) or -4)
+                if has_xy:
+                    subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
                 subprocess.run(["ydotool", "mousemove", "--wheel", "--", "0", str(amt)], check=False, timeout=5)
                 return f"Scrolled {amt:+d}"
             if kind == "wait":
                 secs = max(0.15, min(4.0, float(act.get("seconds", 0.5) or 0.5)))
                 time.sleep(secs)
                 return f"Waited {secs:.1f}s"
+
+        if self.backend == "wtype":
+            if kind == "type":
+                txt = str(act.get("text") or "")
+                subprocess.run(["wtype", "--", txt], check=False, timeout=15)
+                if act.get("press_enter"):
+                    self._run_wtype_keys(["enter"])
+                return f"Typed {len(txt)} chars (wtype)"
+            if kind in ("key", "hotkey"):
+                raw_keys = act.get("keys") or act.get("text") or []
+                keys = [k.strip() for k in raw_keys.split("+")] if isinstance(raw_keys, str) else list(raw_keys)
+                self._run_wtype_keys(keys)
+                return f"Pressed {'+'.join(keys)} (wtype)"
+            if kind == "wait":
+                secs = max(0.15, min(4.0, float(act.get("seconds", 0.5) or 0.5)))
+                time.sleep(secs)
+                return f"Waited {secs:.1f}s"
+            return f"Skipped pointer action '{kind}' (wtype is keyboard-only)"
         return f"Skipped ({kind})"
 
 
@@ -738,44 +958,103 @@ def _is_frame_informative(img_bytes: bytes) -> bool:
         return len(img_bytes) > 2500
 
 
+def _capture_mss_jpeg(max_width: int = 960, quality: int = 72) -> Optional[bytes]:
+    """Ultra-fast in-memory X11 screenshot via `mss` (when installed)."""
+    try:
+        import mss  # type: ignore[import-not-found]
+        from PIL import Image
+
+        with mss.mss() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            shot = sct.grab(mon)
+            img = Image.frombytes("RGB", shot.size, shot.rgb)
+            if img.width > max_width:
+                ratio = max_width / float(img.width)
+                img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=quality, optimize=True)
+            data = out.getvalue()
+            if len(data) > 1000 and _is_frame_informative(data):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _capture_grim_jpeg(max_width: int = 960, quality: int = 72) -> Optional[bytes]:
+    if not shutil.which("grim"):
+        return None
+    try:
+        r = subprocess.run(["grim", "-t", "jpeg", "-q", str(quality), "-"], capture_output=True, timeout=4)
+        if r.returncode == 0 and len(r.stdout) > 1000:
+            return resize_to_jpeg(r.stdout, max_width=max_width, quality=quality)
+    except Exception:
+        pass
+    return None
+
+
+def _capture_ffmpeg_x11_jpeg(max_width: int = 960) -> Optional[bytes]:
+    if not shutil.which("ffmpeg"):
+        return None
+    try:
+        disp = os.environ.get("DISPLAY", ":0")
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "x11grab", "-i", disp,
+                "-frames:v", "1",
+                "-vf", f"scale='min({int(max_width)},iw)':-2",
+                "-q:v", "5",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+            ],
+            capture_output=True,
+            timeout=4,
+        )
+        if r.returncode == 0 and len(r.stdout) > 1000 and _is_frame_informative(r.stdout):
+            return r.stdout
+    except Exception:
+        pass
+    return None
+
+
+def _capture_scrot_jpeg(max_width: int = 960, quality: int = 72) -> Optional[bytes]:
+    if not shutil.which("scrot"):
+        return None
+    try:
+        r = subprocess.run(["scrot", "-z", "-"], capture_output=True, timeout=4)
+        if r.returncode == 0 and len(r.stdout) > 1000 and _is_frame_informative(r.stdout):
+            return resize_to_jpeg(r.stdout, max_width=max_width, quality=quality)
+    except Exception:
+        pass
+    return None
+
+
 def capture_silent_jpeg(max_width: int = 960, quality: int = 72) -> Optional[bytes]:
-    """Capture a live desktop frame silently in memory (zero dialogs, zero flashes, ~120ms).
+    """Capture a live desktop frame silently in memory (zero dialogs, zero flashes).
 
-    Tries:
-      1. `grim` (silent wlroots Wayland capture) -> JPEG
-      2. `ffmpeg -f x11grab` in-memory mjpeg pipe (silent, zero disk I/O) — verified non-blank
-      3. `scrot` / `gnome-screenshot` fallback -> JPEG
+    Session-aware priority:
+      - **Wayland**: `grim` -> `ffmpeg x11grab` (verified non-blank) -> `mss` -> `scrot`
+      - **X11**: `mss` (fastest pure-Python) -> `ffmpeg x11grab` -> `scrot` -> `grim`
     """
-    # 1. grim (instant silent Wayland capture when available)
-    if shutil.which("grim"):
-        try:
-            r = subprocess.run(["grim", "-t", "jpeg", "-q", str(quality), "-"], capture_output=True, timeout=4)
-            if r.returncode == 0 and len(r.stdout) > 1000:
-                return resize_to_jpeg(r.stdout, max_width=max_width, quality=quality)
-        except Exception:
-            pass
-
-    # 2. Silent in-memory ffmpeg x11grab mjpeg pipe (no popups, ~120ms)
-    if shutil.which("ffmpeg"):
-        try:
-            disp = os.environ.get("DISPLAY", ":0")
-            r = subprocess.run(
-                [
-                    "ffmpeg", "-y", "-loglevel", "error",
-                    "-f", "x11grab", "-i", disp,
-                    "-frames:v", "1",
-                    "-vf", f"scale='min({int(max_width)},iw)':-2",
-                    "-q:v", "5",
-                    "-f", "image2pipe", "-vcodec", "mjpeg", "-",
-                ],
-                capture_output=True,
-                timeout=4,
-            )
-            if r.returncode == 0 and len(r.stdout) > 1000 and _is_frame_informative(r.stdout):
-                return r.stdout
-        except Exception:
-            pass
-
+    session = detect_display_session()
+    if session == "wayland":
+        order = (
+            lambda: _capture_grim_jpeg(max_width=max_width, quality=quality),
+            lambda: _capture_ffmpeg_x11_jpeg(max_width=max_width),
+            lambda: _capture_mss_jpeg(max_width=max_width, quality=quality),
+            lambda: _capture_scrot_jpeg(max_width=max_width, quality=quality),
+        )
+    else:
+        order = (
+            lambda: _capture_mss_jpeg(max_width=max_width, quality=quality),
+            lambda: _capture_ffmpeg_x11_jpeg(max_width=max_width),
+            lambda: _capture_scrot_jpeg(max_width=max_width, quality=quality),
+            lambda: _capture_grim_jpeg(max_width=max_width, quality=quality),
+        )
+    for fn in order:
+        data = fn()
+        if data:
+            return data
     return None
 
 
@@ -976,9 +1255,16 @@ class DesktopVisionAgent:
         self._controller_ready = False
 
     def _ensure_persistent_controller(self) -> Tuple[bool, str]:
-        if self._controller_ready and self._controller.backend != "none":
+        dc_cfg = self.config.data.get("desktop_control", {})
+        pref = str(dc_cfg.get("backend") or "auto").strip().lower()
+        mcp_url = str(dc_cfg.get("mcp_server_url") or "").strip()
+        cfg_mode = getattr(self._controller, "_configured_mode", None)
+        cfg_url = getattr(self._controller, "_configured_mcp_url", None)
+        mode_matches = not isinstance(cfg_mode, str) or cfg_mode == pref
+        url_matches = not isinstance(cfg_url, str) or cfg_url == mcp_url
+        if self._controller_ready and self._controller.backend != "none" and mode_matches and url_matches:
             return True, self._controller.backend
-        ok, info = self._controller.ensure_ready()
+        ok, info = self._controller.ensure_ready(preferred_backend=pref, mcp_server_url=mcp_url)
         self._controller_ready = ok
         return ok, info
 
@@ -1003,7 +1289,17 @@ class DesktopVisionAgent:
                 return pref
         return v_names[0] if v_names else (cfg_model or "lfm3-vl:2b")
 
+    def _is_remote_mcp_active(self) -> bool:
+        return self._controller.backend in ("mcp", "screenenv") and bool(
+            getattr(self._controller, "is_remote_mcp", False)
+        )
+
     def _capture_frame(self) -> Optional[bytes]:
+        # 0. When controlling a remote MCP / Hugging Face screenenv sandbox, capture from MCP!
+        if self._is_remote_mcp_active():
+            remote_jpg = self._controller.capture_remote_jpeg(max_width=960, quality=72)
+            if remote_jpg:
+                return remote_jpg
         # 1. Instant (<1ms) live PipeWire video frame from RAM if Live Vision is armed (zero popups!)
         if self.screen_stream.is_running:
             live = self.screen_stream.get_latest_jpeg(wait_sec=0.5)
@@ -1098,10 +1394,13 @@ class DesktopVisionAgent:
             return ToolResult(ok=False, title="Input Driver Unavailable", output=f"⚠️ {drv_info}", exit_code=1)
 
         controller = self._controller
+        is_remote = self._is_remote_mcp_active()
+        dc_cfg = self.config.data.get("desktop_control", {})
+        use_atspi_invoke = bool(dc_cfg.get("use_atspi_invoke", False)) and not is_remote
         start_t = time.monotonic()
 
-        # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks) ──
-        smart_launch = try_smart_app_or_url_launch(goal)
+        # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks, host only) ──
+        smart_launch = None if is_remote else try_smart_app_or_url_launch(goal)
         if smart_launch is not None:
             narr, argv = smart_launch
             if on_step:
@@ -1168,7 +1467,10 @@ class DesktopVisionAgent:
             self._active = True
         if on_active_change:
             try:
-                mode_tag = "Live PipeWire" if self.screen_stream.is_running else "AT-SPI + Vision"
+                if is_remote:
+                    mode_tag = f"MCP {controller.backend}"
+                else:
+                    mode_tag = "Live PipeWire" if self.screen_stream.is_running else "AT-SPI + Vision"
                 on_active_change(True, f"{mode_tag} ({model})")
             except Exception:
                 pass
@@ -1181,13 +1483,17 @@ class DesktopVisionAgent:
                     final_summary = "Stopped desktop control at your request."
                     break
 
-                # Tier 2: Read AT-SPI2 semantic tree first (<15ms, 0 vision tokens!)
-                win_title, ui_elements = self.ui_tree.snapshot_active_window(sw, sh)
-                atspi_text = self.ui_tree.format_tree_for_prompt(win_title, ui_elements)
+                # Tier 2: Read AT-SPI2 semantic tree first (<15ms, 0 vision tokens!) on local host
+                if is_remote:
+                    win_title, ui_elements = "Remote MCP Desktop", []
+                    atspi_text = "(Remote MCP / screenenv desktop — use visual coordinates.)"
+                else:
+                    win_title, ui_elements = self.ui_tree.snapshot_active_window(sw, sh)
+                    atspi_text = self.ui_tree.format_tree_for_prompt(win_title, ui_elements)
 
-                # Attach live vision frame ONLY when needed (AT-SPI sparse, requested, or live stream active on step 1)
+                # Attach live vision frame ONLY when needed (remote MCP, AT-SPI sparse, requested, or live stream active)
                 frame: Optional[bytes] = None
-                if force_vision_next or len(ui_elements) < 4:
+                if is_remote or force_vision_next or len(ui_elements) < 4:
                     frame = self._capture_frame()
                     force_vision_next = False
                 elif self.screen_stream.is_running:
@@ -1217,7 +1523,11 @@ class DesktopVisionAgent:
                     except Exception:
                         pass
 
-                before_frame = self.screen_stream.get_latest_jpeg(wait_sec=0.05) if self.screen_stream.is_running else None
+                before_frame = (
+                    self.screen_stream.get_latest_jpeg(wait_sec=0.05)
+                    if (not is_remote and self.screen_stream.is_running)
+                    else None
+                )
                 goal_wants_terminal = any(k in goal.lower() for k in ("terminal", "shell", "bash", "console", "command line"))
                 for raw_act in batch[:4]:
                     if self._cancel_event.is_set():
@@ -1226,8 +1536,8 @@ class DesktopVisionAgent:
                     if kind == "done":
                         resp["done"] = True
                         break
-                    # Active-Window Focus Safety Guard: NEVER blindly type into a terminal when goal is another app!
-                    if kind in ("type", "hotkey") and not goal_wants_terminal:
+                    # Active-Window Focus Safety Guard (host only): NEVER blindly type into Terminal when goal is another app!
+                    if not is_remote and kind in ("type", "hotkey") and not goal_wants_terminal:
                         cur_app, cur_title = self.ui_tree.get_active_window_info()
                         if cur_app and _is_terminal_window(cur_app, cur_title):
                             lesson = f"Aborted {kind} because focused window was Terminal ('{cur_title[:40]}') instead of target app."
@@ -1236,7 +1546,12 @@ class DesktopVisionAgent:
                             force_vision_next = True
                             break
                     act = self._resolve_target_action(raw_act)
-                    exec_desc = controller.execute_action(act)
+                    exec_desc = ""
+                    if use_atspi_invoke and kind == "click" and raw_act.get("target_id") is not None:
+                        if self.ui_tree.invoke_element_action(int(raw_act["target_id"])):
+                            exec_desc = f"Invoked AT-SPI element #{raw_act['target_id']} (background)"
+                    if not exec_desc:
+                        exec_desc = controller.execute_action(act)
                     recorded_actions.append(act)
                     self.toolkit._append_audit_entry(
                         f"desktop_{kind}", exec_desc, ok=True, risk_tier="MUTATING_LOCAL", detail=f"model={model} step={step_i}"

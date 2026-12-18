@@ -93,6 +93,9 @@ class TchikoApplication:
         open_settings: bool = False,
         open_remote: bool = False,
         rc_port: int = 8765,
+        rc_tunnel: Optional[bool] = None,
+        rc_tunnel_token: Optional[str] = None,
+        rc_public_url: Optional[str] = None,
     ) -> None:
         import gi
 
@@ -121,8 +124,14 @@ class TchikoApplication:
             port=rc_port,
             on_status_change=self._on_remote_status,
             on_remote_mood=self._on_remote_mood,
+            tunnel_enabled=rc_tunnel,
+            tunnel_token=rc_tunnel_token,
+            tunnel_public_url=rc_public_url,
         )
-        self.pair_win = TchikoPairWindow(self.remote_service)
+        self.pair_win = TchikoPairWindow(
+            self.remote_service,
+            on_open_tunnel_settings=self.show_remote_settings,
+        )
 
         self.voice_engine = TchikoVoiceEngine(
             config=self.config,
@@ -130,7 +139,11 @@ class TchikoApplication:
             on_voice_state=self._on_voice_state,
         )
 
-        self.settings_win = TchikoSettingsWindow(self.config, on_test_voice=self.test_voice)
+        self.settings_win = TchikoSettingsWindow(
+            self.config,
+            on_test_voice=self.test_voice,
+            on_open_remote=self.show_remote,
+        )
         self.assistant_win = TchikoAssistantWindow(
             config=self.config,
             toolkit=self.toolkit,
@@ -242,6 +255,10 @@ class TchikoApplication:
         self.settings_win.show_all()
         self._center_window(self.settings_win)
         self.settings_win.present()
+
+    def show_remote_settings(self) -> None:
+        self.show_settings()
+        self.settings_win.open_page("remote")
 
     def show_remote(self) -> None:
         self._center_window(self.pair_win)
@@ -476,11 +493,15 @@ def run_remote_headless(
     use_tls: bool = True,
     sigil_out: Optional[str] = None,
     public_url: Optional[str] = None,
+    tunnel_enabled: Optional[bool] = None,
+    tunnel_token: Optional[str] = None,
 ) -> int:
     """Run Tchiko RC headless (no GTK display required) for servers / SSH sessions / containers.
 
     `public_url` (e.g. `https://my-host:8765`) replaces the auto-detected LAN address in the
     printed links; inside a container the detected address is the unreachable bridge IP.
+    When `tunnel_enabled` is True (or `remote.cloudflare_tunnel.enabled` is True in config),
+    launches a Cloudflare Tunnel (`cloudflared`) so Tchiko RC is reachable outside the network.
     While no device is paired, an expired one-time pairing link is re-issued automatically.
     """
     import time
@@ -492,7 +513,7 @@ def run_remote_headless(
     toolkit = LinuxSystemToolkit(cfg)
     engine = TchikoAgentEngine(cfg, toolkit)
 
-    last_state = {"connected": None, "safety_code": ""}
+    last_state = {"connected": None, "safety_code": "", "tunnel_url": ""}
 
     def _on_status(snap: dict) -> None:
         conn = bool(snap.get("connected"))
@@ -507,6 +528,13 @@ def run_remote_headless(
                 print(f"\n[Tchiko RC] Connected: {dev} ({ip})  |  Safety Code: {code}", flush=True)
             elif prev_conn is True:
                 print("\n[Tchiko RC] Client disconnected.", flush=True)
+        tun = snap.get("tunnel") or {}
+        t_url = str(tun.get("public_url") or "")
+        if t_url and t_url != last_state["tunnel_url"]:
+            prev_t_url = last_state["tunnel_url"]
+            last_state["tunnel_url"] = t_url
+            if prev_t_url:
+                print(f"\n[Tchiko RC] Cloudflare Tunnel URL updated: {t_url}", flush=True)
 
     service = RemoteControlService(
         config=cfg,
@@ -515,13 +543,46 @@ def run_remote_headless(
         port=port,
         use_tls=use_tls,
         on_status_change=_on_status,
+        tunnel_enabled=False,
+        tunnel_token=tunnel_token,
+        tunnel_public_url=public_url,
     )
     bound = service.start()
-    primary = (public_url or "").rstrip("/") or service.primary_url()
+
+    from tchiko.remote.tunnel import resolve_tunnel_token
+
+    cf_cfg = (cfg.data.get("remote") or {}).get("cloudflare_tunnel") or {}
+    configured_token = resolve_tunnel_token(tunnel_token or str(cf_cfg.get("tunnel_token") or ""))
+    want_tunnel = (
+        bool(tunnel_enabled)
+        if tunnel_enabled is not None
+        else (bool(configured_token) or bool(cf_cfg.get("enabled", False)))
+    )
+    tunnel_snap = service.tunnel_status()
+    if want_tunnel:
+        mode_hint = "named tunnel (token found)" if configured_token else "quick tunnel"
+        print(f"Starting Cloudflare Tunnel ({mode_hint})…", flush=True)
+        tunnel_snap = service.start_tunnel(
+            mode="named" if configured_token else None,
+            token=configured_token or None,
+            wait_timeout=20.0,
+        )
+        if tunnel_snap.get("state") == "running" and tunnel_snap.get("public_url"):
+            last_state["tunnel_url"] = str(tunnel_snap["public_url"])
+        elif tunnel_snap.get("error"):
+            print(f"[Tchiko RC] Cloudflare Tunnel warning: {tunnel_snap['error']}", file=sys.stderr, flush=True)
+
+    def _current_primary() -> str:
+        tun_url = service.tunnel.public_url
+        if tun_url:
+            return tun_url
+        return (public_url or "").rstrip("/") or service.primary_url()
+
     out_path = Path(sigil_out) if sigil_out else (PROJECT_ROOT / "config" / "tchiko_sigil.svg")
 
     def _issue_pairing() -> PairingSession:
         session = service.new_pairing_session()
+        primary = _current_primary()
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(session.svg(size=420), encoding="utf-8")
@@ -533,10 +594,14 @@ def run_remote_headless(
         return session
 
     print(f"Tchiko RC listening on port {bound} ({'HTTPS/WSS' if use_tls else 'HTTP/WS'})")
-    if public_url:
-        print(f"  Public URL   : {primary}")
-    for url in service.urls():
-        print(f"  Web App      : {url}")
+    if service.bound_tunnel_port is not None and service.bound_tunnel_port != bound:
+        print(f"  Tunnel Origin: http://localhost:{service.bound_tunnel_port}  (fixed loopback HTTP for Cloudflare Tunnel)")
+    if service.tunnel.public_url:
+        print(f"  Cloudflare   : {service.tunnel.public_url}  (outside-network access active)")
+    elif public_url:
+        print(f"  Public URL   : {(public_url or '').rstrip('/')}")
+    for url in service.local_urls():
+        print(f"  Local Web App: {url}")
     session: Optional[PairingSession]
     if service.status_snapshot().get("paired"):
         print("  Paired device on record: reconnect from it. Tap Unpair in the web app to pair a new one.")
@@ -649,7 +714,35 @@ def main() -> int:
         default=os.environ.get("TCHIKO_RC_TLS_KEY") or None,
         help="Path to a custom TLS private key PEM file for Tchiko RC (e.g. Let's Encrypt privkey.pem)",
     )
+    parser.add_argument(
+        "--rc-tunnel",
+        action="store_true",
+        default=os.environ.get("TCHIKO_RC_TUNNEL", "").strip().lower() in ("1", "true", "yes", "on"),
+        help="Expose Tchiko RC outside the local network using Cloudflare Tunnel (cloudflared)",
+    )
+    parser.add_argument(
+        "--rc-tunnel-token",
+        type=str,
+        default=os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or os.environ.get("TCHIKO_CF_TUNNEL_TOKEN") or None,
+        help="Cloudflare Zero Trust named tunnel token (implies named tunnel mode; env: CLOUDFLARE_TUNNEL_TOKEN)",
+    )
+    parser.add_argument(
+        "--rc-tunnel-install",
+        action="store_true",
+        help="Download and verify the official Linux cloudflared binary into ~/.local/bin/cloudflared and exit",
+    )
     args = parser.parse_args()
+
+    if args.rc_tunnel_install:
+        from tchiko.remote.tunnel import install_cloudflared
+
+        print("Downloading official Linux cloudflared binary to ~/.local/bin/cloudflared…")
+        ok, msg = install_cloudflared()
+        if ok:
+            print(f"✅ {msg}")
+            return 0
+        print(f"❌ {msg}", file=sys.stderr)
+        return 1
 
     if args.validate_config:
         cfg = ConfigManager()
@@ -670,12 +763,16 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
+    tunnel_override: Optional[bool] = True if (args.rc_tunnel or args.rc_tunnel_token) else None
+
     if args.remote:
         return run_remote_headless(
             port=args.rc_port,
             use_tls=not args.rc_no_tls,
             sigil_out=args.sigil_out,
             public_url=args.rc_public_url,
+            tunnel_enabled=tunnel_override,
+            tunnel_token=args.rc_tunnel_token,
         )
 
     app = TchikoApplication(
@@ -683,6 +780,9 @@ def main() -> int:
         open_settings=args.open_settings,
         open_remote=args.open_remote,
         rc_port=args.rc_port,
+        rc_tunnel=tunnel_override,
+        rc_tunnel_token=args.rc_tunnel_token,
+        rc_public_url=args.rc_public_url,
     )
     app.run()
     return 0

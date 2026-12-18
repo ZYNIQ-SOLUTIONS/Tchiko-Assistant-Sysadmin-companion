@@ -1,0 +1,42 @@
+{
+  "slug": "install-openrgb",
+  "title": "Install Openrgb",
+  "description": "Learned from: install openrgb",
+  "category": "packages",
+  "triggers": [
+    "install",
+    "install-openrgb",
+    "openrgb"
+  ],
+  "parameters": {
+    "cwd": {
+      "type": "string",
+      "description": "Working directory",
+      "default": "~"
+    }
+  },
+  "maturity": "DRAFT",
+  "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+  "version": 1,
+  "enabled": true,
+  "source_prompt": "install openrgb",
+  "created_at": 1797538236.6669319,
+  "updated_at": 1797546963.771301,
+  "stats": {
+    "runs": 3,
+    "successes": 2,
+    "failures": 1,
+    "consecutive_failures": 1,
+    "recoveries": 0,
+    "avg_duration_ms": 6410,
+    "last_run_at": 1797546963.771301,
+    "last_error": "Step 1 failed with exit code 126\n\n[Step 1/4] $ pkexec apt-get install -y openrgb (exit=126)\nError executing command as another user: Request dismissed"
+  },
+  "evolution_notes": [
+    {
+      "version": 1,
+      "ts": 1797538236.6669319,
+      "note": "Synthesized from verified multi-step episode"
+    }
+  ]
+}

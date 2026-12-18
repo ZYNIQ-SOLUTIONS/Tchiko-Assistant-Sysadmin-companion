@@ -1,13 +1,57 @@
 {
-  "updated_at": 1795696145.9972258,
-  "count": 3,
+  "updated_at": 1797546963.7719572,
+  "count": 9,
   "items": [
+    {
+      "slug": "now-turn-fans-light",
+      "title": "Now Turn Fans Light",
+      "category": "networking",
+      "maturity": "HARDENED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 6,
+      "success_rate": 1.0
+    },
     {
       "slug": "disk-space-auditor",
       "title": "Disk & Directory Space Auditor",
       "category": "system",
       "maturity": "VERIFIED",
       "risk_tier": "SAFE_READONLY",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "install-obsidian",
+      "title": "Install Obsidian",
+      "category": "packages",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-mozilla-type-facebook",
+      "title": "Open Mozilla Type Facebook",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-was-land-navigate",
+      "title": "Open Was Land Navigate",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
       "version": 1,
       "enabled": true,
       "runs": 0,
@@ -34,6 +78,28 @@
       "enabled": true,
       "runs": 0,
       "success_rate": 1.0
+    },
+    {
+      "slug": "install-openrgb",
+      "title": "Install Openrgb",
+      "category": "packages",
+      "maturity": "DRAFT",
+      "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+      "version": 1,
+      "enabled": true,
+      "runs": 3,
+      "success_rate": 0.6667
+    },
+    {
+      "slug": "try-open-mozilla-using",
+      "title": "Try Open Mozilla Using",
+      "category": "networking",
+      "maturity": "DRAFT",
+      "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 0.0
     }
   ]
 }

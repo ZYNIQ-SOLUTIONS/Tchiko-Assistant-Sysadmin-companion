@@ -14,9 +14,18 @@ export function consumeHashPairToken() {
   try {
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   } catch {}
+  return decodeManualPairCode(match[1]);
+}
+
+/** Accept a raw pair code or a full one-step link (`…#pair=<code>`). */
+export function decodeManualPairCode(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const linked = text.match(/pair=([A-Za-z0-9_-]+)/);
+  const token = (linked ? linked[1] : text).replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9_-]{18,80}$/.test(token)) return null;
   try {
-    const raw = b64uDecode(match[1]);
-    return parsePayload(raw);
+    return parsePayload(b64uDecode(token));
   } catch {
     return null;
   }
@@ -71,7 +80,7 @@ export class SigilCameraScanner {
   async start() {
     if (this._running) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.onError('Camera access requires HTTPS or localhost. You can still upload or paste a sigil image.');
+      this.onError('Camera access requires HTTPS or localhost. You can still connect by code.');
       return;
     }
     this.onState('starting');

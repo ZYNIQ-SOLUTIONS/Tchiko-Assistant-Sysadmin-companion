@@ -154,6 +154,18 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "enabled": True,
         "vision_model": "lfm3-vl:2b",
         "max_steps": 10,
+        "backend": "auto",
+        "mcp_server_url": "",
+        "use_atspi_invoke": False,
+    },
+    "remote": {
+        "cloudflare_tunnel": {
+            "enabled": False,
+            "mode": "quick",
+            "tunnel_token": "",
+            "public_url": "",
+            "protocol": "auto",
+        },
     },
 }
 
@@ -198,10 +210,14 @@ class ConfigManager:
             self.data["version"] = CURRENT_CONFIG_VERSION
             changed = True
         # Ensure newly added nested keys exist
-        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice", "desktop_control"):
+        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice", "desktop_control", "remote"):
             if not isinstance(self.data.get(section), dict):
                 self.data[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
                 changed = True
+        remote = self.data.get("remote")
+        if isinstance(remote, dict) and not isinstance(remote.get("cloudflare_tunnel"), dict):
+            remote["cloudflare_tunnel"] = copy.deepcopy(DEFAULT_SETTINGS["remote"]["cloudflare_tunnel"])
+            changed = True
         return changed
 
     def validate_config(self) -> List[str]:
@@ -245,6 +261,22 @@ class ConfigManager:
             steps = learning.get("max_loop_steps", 14)
             if not isinstance(steps, int) or not (1 <= steps <= 50):
                 errors.append(f"learning.max_loop_steps must be an int between 1 and 50, got {steps!r}.")
+
+        remote = self.data.get("remote")
+        if isinstance(remote, dict):
+            cf = remote.get("cloudflare_tunnel")
+            if cf is not None and not isinstance(cf, dict):
+                errors.append("remote.cloudflare_tunnel must be a JSON object.")
+            elif isinstance(cf, dict):
+                mode = cf.get("mode", "quick")
+                if mode not in ("quick", "named"):
+                    errors.append(f"remote.cloudflare_tunnel.mode must be 'quick' or 'named', got {mode!r}.")
+                proto = cf.get("protocol", "auto")
+                if proto not in ("auto", "http2", "quic"):
+                    errors.append(f"remote.cloudflare_tunnel.protocol must be 'auto', 'http2', or 'quic', got {proto!r}.")
+                pub = str(cf.get("public_url") or "").strip()
+                if pub and not (pub.startswith("https://") or pub.startswith("http://")):
+                    errors.append(f"remote.cloudflare_tunnel.public_url must start with https:// or http://, got {pub!r}.")
 
         return errors
 

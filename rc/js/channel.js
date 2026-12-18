@@ -280,7 +280,7 @@ export class TchikoChannel {
 
       ws.addEventListener('error', () => {
         if (!this._authenticated) {
-          fail('Could not reach Tchiko Desktop. Check that both devices are on the same network.', 'network');
+          fail('Could not reach Tchiko Desktop. Check that Tchiko is running and your network or Cloudflare Tunnel is active.', 'network');
         }
       });
 

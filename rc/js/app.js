@@ -4,7 +4,7 @@
 import { BoopFaceAvatar, COATS, MOODS } from './boopface.js';
 import { TchikoChannel } from './channel.js';
 import { renderMarkdownInto } from './markdown.js';
-import { SigilCameraScanner, consumeHashPairToken, decodeSigilFromBlob } from './scanner.js';
+import { SigilCameraScanner, consumeHashPairToken, decodeManualPairCode, decodeSigilFromBlob } from './scanner.js';
 import { RingGauge, copyText, iconSvg, showToast } from './ui.js';
 
 const STORAGE_KEY = 'tchiko_rc_pair_v1';
@@ -137,6 +137,7 @@ class TchikoRCApp {
   }
 
   init() {
+    this._initMobileChrome();
     this._initPairScreen();
     this._initAppShell();
     this._initPopovers();
@@ -158,9 +159,27 @@ class TchikoRCApp {
     }
   }
 
+  _initMobileChrome() {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const apply = () => {
+      document.documentElement.classList.toggle('native-mobile', mq.matches);
+    };
+    mq.addEventListener('change', apply);
+    apply();
+  }
+
+  _tapHaptic() {
+    try {
+      if (navigator.vibrate) navigator.vibrate(8);
+    } catch {}
+  }
+
   // ── Pair screen ────────────────────────────────────────────────────────────
   _initPairScreen() {
-    this.avatars.pair = new BoopFaceAvatar($('pair-boopface'), { size: 96, coat: 'phantom_cyan' });
+    const pairSize = window.matchMedia('(max-width: 767px)').matches
+      ? Math.min(300, Math.round(window.innerWidth * 0.72))
+      : 180;
+    this.avatars.pair = new BoopFaceAvatar($('pair-boopface'), { size: pairSize, coat: 'phantom_cyan' });
 
     const videoEl = $('scanner-video');
     this.scanner = new SigilCameraScanner(videoEl, {
@@ -184,6 +203,10 @@ class TchikoRCApp {
     });
 
     $('btn-scan-sigil').addEventListener('click', () => {
+      if ($('pair-action-rail').classList.contains('mode-code')) {
+        this._setPairMode('scan');
+        return;
+      }
       this._setPairError('');
       $('scanner-overlay').hidden = false;
       this.scanner.start();
@@ -195,7 +218,6 @@ class TchikoRCApp {
     });
 
     const fileInput = $('sigil-file-input');
-    $('btn-upload-sigil').addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files && fileInput.files[0];
       fileInput.value = '';
@@ -229,6 +251,70 @@ class TchikoRCApp {
       $('saved-pair-card').hidden = true;
       showToast('Cleared saved device pairing');
     });
+
+    $('manual-code-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!$('pair-action-rail').classList.contains('mode-code')) {
+        this._setPairMode('code');
+        return;
+      }
+      this._connectWithManualCode($('manual-code-input').value);
+    });
+    $('btn-manual-connect').addEventListener('click', () => {
+      if (!$('pair-action-rail').classList.contains('mode-code')) {
+        this._setPairMode('code');
+        return;
+      }
+      this._connectWithManualCode($('manual-code-input').value);
+    });
+    this._bindPairCompanionFollow();
+  }
+
+  _setPairMode(mode) {
+    const rail = $('pair-action-rail');
+    const code = mode === 'code';
+    rail.classList.toggle('mode-code', code);
+    const toggle = $('btn-manual-connect');
+    toggle.setAttribute('aria-expanded', code ? 'true' : 'false');
+    toggle.setAttribute('aria-label', code ? 'Connect' : 'Connect by code');
+    $('manual-code-input').tabIndex = code ? 0 : -1;
+    if (code) $('manual-code-input').focus();
+  }
+
+  _bindPairCompanionFollow() {
+    const screen = $('pair-screen');
+    const bay = document.querySelector('.specimen-bay');
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const place = (x, y) => {
+      const face = this.avatars.pair;
+      if (!face || screen.hidden) return;
+      const look = face.lookAt(x, y);
+      if (reduced || !bay) return;
+      bay.style.transform = `translate(${(look.x * 14).toFixed(1)}px, ${(look.y * 10).toFixed(1)}px)`;
+    };
+    const reset = () => {
+      const face = this.avatars.pair;
+      if (face) {
+        face.targetX = 0;
+        face.targetY = 0;
+      }
+      if (bay) bay.style.transform = '';
+    };
+    screen.addEventListener('pointerdown', (ev) => place(ev.clientX, ev.clientY));
+    screen.addEventListener('pointermove', (ev) => place(ev.clientX, ev.clientY));
+    screen.addEventListener('pointerleave', reset);
+    screen.addEventListener('pointercancel', reset);
+  }
+
+  _connectWithManualCode(raw) {
+    const decoded = decodeManualPairCode(raw);
+    if (!decoded) {
+      this._setPairError('That code is not a Tchiko pairing code. Paste the one-step link or the code from Tchiko Desktop.');
+      $('manual-code-input').focus();
+      return;
+    }
+    this._setPairError('');
+    this._connectWithSigil(decoded);
   }
 
   _initGlobalPaste() {
@@ -244,6 +330,13 @@ class TchikoRCApp {
             return;
           }
         }
+      }
+      const text = e.clipboardData && e.clipboardData.getData('text');
+      const target = e.target;
+      const typingCode = target && target.id === 'manual-code-input';
+      if (!typingCode && text && decodeManualPairCode(text)) {
+        e.preventDefault();
+        this._connectWithManualCode(text);
       }
     });
   }
@@ -284,7 +377,8 @@ class TchikoRCApp {
     $('pair-busy').hidden = !busy;
     if (label) $('pair-busy-label').textContent = label;
     $('btn-scan-sigil').disabled = busy;
-    $('btn-upload-sigil').disabled = busy;
+    $('btn-manual-connect').disabled = busy;
+    $('manual-code-input').disabled = busy;
   }
 
   // ── Connection lifecycle ───────────────────────────────────────────────────
@@ -565,6 +659,7 @@ class TchikoRCApp {
     $('btn-send').addEventListener('click', () => this._submitComposer());
     this._syncSend = syncSend;
     this._initRcVoice();
+    $('app-shell').setAttribute('data-view', this.state.view || 'chat');
 
     // Activity clear & client-side filter chips
     $('btn-clear-activity').addEventListener('click', () => {
@@ -848,13 +943,22 @@ class TchikoRCApp {
   }
 
   _switchView(view) {
+    if (view !== this.state.view) this._tapHaptic();
     this.state.view = view;
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.nav === view);
     });
+    $('app-shell')?.setAttribute('data-view', view);
     for (const v of ['chat', 'system', 'experiences', 'activity', 'settings']) {
       const panel = $(`view-${v}`);
-      if (panel) panel.hidden = v !== view;
+      if (!panel) continue;
+      const show = v === view;
+      panel.hidden = !show;
+      if (show && document.documentElement.classList.contains('native-mobile')) {
+        panel.classList.remove('view-enter');
+        void panel.offsetWidth;
+        panel.classList.add('view-enter');
+      }
     }
     if (view === 'system') this._send({ type: 'request_telemetry' });
     if (view === 'experiences') {
@@ -968,6 +1072,9 @@ class TchikoRCApp {
       case 'config_updated':
         this._applyConfig(msg.config);
         break;
+      case 'tunnel_status':
+        this._applyTransportLabel(msg.tunnel, this.state.viaProxy);
+        break;
       case 'experiences_sync':
         this._applyExperiencesSync(msg.experiences, msg.learning_metrics);
         break;
@@ -1074,6 +1181,21 @@ class TchikoRCApp {
     }
   }
 
+  _applyTransportLabel(tunnel, viaProxy) {
+    const el = $('session-transport-label');
+    if (!el) return;
+    const isTryCf = window.location.hostname.endsWith('.trycloudflare.com');
+    const tunRunning = Boolean(tunnel && tunnel.state === 'running');
+    if (isTryCf || (tunRunning && viaProxy)) {
+      const mode = tunnel && tunnel.mode === 'named' ? 'Named' : 'Quick';
+      el.textContent = `Cloudflare Tunnel (${mode})`;
+    } else if (viaProxy) {
+      el.textContent = 'Reverse Proxy / Tunnel';
+    } else {
+      el.textContent = 'Direct LAN';
+    }
+  }
+
   _applyStateSync(sync) {
     this.state.host = sync.host || this.state.host;
     this.state.safetyCode = sync.safety_code || this.state.safetyCode;
@@ -1086,6 +1208,8 @@ class TchikoRCApp {
     $('session-engine-label').textContent = this.state.engineLabel || 'Antigravity';
     $('safety-code-value').textContent = this.state.safetyCode;
     $('remote-safety-code').textContent = this.state.safetyCode;
+    this.state.viaProxy = Boolean(sync.via_proxy);
+    this._applyTransportLabel(sync.tunnel, this.state.viaProxy);
 
     if (sync.cwd) this._setCwd(sync.cwd);
     if (sync.telemetry) this._applyTelemetry(sync.telemetry);

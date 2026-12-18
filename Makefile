@@ -4,7 +4,7 @@
 
 PYTHON ?= python3
 
-.PHONY: help run chat settings remote remote-headless self-test test doctor export-svg lint typecheck install-desktop docker-build docker-run clean
+.PHONY: help run chat settings remote remote-headless remote-tunnel install-cloudflared self-test test doctor export-svg lint typecheck install-desktop docker-build docker-run clean
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' pyproject.toml)
 IMAGE ?= ghcr.io/zyniq-solutions/tchiko-assistant
@@ -26,6 +26,12 @@ remote: ## Launch Tchiko with the Tchiko RC Tele-Command Link pairing window ope
 
 remote-headless: ## Run Tchiko RC in headless HTTPS/WSS server mode (port 8765)
 	$(PYTHON) main.py --remote
+
+remote-tunnel: ## Run Tchiko RC headless with Cloudflare Tunnel for outside-network access
+	$(PYTHON) main.py --remote --rc-tunnel
+
+install-cloudflared: ## Download official Linux cloudflared binary to ~/.local/bin/cloudflared
+	$(PYTHON) main.py --rc-tunnel-install
 
 self-test: ## Run the end-to-end subsystem self-test & export canonical SVGs
 	$(PYTHON) main.py --self-test

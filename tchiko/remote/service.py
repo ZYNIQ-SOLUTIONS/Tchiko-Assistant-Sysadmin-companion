@@ -52,6 +52,7 @@ from .crypto import (
 )
 from .server import RemoteHttpWsServer, WebSocketClosed, WebSocketConnection
 from .sigil import SigilPayload, render_svg
+from .tunnel import CloudflareTunnelManager, install_cloudflared as _install_cloudflared, resolve_tunnel_token
 
 PAIR_TTL_SEC = 120.0
 MAX_PENDING_HANDSHAKES = 4
@@ -60,6 +61,7 @@ RATE_WINDOW_SEC = 60.0
 RATE_MAX_FAILURES = 12
 MAX_ACTIVITY_LOG = 300
 DEFAULT_RC_PORT = 8765
+DEFAULT_RC_TUNNEL_PORT = 8766
 
 
 @dataclass
@@ -113,6 +115,12 @@ class RemoteControlService:
         on_status_change: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_remote_mood: Optional[Callable[[str], None]] = None,
         on_remote_prompt_mirror: Optional[Callable[[str, str], None]] = None,
+        tunnel_enabled: Optional[bool] = None,
+        tunnel_mode: Optional[str] = None,
+        tunnel_token: Optional[str] = None,
+        tunnel_public_url: Optional[str] = None,
+        tunnel_local_port: Optional[int] = None,
+        tunnel_manager: Optional[CloudflareTunnelManager] = None,
     ) -> None:
         self.config = config
         self.toolkit = toolkit
@@ -120,6 +128,14 @@ class RemoteControlService:
         self.host = host
         self.port = port
         self.use_tls = use_tls
+        # Fixed localhost-only plain HTTP port for Cloudflare Tunnel / local reverse proxies
+        # (avoids self-signed TLS 502 errors and changing LAN IPs).
+        if tunnel_local_port is not None:
+            self.tunnel_local_port: Optional[int] = tunnel_local_port
+        elif use_tls:
+            self.tunnel_local_port = 0 if port == 0 else (DEFAULT_RC_TUNNEL_PORT if port == DEFAULT_RC_PORT else port + 1)
+        else:
+            self.tunnel_local_port = None
         self.static_dir = static_dir or (PROJECT_ROOT / "rc")
         self.pair_store_path = pair_store_path or (PROJECT_ROOT / "config" / "rc_pair.json")
         self.cert_dir = cert_dir or (Path.home() / ".config" / "tchiko")
@@ -128,12 +144,19 @@ class RemoteControlService:
         self._on_remote_mood = on_remote_mood
         self._on_remote_prompt_mirror = on_remote_prompt_mirror
 
+        self._tunnel_enabled_override = tunnel_enabled
+        self._tunnel_mode_override = tunnel_mode
+        self._tunnel_token_override = tunnel_token
+        self._tunnel_public_url_override = tunnel_public_url
+        self.tunnel = tunnel_manager or CloudflareTunnelManager(on_state_change=self._on_tunnel_state_change)
+
         self._lock = threading.RLock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ready_event = threading.Event()
         self._start_error: Optional[BaseException] = None
         self._server: Optional[RemoteHttpWsServer] = None
+        self._tunnel_http_server: Optional[RemoteHttpWsServer] = None
 
         self._pairing: Optional[PairingSession] = None
         self._paired_device: Optional[Dict[str, Any]] = self._load_paired_device()
@@ -168,10 +191,16 @@ class RemoteControlService:
         self._ready_event.wait(timeout=15.0)
         if self._start_error is not None:
             raise self._start_error
+        if self._should_auto_start_tunnel():
+            self.start_tunnel(wait_timeout=0.0)
         return self.bound_port
 
     def stop(self) -> None:
-        """Cleanly shut down active connection, tasks, and the asyncio loop."""
+        """Cleanly shut down active connection, Cloudflare Tunnel, tasks, and the asyncio loop."""
+        try:
+            self.tunnel.stop(emit=False)
+        except Exception:
+            pass
         try:
             self.config.unsubscribe(self._on_config_changed)
         except Exception:
@@ -199,15 +228,178 @@ class RemoteControlService:
     def bound_port(self) -> int:
         return self._server.bound_port if self._server is not None else self.port
 
-    def urls(self) -> List[str]:
+    @property
+    def bound_tunnel_port(self) -> Optional[int]:
+        if self._tunnel_http_server is not None:
+            return self._tunnel_http_server.bound_port
+        return self.bound_port if not self.use_tls else self.tunnel_local_port
+
+    def local_origin_url(self) -> str:
+        scheme = "https" if self.use_tls else "http"
+        return f"{scheme}://127.0.0.1:{self.bound_port}"
+
+    def tunnel_origin_url(self) -> str:
+        """Fixed loopback-only HTTP URL for Cloudflare Tunnel (`http://127.0.0.1:8766`)."""
+        if self._tunnel_http_server is not None:
+            return f"http://127.0.0.1:{self._tunnel_http_server.bound_port}"
+        return self.local_origin_url()
+
+    def local_urls(self) -> List[str]:
         if self._server is not None:
             return self._server.urls()
         scheme = "https" if self.use_tls else "http"
         return [f"{scheme}://localhost:{self.port}"]
 
+    def urls(self) -> List[str]:
+        local = self.local_urls()
+        pub = self.tunnel.public_url
+        if pub:
+            return [pub] + [u for u in local if u != pub]
+        return local
+
     def primary_url(self) -> str:
+        pub = self.tunnel.public_url
+        if pub:
+            return pub
         all_urls = self.urls()
         return all_urls[0] if all_urls else f"https://localhost:{self.bound_port}"
+
+    # ── Cloudflare Tunnel integration ────────────────────────────────────────
+    def _tunnel_config(self) -> Dict[str, Any]:
+        remote_cfg = self.config.data.get("remote", {})
+        cf = remote_cfg.get("cloudflare_tunnel", {}) if isinstance(remote_cfg, dict) else {}
+        return cf if isinstance(cf, dict) else {}
+
+    def configured_tunnel_token(self) -> str:
+        """Return the configured Cloudflare Tunnel token (override, settings.json, or env)."""
+        cf = self._tunnel_config()
+        raw = self._tunnel_token_override if self._tunnel_token_override is not None else str(cf.get("tunnel_token") or "")
+        return resolve_tunnel_token(raw)
+
+    def _should_auto_start_tunnel(self) -> bool:
+        if self._tunnel_enabled_override is not None:
+            return bool(self._tunnel_enabled_override)
+        if self.configured_tunnel_token():
+            return True
+        return bool(self._tunnel_config().get("enabled", False))
+
+    def ensure_tunnel_for_token(self, wait_timeout: float = 0.0) -> Dict[str, Any]:
+        """Always check for a configured token: use Cloudflare Tunnel if present, else local link."""
+        if self._server is None:
+            return self.tunnel_status()
+        if self._tunnel_enabled_override is False:
+            return self.tunnel_status()
+
+        cf = self._tunnel_config()
+        tok = self.configured_tunnel_token()
+        pub = (
+            self._tunnel_public_url_override
+            if self._tunnel_public_url_override is not None
+            else str(cf.get("public_url") or "")
+        ).strip().rstrip("/")
+
+        if tok:
+            needs_start = (
+                self.tunnel.state not in ("starting", "running")
+                or self.tunnel.mode != "named"
+                or self.tunnel.active_token != tok
+                or self.tunnel.configured_public_url != pub
+            )
+            if needs_start:
+                return self.start_tunnel(
+                    mode="named",
+                    token=tok,
+                    public_url=pub,
+                    wait_timeout=wait_timeout,
+                    persist=False,
+                )
+        else:
+            if self.tunnel.state in ("starting", "running") and self.tunnel.mode == "named":
+                self.stop_tunnel(persist=False)
+        return self.tunnel_status()
+
+    def _allowed_origins(self) -> List[str]:
+        out: List[str] = []
+        for url in (
+            self.tunnel.public_url,
+            self._tunnel_public_url_override or "",
+            str(self._tunnel_config().get("public_url") or ""),
+            os.environ.get("TCHIKO_RC_PUBLIC_URL", ""),
+        ):
+            u = url.strip().rstrip("/")
+            if u and u not in out:
+                out.append(u)
+        return out
+
+    def _on_tunnel_state_change(self, snap: Dict[str, Any]) -> None:
+        self._emit_status()
+        self._schedule_send({"type": "tunnel_status", "tunnel": snap})
+
+    def tunnel_status(self) -> Dict[str, Any]:
+        return self.tunnel.status_snapshot()
+
+    def start_tunnel(
+        self,
+        mode: Optional[str] = None,
+        token: Optional[str] = None,
+        public_url: Optional[str] = None,
+        protocol: Optional[str] = None,
+        wait_timeout: float = 0.0,
+        persist: bool = False,
+    ) -> Dict[str, Any]:
+        """Start the Cloudflare Tunnel pointing at this Tchiko RC server."""
+        cf = self._tunnel_config()
+        resolved_token = resolve_tunnel_token(
+            token if token is not None else (self._tunnel_token_override or str(cf.get("tunnel_token") or ""))
+        )
+        eff_mode = (
+            mode
+            or self._tunnel_mode_override
+            or ("named" if resolved_token else str(cf.get("mode") or "quick"))
+        )
+        eff_pub = (
+            public_url
+            if public_url is not None
+            else (self._tunnel_public_url_override or str(cf.get("public_url") or ""))
+        )
+        eff_proto = protocol or str(cf.get("protocol") or "auto")
+
+        if persist:
+            rem = self.config.data.setdefault("remote", {})
+            cf_dst = rem.setdefault("cloudflare_tunnel", {})
+            cf_dst["enabled"] = True
+            cf_dst["mode"] = eff_mode
+            if public_url is not None:
+                cf_dst["public_url"] = eff_pub
+            if protocol is not None:
+                cf_dst["protocol"] = eff_proto
+            self.config.save(notify=True)
+
+        origin = self.tunnel_origin_url()
+        return self.tunnel.start(
+            local_url=origin,
+            mode=eff_mode,
+            token=resolved_token,
+            public_url=eff_pub,
+            protocol=eff_proto,
+            no_tls_verify=origin.startswith("https://"),
+            wait_timeout=wait_timeout,
+        )
+
+    def stop_tunnel(self, persist: bool = False) -> None:
+        """Stop the Cloudflare Tunnel and return to LAN-only access."""
+        if persist:
+            rem = self.config.data.setdefault("remote", {})
+            cf_dst = rem.setdefault("cloudflare_tunnel", {})
+            cf_dst["enabled"] = False
+            self.config.save(notify=True)
+        self.tunnel.stop()
+
+    def install_cloudflared(self) -> Tuple[bool, str]:
+        """Download and verify the official Linux `cloudflared` binary in `~/.local/bin/cloudflared`."""
+        ok, msg = _install_cloudflared()
+        self._emit_status()
+        return ok, msg
 
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()
@@ -221,8 +413,20 @@ class RemoteControlService:
                 port=self.port,
                 cert_dir=self.cert_dir,
                 use_tls=self.use_tls,
+                allowed_origins_provider=self._allowed_origins,
             )
             loop.run_until_complete(self._server.start())
+            if self.tunnel_local_port is not None:
+                self._tunnel_http_server = RemoteHttpWsServer(
+                    static_dir=self.static_dir,
+                    ws_handler=self._handle_ws,
+                    host="127.0.0.1",
+                    port=self.tunnel_local_port,
+                    cert_dir=self.cert_dir,
+                    use_tls=False,
+                    allowed_origins_provider=self._allowed_origins,
+                )
+                loop.run_until_complete(self._tunnel_http_server.start())
             self._telemetry_task = loop.create_task(self._telemetry_loop())
         except BaseException as exc:
             self._start_error = exc
@@ -248,6 +452,9 @@ class RemoteControlService:
         self._active = None
         if active is not None:
             await active.ws.close(1001, "Server shutting down")
+        if self._tunnel_http_server is not None:
+            await self._tunnel_http_server.stop()
+            self._tunnel_http_server = None
         if self._server is not None:
             await self._server.stop()
 
@@ -280,7 +487,10 @@ class RemoteControlService:
             return {
                 "running": self._server is not None,
                 "urls": self.urls(),
+                "local_urls": self.local_urls(),
+                "tunnel_origin_url": self.tunnel_origin_url(),
                 "primary_url": self.primary_url(),
+                "tunnel": self.tunnel_status(),
                 "connected": active is not None,
                 "device_name": active.device_name if active else (paired.get("device_name") if paired else ""),
                 "device_id": active.device_id if active else (paired.get("device_id") if paired else ""),
@@ -370,6 +580,13 @@ class RemoteControlService:
 
     def _on_config_changed(self, data: Dict[str, Any]) -> None:
         self._schedule_send({"type": "config_updated", "config": self._public_config(data)})
+        if self._server is not None and self._tunnel_enabled_override is None:
+            threading.Thread(
+                target=self.ensure_tunnel_for_token,
+                kwargs={"wait_timeout": 0.0},
+                name="tchiko-cf-sync",
+                daemon=True,
+            ).start()
 
     def _on_experiences_changed(self, _event: str, _exp: Any) -> None:
         self._schedule_send({"type": "experiences_sync", **self._build_experiences_payload()})
@@ -1199,6 +1416,8 @@ class RemoteControlService:
             "pending_approvals": pending,
             "experiences": exp_payload["experiences"],
             "learning_metrics": exp_payload["learning_metrics"],
+            "tunnel": self.tunnel_status(),
+            "via_proxy": bool(getattr(getattr(client, "ws", None), "via_proxy", False)),
         }
 
     def _display_cwd(self) -> str:
@@ -1208,11 +1427,21 @@ class RemoteControlService:
 
     @staticmethod
     def _public_config(data: Dict[str, Any]) -> Dict[str, Any]:
+        cf = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
         return {
             "permissions": data.get("permissions", {}),
             "agent": {"model": data.get("agent", {}).get("model", "gemini-2.5-pro")},
             "learning": data.get("learning", {}),
             "ghost_widget": data.get("ghost_widget", {}),
+            "remote": {
+                "cloudflare_tunnel": {
+                    "enabled": bool(cf.get("enabled", False)),
+                    "mode": str(cf.get("mode") or "quick"),
+                    "public_url": str(cf.get("public_url") or ""),
+                    "protocol": str(cf.get("protocol") or "auto"),
+                    "has_token": bool(resolve_tunnel_token(str(cf.get("tunnel_token") or ""))),
+                }
+            },
         }
 
 

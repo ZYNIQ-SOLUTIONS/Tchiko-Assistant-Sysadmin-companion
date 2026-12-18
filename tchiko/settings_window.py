@@ -19,11 +19,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager
-from .desktop_agent import VISION_MODELS
+from .desktop_agent import DESKTOP_BACKENDS, VISION_MODELS
+from .remote.tunnel import find_cloudflared, install_cloudflared, normalize_tunnel_token
 from .svg_ghost_renderer import SvgGhostRenderer
 from .voice_engine import VOICE_CHOICES, VOICE_MODELS
 
@@ -50,13 +52,21 @@ MODELS = ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-next", "antigravity-defa
 class TchikoSettingsWindow(Gtk.Window):
     """Preferences for access control, the agent and the floating companion."""
 
-    def __init__(self, config: ConfigManager, on_test_voice: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        config: ConfigManager,
+        on_test_voice: Optional[Any] = None,
+        on_open_remote: Optional[Any] = None,
+    ) -> None:
         super().__init__(title="Tchiko Settings")
         self.config = config
         self.on_test_voice = on_test_voice
+        self.on_open_remote = on_open_remote
         self._updating_ui = False
+        self._installing_cf = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
+        self._nav_buttons: Dict[str, Gtk.RadioButton] = {}
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
@@ -96,6 +106,7 @@ class TchikoSettingsWindow(Gtk.Window):
             ("access", "security-high-symbolic", "Access", self._build_access_page),
             ("agent", "applications-engineering-symbolic", "Agent", self._build_agent_page),
             ("companion", "preferences-desktop-appearance-symbolic", "Companion", self._build_companion_page),
+            ("remote", "network-transmit-receive-symbolic", "Tchiko RC", self._build_remote_page),
         ):
             self.stack.add_named(self._scrolled(builder()), page_id)
             btn = Gtk.RadioButton.new_from_widget(group)
@@ -106,6 +117,7 @@ class TchikoSettingsWindow(Gtk.Window):
             row.pack_start(Gtk.Label(label=title, xalign=0.0), True, True, 0)
             btn.add(row)
             btn.connect("toggled", lambda b, pid=page_id: b.get_active() and self.stack.set_visible_child_name(pid))
+            self._nav_buttons[page_id] = btn
             sidebar.pack_start(btn, False, False, 0)
 
         self.status_lbl = Gtk.Label(xalign=0.0)
@@ -380,6 +392,30 @@ class TchikoSettingsWindow(Gtk.Window):
         vision = self._group(page, "Visual Desktop Control (Computer Use)")
         self.vision_model_combo = self._combo([(m, m) for m in VISION_MODELS])
         self._row(vision, "Vision model", "Local Ollama vision model that sees the screen and guides the cursor", self.vision_model_combo)
+        self.desktop_backend_combo = self._combo(list(DESKTOP_BACKENDS))
+        self._row(
+            vision,
+            "Input backend",
+            "Host driver (Wayland/X11) or Streamable HTTP MCP (Hugging Face screenenv / Direct Host MCP)",
+            self.desktop_backend_combo,
+        )
+        self.desktop_mcp_url_entry = Gtk.Entry()
+        self.desktop_mcp_url_entry.set_placeholder_text("http://127.0.0.1:7860/mcp")
+        self.desktop_mcp_url_entry.set_width_chars(28)
+        self.desktop_mcp_url_entry.connect("changed", self._on_field_changed)
+        self._row(
+            vision,
+            "MCP server URL",
+            "Streamable HTTP endpoint for screenenv Docker sandbox or tchiko-desktop-mcp",
+            self.desktop_mcp_url_entry,
+        )
+        self.desktop_atspi_invoke_switch = self._switch()
+        self._row(
+            vision,
+            "AT-SPI background clicks",
+            "Invoke accessible buttons directly without moving your physical mouse cursor",
+            self.desktop_atspi_invoke_switch,
+        )
         self.vision_steps_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 25, 1)
         self.vision_steps_scale.set_draw_value(False)
         self.vision_steps_scale.set_size_request(220, -1)
@@ -388,6 +424,212 @@ class TchikoSettingsWindow(Gtk.Window):
         self.vision_steps_lbl.set_width_chars(6)
         self._row(vision, "Max visual steps", "Maximum Observe → Click/Type steps per desktop task", self._with_value(self.vision_steps_scale, self.vision_steps_lbl))
         return page
+
+    def open_page(self, page_id: str) -> None:
+        """Switch the settings window to a specific sidebar page (e.g. `'remote'`)."""
+        btn = self._nav_buttons.get(page_id)
+        if btn is not None:
+            btn.set_active(True)
+        self.stack.set_visible_child_name(page_id)
+
+    def _build_remote_page(self) -> Gtk.Widget:
+        page = self._page(
+            "Tchiko RC · Cloudflare Tunnel",
+            "Paste your Cloudflare Zero Trust tunnel token to access Tchiko RC from outside your network. "
+            "Whenever Tchiko RC runs, it automatically uses the tunnel if a token is set, or falls back to your local LAN link.",
+        )
+
+        self.cf_hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.cf_hero.get_style_context().add_class("tchiko-card")
+        self.cf_hero.get_style_context().add_class("tchiko-card-pad")
+        self.cf_hero.set_margin_top(12)
+        chip = Gtk.Box()
+        chip.set_valign(Gtk.Align.CENTER)
+        chip.get_style_context().add_class("tchiko-tile-icon")
+        chip.add(ui.icon("network-transmit-receive-symbolic", 20))
+        self.cf_hero.pack_start(chip, False, False, 0)
+        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.cf_hero_title = ui.label("", "title")
+        self.cf_hero_desc = ui.label("", "dim", wrap=True)
+        hero_text.pack_start(self.cf_hero_title, False, False, 0)
+        hero_text.pack_start(self.cf_hero_desc, False, False, 0)
+        self.cf_hero.pack_start(hero_text, True, True, 0)
+        if self.on_open_remote is not None:
+            open_rc_btn = Gtk.Button(label="Open Tchiko RC")
+            open_rc_btn.get_style_context().add_class("tchiko-primary")
+            open_rc_btn.set_valign(Gtk.Align.CENTER)
+            open_rc_btn.connect("clicked", lambda *_: self.on_open_remote())
+            self.cf_hero.pack_end(open_rc_btn, False, False, 0)
+        page.pack_start(self.cf_hero, False, False, 0)
+
+        cf_card = self._group(page, "Cloudflare Tunnel Token")
+
+        # Token entry + show/hide toggle
+        tok_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.cf_token_entry = Gtk.Entry()
+        self.cf_token_entry.set_visibility(False)
+        self.cf_token_entry.set_invisible_char("•")
+        self.cf_token_entry.set_placeholder_text("Paste tunnel token (eyJ…) or cloudflared command")
+        self.cf_token_entry.set_width_chars(30)
+        self.cf_token_entry.connect("activate", self._on_save_cf_tunnel)
+        tok_box.pack_start(self.cf_token_entry, True, True, 0)
+
+        self.cf_token_vis_btn = Gtk.ToggleButton(label="Show")
+        self.cf_token_vis_btn.get_style_context().add_class("tchiko-btn")
+        self.cf_token_vis_btn.connect("toggled", self._on_toggle_cf_token_vis)
+        tok_box.pack_start(self.cf_token_vis_btn, False, False, 0)
+
+        self._row(
+            cf_card,
+            "Tunnel token",
+            "Paste the token from Cloudflare Zero Trust (or the full `cloudflared service install ...` command).",
+            tok_box,
+            "dialog-password-symbolic",
+        )
+
+        self.cf_public_url_entry = Gtk.Entry()
+        self.cf_public_url_entry.set_placeholder_text("https://rc.yourdomain.com")
+        self.cf_public_url_entry.set_width_chars(30)
+        self.cf_public_url_entry.connect("activate", self._on_save_cf_tunnel)
+        self._row(
+            cf_card,
+            "Public URL (optional)",
+            "Custom hostname configured in Cloudflare Zero Trust, used for the QR code and One-Step Link.",
+            self.cf_public_url_entry,
+            "web-browser-symbolic",
+        )
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.cf_clear_btn = Gtk.Button(label="Clear Token")
+        self.cf_clear_btn.get_style_context().add_class("tchiko-btn")
+        self.cf_clear_btn.connect("clicked", self._on_clear_cf_tunnel)
+        btn_box.pack_start(self.cf_clear_btn, False, False, 0)
+
+        self.cf_save_btn = Gtk.Button(label="Save Tunnel Settings")
+        self.cf_save_btn.get_style_context().add_class("tchiko-primary")
+        self.cf_save_btn.connect("clicked", self._on_save_cf_tunnel)
+        btn_box.pack_start(self.cf_save_btn, False, False, 0)
+
+        self.cf_feedback_lbl = ui.label("", "dim", wrap=True)
+        self._row(
+            cf_card,
+            "Apply changes",
+            "Saving a token automatically activates the Cloudflare Tunnel; clearing it switches back to LAN.",
+            btn_box,
+        )
+
+        # cloudflared binary status row
+        bin_card = self._group(page, "Cloudflare Dashboard Setup & Runtime")
+
+        origin_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        origin_lbl = ui.label("http://localhost:8766", "tchiko-row-title")
+        origin_lbl.set_selectable(True)
+        origin_box.pack_start(origin_lbl, False, False, 0)
+        copy_origin_btn = Gtk.Button(label="Copy")
+        copy_origin_btn.get_style_context().add_class("tchiko-btn")
+        copy_origin_btn.connect("clicked", self._on_copy_tunnel_origin)
+        origin_box.pack_start(copy_origin_btn, False, False, 0)
+        self._row(
+            bin_card,
+            "Cloudflare Service URL (Fixed)",
+            "In Cloudflare Zero Trust → Public Hostname, set Type = HTTP and URL = localhost:8766 (loopback only, never changes with Wi-Fi).",
+            origin_box,
+            "network-server-symbolic",
+        )
+
+        bin_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.cf_bin_lbl = ui.label("", "dim")
+        bin_box.pack_start(self.cf_bin_lbl, False, False, 0)
+        self.cf_install_btn = Gtk.Button(label="Install cloudflared")
+        self.cf_install_btn.get_style_context().add_class("tchiko-primary")
+        self.cf_install_btn.connect("clicked", self._on_install_cloudflared)
+        bin_box.pack_start(self.cf_install_btn, False, False, 0)
+        self._row(
+            bin_card,
+            "cloudflared binary",
+            "Required on this machine to establish outbound Cloudflare Tunnels (no sudo needed).",
+            bin_box,
+            "utilities-terminal-symbolic",
+        )
+        self._refresh_cf_binary_status()
+        return page
+
+    def _refresh_cf_binary_status(self) -> None:
+        bin_path = find_cloudflared()
+        if bin_path:
+            self.cf_bin_lbl.set_text(f"Installed ({bin_path})")
+            self.cf_install_btn.set_no_show_all(True)
+            self.cf_install_btn.hide()
+        else:
+            self.cf_bin_lbl.set_text("Not installed")
+            self.cf_install_btn.set_no_show_all(False)
+            self.cf_install_btn.show()
+
+    def _on_toggle_cf_token_vis(self, btn: Gtk.ToggleButton) -> None:
+        visible = btn.get_active()
+        self.cf_token_entry.set_visibility(visible)
+        btn.set_label("Hide" if visible else "Show")
+
+    def _on_save_cf_tunnel(self, *_args: Any) -> None:
+        raw_tok = self.cf_token_entry.get_text()
+        clean_tok = normalize_tunnel_token(raw_tok)
+        pub_url = self.cf_public_url_entry.get_text().strip().rstrip("/")
+        if pub_url and not (pub_url.startswith("https://") or pub_url.startswith("http://")):
+            pub_url = "https://" + pub_url
+
+        rem = self.config.data.setdefault("remote", {})
+        cf = rem.setdefault("cloudflare_tunnel", {})
+        cf["tunnel_token"] = clean_tok
+        cf["public_url"] = pub_url
+        if clean_tok:
+            cf["enabled"] = True
+            cf["mode"] = "named"
+        else:
+            cf["enabled"] = False
+            cf["mode"] = "quick"
+        self.config.save(notify=True)
+
+        self.cf_save_btn.set_label("Saved!")
+        GLib.timeout_add(1600, lambda: (self.cf_save_btn.set_label("Save Tunnel Settings"), False)[1])
+
+    def _on_clear_cf_tunnel(self, *_args: Any) -> None:
+        rem = self.config.data.setdefault("remote", {})
+        cf = rem.setdefault("cloudflare_tunnel", {})
+        cf["tunnel_token"] = ""
+        cf["public_url"] = ""
+        cf["enabled"] = False
+        cf["mode"] = "quick"
+        self.config.save(notify=True)
+
+    def _on_copy_tunnel_origin(self, btn: Gtk.Button) -> None:
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("http://localhost:8766", -1)
+        btn.set_label("Copied!")
+        GLib.timeout_add(1600, lambda: (btn.set_label("Copy"), False)[1])
+
+    def _on_install_cloudflared(self, btn: Gtk.Button) -> None:
+        if self._installing_cf:
+            return
+        self._installing_cf = True
+        btn.set_sensitive(False)
+        btn.set_label("Installing…")
+        self.cf_bin_lbl.set_text("Downloading cloudflared…")
+
+        def _worker() -> None:
+            ok, msg = install_cloudflared()
+
+            def _done() -> bool:
+                self._installing_cf = False
+                btn.set_sensitive(True)
+                btn.set_label("Install cloudflared")
+                if ok:
+                    self._refresh_cf_binary_status()
+                else:
+                    self.cf_bin_lbl.set_text(msg)
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-settings-cf-install").start()
 
     @staticmethod
     def _with_value(scale: Gtk.Scale, value_lbl: Gtk.Label) -> Gtk.Box:
@@ -461,7 +703,35 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
             dc_cfg = data.get("desktop_control", {})
             self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "lfm3-vl:2b")))
+            self.desktop_backend_combo.set_active_id(str(dc_cfg.get("backend", "auto")))
+            self.desktop_mcp_url_entry.set_text(str(dc_cfg.get("mcp_server_url", "")))
+            self.desktop_atspi_invoke_switch.set_active(bool(dc_cfg.get("use_atspi_invoke", False)))
             self.vision_steps_scale.set_value(float(dc_cfg.get("max_steps", 10)))
+
+            cf_cfg = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
+            saved_tok = str(cf_cfg.get("tunnel_token") or "").strip()
+            saved_pub = str(cf_cfg.get("public_url") or "").strip()
+            if self.cf_token_entry.get_text() != saved_tok:
+                self.cf_token_entry.set_text(saved_tok)
+            if self.cf_public_url_entry.get_text() != saved_pub:
+                self.cf_public_url_entry.set_text(saved_pub)
+            cf_ctx = self.cf_hero.get_style_context()
+            cf_ctx.remove_class("tchiko-hero-ok")
+            cf_ctx.remove_class("tchiko-hero-review")
+            cf_ctx.add_class("tchiko-hero-ok" if saved_tok else "tchiko-hero-review")
+            if saved_tok:
+                self.cf_hero_title.set_text("Cloudflare Tunnel token configured")
+                self.cf_hero_desc.set_text(
+                    f"Tchiko RC will automatically use your Cloudflare Tunnel"
+                    + (f" ({saved_pub})." if saved_pub else ". Set a Public URL below for custom-domain QR codes.")
+                )
+            else:
+                self.cf_hero_title.set_text("Local network mode (LAN link)")
+                self.cf_hero_desc.set_text(
+                    "No Cloudflare Tunnel token is set. Tchiko RC will use your local network address until you paste a token below."
+                )
+            self._refresh_cf_binary_status()
+
             self._update_value_labels()
         finally:
             self._updating_ui = False
@@ -544,6 +814,9 @@ class TchikoSettingsWindow(Gtk.Window):
 
         dc_cfg = self.config.data.setdefault("desktop_control", {})
         dc_cfg["vision_model"] = self.vision_model_combo.get_active_id() or "gemma4:e4b"
+        dc_cfg["backend"] = self.desktop_backend_combo.get_active_id() or "auto"
+        dc_cfg["mcp_server_url"] = self.desktop_mcp_url_entry.get_text().strip()
+        dc_cfg["use_atspi_invoke"] = self.desktop_atspi_invoke_switch.get_active()
         dc_cfg["max_steps"] = int(self.vision_steps_scale.get_value())
 
         self.config.save(notify=True)

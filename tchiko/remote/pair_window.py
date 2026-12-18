@@ -8,6 +8,7 @@ web app address on a phone, one-step link copy, live expiry countdown, and activ
 from __future__ import annotations
 
 import html
+import threading
 from typing import Any, Dict, Optional
 
 import gi
@@ -27,16 +28,23 @@ QR_TARGET_PX = 144  # logical size the web-app QR code is fitted to (whole modul
 class TchikoPairWindow(Gtk.Window):
     """Desktop pairing & remote session manager for Tchiko RC."""
 
-    def __init__(self, service: RemoteControlService) -> None:
+    def __init__(
+        self,
+        service: RemoteControlService,
+        on_open_tunnel_settings: Optional[Any] = None,
+    ) -> None:
         super().__init__(title="Tchiko RC — Remote Control")
         self.service = service
+        self._on_open_tunnel_settings = on_open_tunnel_settings
         self._current_session: Optional[PairingSession] = None
         self._tick_id: Optional[int] = None
         self._qr_url: Optional[str] = None
+        self._syncing_tunnel_switch = False
+        self._installing_cf = False
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
-        self.set_default_size(460, 650)
+        self.set_default_size(470, 740)
         self.set_resizable(False)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
@@ -147,6 +155,52 @@ class TchikoPairWindow(Gtk.Window):
         sigil_card.pack_start(btn_row, False, False, 0)
         root.pack_start(sigil_card, False, False, 0)
 
+        # ── Cloudflare Tunnel card (External Access) ─────────────────────────
+        self.tunnel_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.tunnel_card.get_style_context().add_class("tchiko-card")
+        self.tunnel_card.get_style_context().add_class("tchiko-card-pad")
+
+        tun_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.tunnel_dot = Gtk.Label(xalign=0.0)
+        self.tunnel_dot.set_markup(f"<span foreground='{ui.TEXT_MUTED}'>●</span>")
+        tun_row.pack_start(self.tunnel_dot, False, False, 0)
+
+        tun_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.tunnel_title = ui.label("Cloudflare Tunnel · Outside Network", "tchiko-row-title")
+        self.tunnel_sub = ui.label("Off · Local network (LAN) only", "dim")
+        self.tunnel_sub.set_ellipsize(Pango.EllipsizeMode.END)
+        tun_text.pack_start(self.tunnel_title, False, False, 0)
+        tun_text.pack_start(self.tunnel_sub, False, False, 0)
+        tun_row.pack_start(tun_text, True, True, 0)
+
+        self.tunnel_switch = Gtk.Switch()
+        self.tunnel_switch.set_valign(Gtk.Align.CENTER)
+        self.tunnel_switch.connect("notify::active", self._on_tunnel_switch_toggled)
+        tun_row.pack_end(self.tunnel_switch, False, False, 0)
+
+        if self._on_open_tunnel_settings is not None:
+            token_btn = Gtk.Button(label="Token…")
+            token_btn.get_style_context().add_class("tchiko-btn")
+            token_btn.set_valign(Gtk.Align.CENTER)
+            token_btn.set_tooltip_text("Configure Cloudflare Tunnel token in Settings")
+            token_btn.connect("clicked", lambda *_: self._on_open_tunnel_settings())
+            tun_row.pack_end(token_btn, False, False, 0)
+
+        self.tunnel_card.pack_start(tun_row, False, False, 0)
+
+        self.tunnel_install_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.tunnel_install_hint = ui.label("Install cloudflared (~35 MB, no sudo) for one-click external access.", "dim", wrap=True)
+        self.tunnel_install_row.pack_start(self.tunnel_install_hint, True, True, 0)
+        self.install_cf_btn = Gtk.Button(label="Install cloudflared")
+        self.install_cf_btn.get_style_context().add_class("tchiko-primary")
+        self.install_cf_btn.set_valign(Gtk.Align.CENTER)
+        self.install_cf_btn.connect("clicked", self._on_install_cloudflared)
+        self.tunnel_install_row.pack_end(self.install_cf_btn, False, False, 0)
+        self.tunnel_install_row.set_no_show_all(True)
+        self.tunnel_card.pack_start(self.tunnel_install_row, False, False, 0)
+
+        root.pack_start(self.tunnel_card, False, False, 0)
+
         # ── Web app QR card ──────────────────────────────────────────────────
         addr_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         addr_card.get_style_context().add_class("tchiko-card")
@@ -158,7 +212,11 @@ class TchikoPairWindow(Gtk.Window):
 
         addr_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         addr_text.set_valign(Gtk.Align.CENTER)
-        addr_text.pack_start(ui.label("SCAN TO OPEN WEB APP", "caption"), False, False, 0)
+        self.addr_caption = ui.label("SCAN TO OPEN WEB APP", "caption")
+        addr_text.pack_start(self.addr_caption, False, False, 0)
+        self.addr_url_lbl = ui.label("", "dim")
+        self.addr_url_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        addr_text.pack_start(self.addr_url_lbl, False, False, 0)
         addr_text.pack_start(
             ui.label(
                 "Point your phone camera at this code to open Tchiko RC in the browser.",
@@ -177,11 +235,21 @@ class TchikoPairWindow(Gtk.Window):
         addr_card.pack_start(addr_text, True, True, 0)
         root.pack_start(addr_card, False, False, 0)
 
-        self.add(root)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_propagate_natural_height(True)
+        scroller.add(root)
+        self.add(scroller)
 
     # ── Lifecycle & rendering ────────────────────────────────────────────────
     def _on_show(self, *_args: Any) -> None:
         self.service.start()
+        threading.Thread(
+            target=self.service.ensure_tunnel_for_token,
+            kwargs={"wait_timeout": 0.0},
+            name="tchiko-cf-check",
+            daemon=True,
+        ).start()
         self._ensure_sigil()
         self.refresh_status(self.service.status_snapshot())
         if self._tick_id is None:
@@ -266,7 +334,9 @@ class TchikoPairWindow(Gtk.Window):
         GLib.idle_add(self._apply_status, snapshot)
 
     def _apply_status(self, snapshot: Dict[str, Any]) -> bool:
-        self._render_url_qr(str(snapshot.get("primary_url", "")))
+        primary_url = str(snapshot.get("primary_url", ""))
+        self._render_url_qr(primary_url)
+        self._apply_tunnel_status(snapshot.get("tunnel") or {}, primary_url)
         connected = bool(snapshot.get("connected"))
         paired = bool(snapshot.get("paired"))
 
@@ -314,7 +384,104 @@ class TchikoPairWindow(Gtk.Window):
             self.regenerate_sigil()
         return False
 
+    def _apply_tunnel_status(self, tunnel: Dict[str, Any], primary_url: str) -> None:
+        state = str(tunnel.get("state") or "stopped")
+        installed = bool(tunnel.get("installed", False))
+        pub_url = str(tunnel.get("public_url") or "")
+        err = str(tunnel.get("error") or "")
+        mode = str(tunnel.get("mode") or "quick")
+        active = state in ("starting", "running")
+
+        self._syncing_tunnel_switch = True
+        try:
+            self.tunnel_switch.set_sensitive(installed and not self._installing_cf)
+            if self.tunnel_switch.get_active() != active:
+                self.tunnel_switch.set_active(active)
+        finally:
+            self._syncing_tunnel_switch = False
+
+        if not installed:
+            self.tunnel_dot.set_markup(f"<span foreground='{ui.WARNING}'>●</span>")
+            self.tunnel_sub.set_text("cloudflared binary not found")
+            self.tunnel_sub.set_tooltip_text(err or "Install cloudflared to expose Tchiko RC outside your network.")
+            self.tunnel_install_row.set_no_show_all(False)
+            self.tunnel_install_row.show_all()
+            self.tunnel_install_row.set_no_show_all(True)
+        else:
+            self.tunnel_install_row.hide()
+            if state == "running":
+                self.tunnel_dot.set_markup(f"<span foreground='{ui.SUCCESS}'>●</span>")
+                mode_lbl = "Quick Tunnel" if mode == "quick" else "Named Tunnel"
+                if pub_url:
+                    sub = f"Live ({mode_lbl}) · {pub_url}"
+                elif mode == "named":
+                    sub = "Live (Named Tunnel) · Set Public URL in Settings for custom QR"
+                else:
+                    sub = f"Live ({mode_lbl})"
+                self.tunnel_sub.set_text(sub)
+                self.tunnel_sub.set_tooltip_text(pub_url or sub)
+            elif state == "starting":
+                self.tunnel_dot.set_markup(f"<span foreground='{ui.WARNING}'>●</span>")
+                self.tunnel_sub.set_text(err or "Starting Cloudflare Tunnel…")
+                self.tunnel_sub.set_tooltip_text(err or "Connecting to Cloudflare edge…")
+            elif state == "error":
+                self.tunnel_dot.set_markup(f"<span foreground='{ui.DANGER}'>●</span>")
+                self.tunnel_sub.set_text(err or "Cloudflare Tunnel error")
+                self.tunnel_sub.set_tooltip_text(err or "Cloudflare Tunnel error")
+            else:
+                self.tunnel_dot.set_markup(f"<span foreground='{ui.TEXT_MUTED}'>●</span>")
+                self.tunnel_sub.set_text("Off · Local network (LAN) only")
+                self.tunnel_sub.set_tooltip_text("Enable to access Tchiko RC from outside your local network.")
+
+        if state == "running" and pub_url:
+            self.addr_caption.set_text("SCAN TO OPEN WEB APP · CLOUDFLARE TUNNEL")
+        else:
+            self.addr_caption.set_text("SCAN TO OPEN WEB APP · LOCAL NETWORK")
+        self.addr_url_lbl.set_text(primary_url)
+        self.addr_url_lbl.set_tooltip_text(primary_url)
+
     # ── Actions ──────────────────────────────────────────────────────────────
+    def _on_tunnel_switch_toggled(self, switch: Gtk.Switch, _pspec: Any) -> None:
+        if self._syncing_tunnel_switch:
+            return
+        want = bool(switch.get_active())
+
+        def _worker() -> None:
+            if want:
+                self.service.start_tunnel(persist=True)
+            else:
+                self.service.stop_tunnel(persist=True)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-cf-toggle").start()
+
+    def _on_install_cloudflared(self, btn: Gtk.Button) -> None:
+        if self._installing_cf:
+            return
+        self._installing_cf = True
+        btn.set_sensitive(False)
+        btn.set_label("Installing…")
+        self.tunnel_sub.set_text("Downloading cloudflared…")
+
+        def _worker() -> None:
+            ok, msg = self.service.install_cloudflared()
+
+            def _done() -> bool:
+                self._installing_cf = False
+                btn.set_sensitive(True)
+                btn.set_label("Install cloudflared")
+                if ok:
+                    self.tunnel_sub.set_text("Installed! Starting Cloudflare Tunnel…")
+                    self.service.start_tunnel(persist=True)
+                else:
+                    self.tunnel_sub.set_text(msg)
+                    self.tunnel_sub.set_tooltip_text(msg)
+                self._apply_status(self.service.status_snapshot())
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-cf-install").start()
+
     def _on_copy_url(self, btn: Gtk.Button) -> None:
         url = self.service.primary_url()
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(url, -1)

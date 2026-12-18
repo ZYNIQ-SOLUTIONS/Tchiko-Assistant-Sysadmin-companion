@@ -35,6 +35,48 @@ python3 main.py --remote --rc-public-url https://ops.example.com:8765
 TCHIKO_RC_PUBLIC_URL=https://my-host:8765 GEMINI_API_KEY=... docker compose up -d
 ```
 
+## Outside-Network Access via Cloudflare Tunnel (Tchiko RC)
+Tchiko RC supports **Cloudflare Tunnel (`cloudflared`)** out of the box so you can securely control your desktop or server from anywhere outside your local Wi-Fi — with zero port forwarding, zero firewall changes, browser-trusted HTTPS/WSS at the Cloudflare edge, and Tchiko's own end-to-end ECDH P-256 + AES-256-GCM encryption on top.
+
+### 1. Install `cloudflared` (no `sudo` required)
+```bash
+python3 main.py --rc-tunnel-install
+# or: make install-cloudflared
+```
+You can also click **Install cloudflared** directly inside the desktop **Tchiko RC** pairing window.
+
+### 2. Quick Tunnel (Free, Zero Cloudflare Account Required)
+- **Desktop**: Open **Tchiko RC** and toggle **Cloudflare Tunnel · Outside Network** ON. The QR code and One-Step Link automatically switch to the public `https://<slug>.trycloudflare.com` URL.
+- **Headless CLI**:
+  ```bash
+  python3 main.py --remote --rc-tunnel
+  # or: make remote-tunnel
+  ```
+
+### 3. Named Tunnel (Persistent Custom Domain via Cloudflare Zero Trust)
+Create a tunnel in the Cloudflare Zero Trust dashboard, point its Public Hostname (e.g. `https://rc.example.com`) to:
+- **Service Type**: `HTTP`
+- **URL**: `localhost:8766` (Tchiko RC runs a fixed loopback-only HTTP bridge on `127.0.0.1:8766` specifically for Cloudflare Tunnel — no changing LAN IPs and no TLS-verify 502 errors!)
+
+Then paste your tunnel token in **Settings → Tchiko RC** (or run via CLI):
+```bash
+CLOUDFLARE_TUNNEL_TOKEN=<your-token> \
+python3 main.py --remote --rc-public-url https://rc.example.com
+```
+You can also persist `remote.cloudflare_tunnel` settings in `config/settings.json`.
+
+### 4. Docker Compose with Cloudflare Tunnel Sidecar
+```bash
+# Quick tunnel (check logs for the https://*.trycloudflare.com URL):
+docker compose --profile tunnel up -d
+docker compose logs -f cloudflared
+
+# Named tunnel (custom domain):
+CLOUDFLARE_TUNNEL_TOKEN=<your-token> \
+TCHIKO_RC_PUBLIC_URL=https://rc.example.com \
+docker compose --profile tunnel up -d
+```
+
 ## Configuration Validation
 Validate `config/settings.json` in CI or before deployment:
 ```bash

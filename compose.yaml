@@ -1,5 +1,6 @@
 # Tchiko Assistant: headless Tchiko RC server.
-#   docker compose up -d && docker compose logs -f tchiko   # pairing link
+#   docker compose up -d && docker compose logs -f tchiko   # LAN pairing link
+#   docker compose --profile tunnel up -d && docker compose logs -f cloudflared  # outside-network Cloudflare Tunnel
 # Set TCHIKO_RC_PUBLIC_URL to the address your phone/laptop uses to reach this host.
 services:
   tchiko:
@@ -23,6 +24,27 @@ services:
       - tchiko-config:/app/config
       - tchiko-experiences:/app/experiences
       - tchiko-tls:/home/tchiko/.config/tchiko
+
+  # Optional Cloudflare Tunnel sidecar for outside-network Tchiko RC access:
+  #   Quick tunnel (free, no account):  docker compose --profile tunnel up -d
+  #   Named tunnel (custom domain):     CLOUDFLARE_TUNNEL_TOKEN=... TCHIKO_RC_PUBLIC_URL=https://rc.example.com docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: tchiko-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      - tchiko
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$TUNNEL_TOKEN" ]; then
+          exec cloudflared tunnel --no-autoupdate run
+        else
+          exec cloudflared tunnel --no-autoupdate --url https://tchiko:8765 --no-tls-verify
+        fi
 
 volumes:
   tchiko-config:

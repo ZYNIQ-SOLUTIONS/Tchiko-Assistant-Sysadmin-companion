@@ -281,10 +281,12 @@ class WebSocketConnection:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         peer: Tuple[str, int],
+        via_proxy: bool = False,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self.peer = peer
+        self.via_proxy = via_proxy
         self._closed = False
         self._send_lock = asyncio.Lock()
 
@@ -431,6 +433,7 @@ class RemoteHttpWsServer:
         port: int = 8765,
         cert_dir: Optional[Path] = None,
         use_tls: bool = True,
+        allowed_origins_provider: Optional[Callable[[], List[str]]] = None,
     ) -> None:
         self.static_dir = static_dir.resolve()
         self.ws_handler = ws_handler
@@ -438,6 +441,7 @@ class RemoteHttpWsServer:
         self.port = port
         self.cert_dir = cert_dir or (Path.home() / ".config" / "tchiko")
         self.use_tls = use_tls
+        self._allowed_origins_provider = allowed_origins_provider
         self._server: Optional[asyncio.base_events.Server] = None
         self.bound_port: int = port
 
@@ -506,7 +510,8 @@ class RemoteHttpWsServer:
             req_path = parsed.path or "/"
 
             if req_path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
-                if not self._origin_allowed(headers):
+                extra_origins = self._allowed_origins_provider() if self._allowed_origins_provider else []
+                if not self._origin_allowed(headers, extra_origins=extra_origins):
                     await self._send_http(writer, 403, "Forbidden", b"Origin not allowed")
                     return
                 ws_key = headers.get("sec-websocket-key", "")
@@ -527,7 +532,8 @@ class RemoteHttpWsServer:
                 writer.write(resp.encode("ascii"))
                 await writer.drain()
                 upgraded = True
-                ws = WebSocketConnection(reader, writer, peer_tuple)
+                client_peer, via_proxy = self._resolve_client_peer(peer_tuple, headers)
+                ws = WebSocketConnection(reader, writer, client_peer, via_proxy=via_proxy)
                 await self.ws_handler(ws)
                 return
 
@@ -551,15 +557,70 @@ class RemoteHttpWsServer:
                     pass
 
     @staticmethod
-    def _origin_allowed(headers: Dict[str, str]) -> bool:
+    def _is_loopback_ip(ip_str: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(ip_str)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                return addr.ipv4_mapped.is_loopback
+            return addr.is_loopback
+        except ValueError:
+            return False
+
+    @classmethod
+    def _resolve_client_peer(
+        cls,
+        peer_tuple: Tuple[str, int],
+        headers: Dict[str, str],
+    ) -> Tuple[Tuple[str, int], bool]:
+        """Resolve real client IP from Cloudflare/reverse-proxy headers only when TCP peer is loopback."""
+        if not cls._is_loopback_ip(peer_tuple[0]):
+            return peer_tuple, False
+        raw_fwd = headers.get("cf-connecting-ip", "").strip()
+        if not raw_fwd:
+            xff = headers.get("x-forwarded-for", "")
+            if xff:
+                raw_fwd = xff.split(",")[0].strip()
+        if not raw_fwd:
+            return peer_tuple, False
+        try:
+            normalized = str(ipaddress.ip_address(raw_fwd))
+            return (normalized, peer_tuple[1]), True
+        except ValueError:
+            return peer_tuple, False
+
+    @staticmethod
+    def _normalize_netloc(netloc: str, scheme: str = "") -> str:
+        n = netloc.strip().lower()
+        if scheme == "https" and n.endswith(":443"):
+            return n[:-4]
+        if scheme == "http" and n.endswith(":80"):
+            return n[:-3]
+        return n
+
+    @classmethod
+    def _origin_allowed(cls, headers: Dict[str, str], extra_origins: Optional[List[str]] = None) -> bool:
         origin = headers.get("origin", "")
         if not origin:
             return True  # non-browser client
-        host = headers.get("host", "")
-        if not host:
-            return False
         parsed = urlparse(origin)
-        return parsed.netloc.lower() == host.lower()
+        origin_netloc = cls._normalize_netloc(parsed.netloc, parsed.scheme.lower())
+        if not origin_netloc:
+            return False
+
+        host = headers.get("host", "")
+        if host:
+            host_norm = cls._normalize_netloc(host, parsed.scheme.lower())
+            if origin_netloc == host_norm:
+                return True
+
+        for raw_allowed in extra_origins or ():
+            if not raw_allowed:
+                continue
+            ap = urlparse(raw_allowed if "://" in raw_allowed else f"https://{raw_allowed}")
+            allowed_netloc = cls._normalize_netloc(ap.netloc, ap.scheme.lower())
+            if allowed_netloc and origin_netloc == allowed_netloc:
+                return True
+        return False
 
     async def _serve_static(self, writer: asyncio.StreamWriter, req_path: str, head: bool = False) -> None:
         from urllib.parse import unquote

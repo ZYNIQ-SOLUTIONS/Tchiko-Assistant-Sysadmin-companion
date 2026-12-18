@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import http.server
+import io
+import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,10 +19,12 @@ from tchiko.desktop_agent import (
     DesktopActionRecorder,
     DesktopInputController,
     DesktopVisionAgent,
+    detect_display_session,
     parse_vision_action_json,
     try_instant_desktop_action,
     try_smart_app_or_url_launch,
 )
+from tchiko.desktop_mcp import MCPDesktopClient, build_host_desktop_handlers
 from tchiko.screen_stream import compute_frame_diff
 from tchiko.system_tools import LinuxSystemToolkit
 from tchiko.ui_grounding import DesktopUITree, UIElement
@@ -211,6 +218,253 @@ class TestDesktopVisionAgent(unittest.TestCase):
         self.assertEqual(fake_ctrl.execute_action.call_count, 0)
         lessons = agent.recorder.list_lessons()
         self.assertTrue(any("Terminal" in l for l in lessons))
+
+    def test_session_aware_backend_priority_wayland_vs_x11(self) -> None:
+        # Wayland should prefer ydotool -> wtype -> xdotool when /dev/uinput is unavailable
+        ctrl_w = DesktopInputController()
+        with (
+            patch.object(ctrl_w._uinput, "open", return_value=False),
+            patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"}, clear=False),
+            patch("tchiko.desktop_agent.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("xdotool", "ydotool", "wtype") else None),
+        ):
+            self.assertEqual(detect_display_session(), "wayland")
+            ok, info = ctrl_w.ensure_ready("auto")
+            self.assertTrue(ok)
+            self.assertEqual(ctrl_w.backend, "ydotool")
+            self.assertIn("Wayland", info)
+
+        # Wayland without ydotool should pick wtype before xdotool
+        ctrl_wt = DesktopInputController()
+        with (
+            patch.object(ctrl_wt._uinput, "open", return_value=False),
+            patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"}, clear=False),
+            patch("tchiko.desktop_agent.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("xdotool", "wtype") else None),
+        ):
+            ok, _ = ctrl_wt.ensure_ready("auto")
+            self.assertTrue(ok)
+            self.assertEqual(ctrl_wt.backend, "wtype")
+
+        # X11 should prefer xdotool over ydotool when /dev/uinput is unavailable
+        ctrl_x = DesktopInputController()
+        with (
+            patch.object(ctrl_x._uinput, "open", return_value=False),
+            patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, clear=False),
+            patch("tchiko.desktop_agent.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("xdotool", "ydotool") else None),
+        ):
+            self.assertEqual(detect_display_session(), "x11")
+            ok, info = ctrl_x.ensure_ready("auto")
+            self.assertTrue(ok)
+            self.assertEqual(ctrl_x.backend, "xdotool")
+            self.assertIn("X11", info)
+
+    def test_ydotool_drag_and_hotkey_and_wtype_actions(self) -> None:
+        ctrl = DesktopInputController()
+        ctrl.backend = "ydotool"
+        with (
+            patch("tchiko.desktop_agent.get_screen_size", return_value=(1000, 1000)),
+            patch("tchiko.desktop_agent.subprocess.run") as mock_run,
+            patch("tchiko.desktop_agent.time.sleep", return_value=None),
+        ):
+            res_drag = ctrl.execute_action({"action": "drag", "x": 100, "y": 200, "x2": 500, "y2": 600})
+            self.assertIn("Dragged to (500, 600)", res_drag)
+            cmds = [call[0][0] for call in mock_run.call_args_list]
+            self.assertIn(["ydotool", "click", "0x40"], cmds)
+            self.assertIn(["ydotool", "click", "0x80"], cmds)
+
+            mock_run.reset_mock()
+            res_hk = ctrl.execute_action({"action": "hotkey", "keys": ["ctrl", "c"]})
+            self.assertIn("ctrl+c", res_hk)
+            self.assertEqual(mock_run.call_args[0][0], ["ydotool", "key", "29:1", "46:1", "46:0", "29:0"])
+
+        ctrl_wt = DesktopInputController()
+        ctrl_wt.backend = "wtype"
+        with patch("tchiko.desktop_agent.subprocess.run") as mock_run:
+            res_t = ctrl_wt.execute_action({"action": "type", "text": "hello", "press_enter": True})
+            self.assertIn("wtype", res_t)
+            self.assertEqual(mock_run.call_args_list[0][0][0], ["wtype", "--", "hello"])
+            self.assertEqual(mock_run.call_args_list[1][0][0], ["wtype", "-k", "Return"])
+
+            mock_run.reset_mock()
+            ctrl_wt.execute_action({"action": "hotkey", "keys": ["ctrl", "l"]})
+            self.assertEqual(mock_run.call_args[0][0], ["wtype", "-M", "ctrl", "-k", "l", "-m", "ctrl"])
+
+    def test_mcp_screenenv_client_and_vision_agent_integration(self) -> None:
+        # Spin up a tiny mock Streamable HTTP MCP server mimicking Hugging Face `screenenv`
+        calls_log: list[tuple[str, dict]] = []
+        # Create a valid 16x16 JPEG payload for screenshot testing
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (640, 480), color=(40, 120, 200)).save(buf, format="JPEG")
+        fake_jpg_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        class _MockMCPHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = body.get("method")
+                req_id = body.get("id")
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if method == "initialize":
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}}
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "sess-test-123")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {"name": "screenshot", "inputSchema": {"type": "object", "properties": {}}},
+                                {"name": "left_click", "inputSchema": {"type": "object", "properties": {"x": {}, "y": {}}}},
+                                {"name": "write", "inputSchema": {"type": "object", "properties": {"text": {}}}},
+                                {"name": "press_key", "inputSchema": {"type": "object", "properties": {"key": {}}}},
+                                {"name": "drag_and_drop", "inputSchema": {"type": "object", "properties": {"start_x": {}, "start_y": {}, "end_x": {}, "end_y": {}}}},
+                                {"name": "scroll", "inputSchema": {"type": "object", "properties": {"direction": {}, "amount": {}}}},
+                            ]
+                        },
+                    }
+                    # Test SSE framing (`text/event-stream`) used by Streamable HTTP MCP servers!
+                    raw = f"event: message\ndata: {json.dumps(resp)}\n\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if method == "tools/call":
+                    params = body.get("params") or {}
+                    tname = params.get("name")
+                    targs = params.get("arguments") or {}
+                    calls_log.append((tname, targs))
+                    if tname == "screenshot":
+                        result = {"content": [{"type": "image", "mimeType": "image/jpeg", "data": fake_jpg_b64}]}
+                    else:
+                        result = {"content": [{"type": "text", "text": f"executed {tname}"}]}
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockMCPHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            mcp_url = f"http://127.0.0.1:{port}/mcp"
+            # 1. Direct MCPDesktopClient test
+            client = MCPDesktopClient(server_url=mcp_url)
+            ok, info = client.connect()
+            self.assertTrue(ok, info)
+            self.assertIn("screenshot", client.available_tools)
+            jpg = client.capture_jpeg()
+            self.assertIsNotNone(jpg)
+            self.assertEqual(client._screen_size, (640, 480))
+
+            # 2. Full DesktopVisionAgent run_goal routed to `screenenv` MCP sandbox
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = mcp_url
+            agent = DesktopVisionAgent(self.cfg, self.toolkit)
+            agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "macros_mcp.json")
+            try:
+                with (
+                    patch.object(
+                        agent,
+                        "_query_vision_step",
+                        return_value={
+                            "narration": "Clicking sandbox button and typing.",
+                            "actions": [
+                                {"action": "click", "x": 500, "y": 500},
+                                {"action": "type", "text": "uname -a", "press_enter": True},
+                            ],
+                            "done": True,
+                            "summary": "Ran command in screenenv sandbox.",
+                        },
+                    ) as mock_q,
+                    patch("tchiko.desktop_agent.time.sleep", return_value=None),
+                ):
+                    res = agent.run_goal("click terminal in sandbox and run uname")
+                self.assertTrue(res.ok, res.output)
+                self.assertIn("screenenv sandbox", res.output)
+                # Verified frame was captured via MCP screenshot tool (not host screen)
+                self.assertIsNotNone(mock_q.call_args[0][2])
+                called_names = [name for name, _ in calls_log]
+                self.assertIn("screenshot", called_names)
+                self.assertIn("left_click", called_names)
+                self.assertIn("write", called_names)
+                self.assertIn("press_key", called_names)
+            finally:
+                agent.shutdown()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_host_desktop_mcp_handlers_and_atspi_background_invoke(self) -> None:
+        bundle = build_host_desktop_handlers()
+        ctrl = bundle["controller"]
+        ctrl.backend = "xdotool"
+        tools = bundle["tools"]
+        with (
+            patch("tchiko.desktop_agent.get_screen_size", return_value=(1920, 1080)),
+            patch("tchiko.desktop_agent.subprocess.run") as mock_run,
+        ):
+            status = tools["desktop_status"]()
+            self.assertEqual(status["input_backend"], "xdotool")
+            self.assertEqual(status["screen_width"], 1920)
+            click_msg = tools["left_click"](960, 540)
+            self.assertIn("click at (960, 540)", click_msg)
+            self.assertTrue(mock_run.called)
+
+        # Verify AT-SPI background invoke skips physical mouse click when enabled
+        self.cfg.data["desktop_control"]["use_atspi_invoke"] = True
+        agent = DesktopVisionAgent(self.cfg, self.toolkit)
+        agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "macros_atspi.json")
+        fake_ctrl = MagicMock()
+        fake_ctrl.backend = "uinput"
+        fake_ctrl.is_remote_mcp = False
+        fake_ctrl._configured_mode = "auto"
+        fake_ctrl._configured_mcp_url = ""
+        fake_ctrl.ensure_ready.return_value = (True, "mock-uinput")
+        agent._controller = fake_ctrl
+        agent._controller_ready = True
+
+        els = [
+            UIElement(1, "push button", "Save", 500, 500, 960, 540, 80, 30),
+            UIElement(2, "push button", "Cancel", 600, 500, 1152, 540, 80, 30),
+            UIElement(3, "entry", "Name", 400, 400, 768, 432, 200, 30),
+            UIElement(4, "push button", "Help", 100, 100, 192, 108, 60, 30),
+        ]
+        agent.ui_tree._last_elements = els
+        with (
+            patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Editor", els)),
+            patch.object(agent.ui_tree, "invoke_element_action", return_value=True) as mock_inv,
+            patch.object(
+                agent,
+                "_query_vision_step",
+                return_value={"actions": [{"action": "click", "target_id": 1}], "done": True, "summary": "Saved!"},
+            ),
+            patch("tchiko.desktop_agent.time.sleep", return_value=None),
+        ):
+            res = agent.run_goal("click save button")
+        self.assertTrue(res.ok)
+        mock_inv.assert_called_once_with(1)
+        self.assertEqual(fake_ctrl.execute_action.call_count, 0)
 
 
 if __name__ == "__main__":

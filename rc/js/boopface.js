@@ -147,12 +147,21 @@ export class BoopFaceAvatar {
     this.svg = svg;
   }
 
+  lookAt(clientX, clientY) {
+    const rect = this.svg.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = rect.width ? (clientX - cx) / (rect.width * 0.75) : 0;
+    const dy = rect.height ? (clientY - cy) / (rect.height * 0.75) : 0;
+    this.targetX = Math.max(-1, Math.min(1, dx));
+    this.targetY = Math.max(-1, Math.min(1, dy));
+    return { x: this.targetX, y: this.targetY };
+  }
+
   _bindEvents() {
     this.svg.style.cursor = 'pointer';
     this.svg.addEventListener('pointermove', (ev) => {
-      const rect = this.svg.getBoundingClientRect();
-      this.targetX = Math.max(-1, Math.min(1, ((ev.clientX - rect.left) / rect.width) * 2 - 1));
-      this.targetY = Math.max(-1, Math.min(1, ((ev.clientY - rect.top) / rect.height) * 2 - 1));
+      this.lookAt(ev.clientX, ev.clientY);
     });
     this.svg.addEventListener('pointerleave', () => {
       this.targetX = 0;
@@ -220,8 +229,8 @@ export class BoopFaceAvatar {
     const fast = ['excited', 'happy', 'executing', 'roar', 'wing_slash'].includes(this.mood);
     const mult = this.mood === 'sleepy' ? 0.45 : fast ? 1.65 : 1.0;
     this.phase += dt * 3.4 * mult;
-    this.lookX += (this.targetX - this.lookX) * Math.min(1, dt * 10);
-    this.lookY += (this.targetY - this.lookY) * Math.min(1, dt * 10);
+    this.lookX += (this.targetX - this.lookX) * Math.min(1, dt * 5.5);
+    this.lookY += (this.targetY - this.lookY) * Math.min(1, dt * 5.5);
     this.squish *= Math.pow(0.06, dt);
 
     const force = -this.antX * 140;

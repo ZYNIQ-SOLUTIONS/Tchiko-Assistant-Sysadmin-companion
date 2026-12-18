@@ -48,6 +48,13 @@ remote = [
 memory = [
   "mem0ai>=0.1.0",
 ]
+desktop-mcp = [
+  "fastmcp>=2.0.0",
+  "mss>=9.0.0",
+]
+screenenv = [
+  "screenenv>=0.1.0",
+]
 dev = [
   "pytest>=8.0.0",
   "ruff>=0.6.0",
@@ -56,6 +63,7 @@ dev = [
 
 [project.scripts]
 tchiko = "main:main"
+tchiko-desktop-mcp = "tchiko.desktop_mcp:main"
 
 [tool.setuptools]
 py-modules = ["main"]

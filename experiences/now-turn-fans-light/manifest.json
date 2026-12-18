@@ -1,0 +1,44 @@
+{
+  "slug": "now-turn-fans-light",
+  "title": "Now Turn Fans Light",
+  "description": "Learned from: now turn on the fans light",
+  "category": "networking",
+  "triggers": [
+    "fans",
+    "light",
+    "now",
+    "now-turn-fans-light",
+    "turn"
+  ],
+  "parameters": {
+    "cwd": {
+      "type": "string",
+      "description": "Working directory",
+      "default": "~"
+    }
+  },
+  "maturity": "HARDENED",
+  "risk_tier": "MUTATING_LOCAL",
+  "version": 1,
+  "enabled": true,
+  "source_prompt": "now turn on the fans light",
+  "created_at": 1797538462.0024,
+  "updated_at": 1797543902.9116662,
+  "stats": {
+    "runs": 6,
+    "successes": 6,
+    "failures": 0,
+    "consecutive_failures": 0,
+    "recoveries": 0,
+    "avg_duration_ms": 4694,
+    "last_run_at": 1797543902.9116662,
+    "last_error": ""
+  },
+  "evolution_notes": [
+    {
+      "version": 1,
+      "ts": 1797538462.0024,
+      "note": "Synthesized from verified multi-step episode"
+    }
+  ]
+}
