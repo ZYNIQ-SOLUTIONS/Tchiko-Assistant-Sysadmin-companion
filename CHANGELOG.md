@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Live Mode default stack**: Replaced the Ollama `lfm3-audio:2b` live-mode default with vLLM streaming STT (`granite-speech` / `parakeet`), Silero VAD, CosyVoice3 clone TTS, a diff-gated vision ring, LFM2.5-VL grounding, telemetry routing, and destructive-action confirmation. See `docs/LIVE_MODE.md`. Spec latency targets are not claimed as measured on this tree.
+- **Live Mode review fixes**: Early-start now requires an active Live Mode session, the desktop-automation capability, and a clear kill-switch. Outcome telemetry honors `live_mode.telemetry` and redacts secrets in stored intents. Vision prompts treat on-screen text as untrusted UI data. Docs note voice-clone consent and the DSpark LFM Open License v1.0 revenue threshold.
 
 ### Added
 - **Live Voice Interaction (`tchiko/voice_engine.py`)**: Hands-free continuous voice mode with optional **"Hey Tchiko" wake-word gating**, **instant barge-in interruption**, echo suppression, warm start acknowledgements, live spoken progress briefs during actions, and spoken completion summaries. Toggleable directly from Tchiko's floating companion hover dock, clickable listening pill, right-click menu, chat composer, Settings, and system tray.

@@ -298,7 +298,7 @@ class LiveModeController:
         self._emit_unified_state()
 
     def _on_partial_transcript(self, text: str) -> None:
-        if self.upgrade is None:
+        if self.upgrade is None or not self._active:
             return
         try:
             self.upgrade.on_partial_transcript(text)

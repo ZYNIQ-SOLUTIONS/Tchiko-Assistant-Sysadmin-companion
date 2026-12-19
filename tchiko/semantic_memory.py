@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 _log = logging.getLogger("tchiko.semantic_memory")
 
 from .config_manager import PROJECT_ROOT
+from .system_tools import redact_secrets
 
 DEFAULT_MEM_PATH = PROJECT_ROOT / "config" / "live_semantic.sqlite"
 
@@ -90,7 +91,9 @@ class SemanticMemory:
         success: bool,
         document: str,
     ) -> None:
-        emb = hashed_embedding(f"{app_context} {intent} {document}")
+        safe_intent = redact_secrets(intent or "")
+        safe_document = redact_secrets(document or "")
+        emb = hashed_embedding(f"{app_context} {safe_intent} {safe_document}")
         with self._lock:
             with self._connect() as conn:
                 conn.execute(
@@ -98,14 +101,14 @@ class SemanticMemory:
                     INSERT OR REPLACE INTO memories (id, app_context, intent, success, document, embedding)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (rec_id, app_context, intent, 1 if success else 0, document, json.dumps(emb)),
+                    (rec_id, app_context, safe_intent, 1 if success else 0, safe_document, json.dumps(emb)),
                 )
         if self._chroma is not None:
             try:
                 self._chroma.upsert(
                     ids=[rec_id],
-                    documents=[document],
-                    metadatas=[{"app_context": app_context, "intent": intent, "success": int(success)}],
+                    documents=[safe_document],
+                    metadatas=[{"app_context": app_context, "intent": safe_intent, "success": int(success)}],
                 )
             except Exception:
                 _log.debug("chromadb upsert failed; SQLite store remains authoritative", exc_info=True)

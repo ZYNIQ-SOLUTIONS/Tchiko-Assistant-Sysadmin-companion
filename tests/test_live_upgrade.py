@@ -688,5 +688,74 @@ class TestLiveWiringGaps(unittest.TestCase):
         self.assertEqual(recorded[0]["voice_intent"], "click the mystery widget")
 
 
+class TestLiveReviewFixes(unittest.TestCase):
+    def test_early_start_requires_desktop_automation_and_clear_kill_switch(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            cfg.data["permissions"]["capabilities"]["desktop_automation"] = False
+            cfg.data["permissions"]["approve_all_system_permissions"] = False
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+            self.assertFalse(launched)
+            cfg.data["permissions"]["capabilities"]["desktop_automation"] = True
+            runtime.kill.trip("test")
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+            self.assertFalse(launched)
+            runtime.kill.reset()
+            plan = runtime.on_partial_transcript("Open Firefox")
+        self.assertIsNotNone(plan)
+        self.assertTrue(launched)
+
+    def test_telemetry_opt_out_and_secret_redaction(self) -> None:
+        from tchiko.live_telemetry import OutcomeTimer
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        store_path = Path(tmp.name) / "tel.sqlite"
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=store_path,
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        cfg.data.setdefault("live_mode", {})["telemetry"] = False
+        rec_id = runtime.record_outcome(
+            voice_intent="open firefox",
+            app_context="ubuntu_desktop",
+            strategy="cli_shortcut",
+            action_sequence=[{"action": "launch"}],
+            timer=OutcomeTimer(),
+            process_found=True,
+        )
+        self.assertEqual(rec_id, "")
+        self.assertEqual(runtime.telemetry.recent(limit=5), [])
+
+        cfg.data["live_mode"]["telemetry"] = True
+        runtime.record_outcome(
+            voice_intent="paste api_key=supersecretvalue now",
+            app_context="ubuntu_desktop",
+            strategy="cli_shortcut",
+            action_sequence=[{"action": "type", "text": "password=hunter2secret"}],
+            timer=OutcomeTimer(),
+            process_found=True,
+        )
+        row = runtime.telemetry.recent(limit=1)[0]
+        self.assertNotIn("supersecretvalue", row["voice_intent"])
+        self.assertIn("[REDACTED]", row["voice_intent"])
+        dumped = json.dumps(row["action_sequence"])
+        self.assertNotIn("hunter2secret", dumped)
+
+
 if __name__ == "__main__":
     unittest.main()

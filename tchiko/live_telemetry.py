@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config_manager import PROJECT_ROOT
+from .system_tools import redact_secrets
 
 DEFAULT_DB_PATH = PROJECT_ROOT / "config" / "live_telemetry.sqlite"
 
@@ -45,6 +46,16 @@ def normalize_intent(text: str) -> str:
     return "_".join(tokens[:8]) or "unknown"
 
 
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_value(v) for k, v in value.items()}
+    return value
+
+
 class LiveTelemetryStore:
     """Append-only outcome log used by the 3-tier router and reflection job."""
 
@@ -62,18 +73,22 @@ class LiveTelemetryStore:
 
     def record(self, row: Dict[str, Any]) -> str:
         rec_id = str(row.get("id") or uuid.uuid4())
+        voice_intent = redact_secrets(str(row.get("voice_intent") or ""))
+        failure_reason = row.get("failure_reason")
         payload = {
             "id": rec_id,
             "timestamp": str(row.get("timestamp") or utc_now_iso()),
-            "voice_intent": str(row.get("voice_intent") or ""),
-            "normalized_intent": str(row.get("normalized_intent") or normalize_intent(str(row.get("voice_intent") or ""))),
+            "voice_intent": voice_intent,
+            "normalized_intent": str(
+                row.get("normalized_intent") or normalize_intent(voice_intent)
+            ),
             "app_context": str(row.get("app_context") or "ubuntu_desktop"),
             "strategy": str(row.get("strategy") or "vlm_click"),
-            "action_sequence": json.dumps(row.get("action_sequence") or [], ensure_ascii=False),
+            "action_sequence": json.dumps(_redact_value(row.get("action_sequence") or []), ensure_ascii=False),
             "success": 1 if row.get("success") else 0,
             "verification_signal": str(row.get("verification_signal") or ""),
             "latency_ms": int(row.get("latency_ms") or 0),
-            "failure_reason": row.get("failure_reason"),
+            "failure_reason": redact_secrets(str(failure_reason)) if failure_reason else failure_reason,
             "user_correction": 1 if row.get("user_correction") else 0,
         }
         with self._lock:
