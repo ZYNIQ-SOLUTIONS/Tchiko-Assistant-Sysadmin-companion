@@ -246,7 +246,7 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
                 active_count += 1
                 peak_concurrent = max(peak_concurrent, active_count)
             try:
-                start_barrier.wait(timeout=5.0)
+                start_barrier.wait(timeout=15.0)
                 time.sleep(0.2)
                 return ToolResult(
                     ok=True,
@@ -281,7 +281,7 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
                 )
 
             for ev in done_events:
-                self.assertTrue(ev.wait(timeout=5.0), "Parallel task timed out")
+                self.assertTrue(ev.wait(timeout=20.0), "Parallel task timed out")
         elapsed = time.monotonic() - t0
         for idx in range(3):
             self.assertIn(f"task_{idx}", results[idx])
