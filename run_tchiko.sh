@@ -5,12 +5,16 @@
 # First run:  Creates .venv (--system-site-packages for Ubuntu GTK3/AT-SPI/Gst)
 #             and installs requirements.txt.
 # Next runs:  Fast-checks .venv, requirements.txt hash, and core imports,
-#             syncing automatically if requirements changed, then launches Tchiko.
+#             syncing automatically if requirements changed, then starts local
+#             services the live stack can use and launches Tchiko.
 #
 # Usage:
-#   ./run_tchiko.sh                  # Check/sync .venv & launch Tchiko UI
+#   ./run_tchiko.sh                  # Check/sync, start local services, launch UI
 #   ./run_tchiko.sh --mcp [args...]  # Check/sync .venv & start Direct Host MCP server
 #   ./run_tchiko.sh --check          # Check/sync .venv & environment only (no launch)
+#
+# Model weights are never downloaded here. Missing live-mode servers are reported
+# and Tchiko still starts.
 # =============================================================================
 set -euo pipefail
 
@@ -70,7 +74,7 @@ if [ "$FIRST_RUN" -eq 1 ]; then
 elif [ -n "$REQ_HASH" ] && [ "$REQ_HASH" != "$SAVED_HASH" ]; then
     echo "[check] requirements.txt changed — syncing virtual environment..."
     NEED_INSTALL=1
-elif ! "$VENV_PYTHON" -c "import fastmcp, mss, screenenv, PIL, cryptography" >/dev/null 2>&1; then
+elif ! "$VENV_PYTHON" -c "import fastmcp, mss, screenenv, PIL, cryptography, numpy, onnxruntime, importlib.util; assert importlib.util.find_spec('pyautogui')" >/dev/null 2>&1; then
     echo "[check] Missing Python dependencies in $VENV_DIR — installing requirements.txt..."
     NEED_INSTALL=1
 fi
@@ -114,7 +118,117 @@ else
     fi
 fi
 
-# ── 4. Dispatch mode (--check, --mcp, or default Tchiko Desktop UI) ─────────
+# ── 4. Local services used by live mode (no weight downloads) ───────────────
+port_open() {
+    local host="$1" port="$2"
+    "$VENV_PYTHON" - "$host" "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket()
+s.settimeout(0.3)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+hf_model_cached() {
+    local repo="$1"
+    local slug="models--${repo/\//--}"
+    local root
+    for root in "${HF_HOME:-}" "${HUGGINGFACE_HUB_CACHE:-}" "$HOME/.cache/huggingface/hub" "$HOME/.cache/huggingface"; do
+        [ -n "$root" ] || continue
+        if [ -d "$root/$slug/snapshots" ] && [ -n "$(find -L "$root/$slug/snapshots" -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ]; then
+            return 0
+        fi
+        if [ -d "$root/hub/$slug/snapshots" ] && [ -n "$(find -L "$root/hub/$slug/snapshots" -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+start_logged() {
+    local name="$1"
+    shift
+    local log="$LOG_DIR/${name}.log"
+    echo "[service] Starting $name (log: $log)"
+    nohup "$@" >>"$log" 2>&1 &
+    echo "[service] $name pid $!"
+}
+
+ensure_local_services() {
+    local start_servers="${1:-1}"
+
+    if port_open 127.0.0.1 11434; then
+        echo "[check] Ollama is listening on :11434."
+    elif command -v ollama >/dev/null 2>&1; then
+        if [ "$start_servers" -eq 1 ]; then
+            start_logged ollama ollama serve
+        else
+            echo "[warn] Ollama is installed but not listening on :11434."
+        fi
+    else
+        echo "[warn] Ollama is not installed. Legacy voice and local Ollama models will be unavailable."
+    fi
+
+    local sample="${TCHIKO_VOICE_SAMPLE:-$SCRIPT_DIR/config/voice_sample.wav}"
+    if [ -f "$sample" ]; then
+        echo "[check] Clone voice sample found at $sample."
+    else
+        echo "[warn] Clone voice sample missing at $sample. Live TTS will skip clone playback until a 10-30s WAV is placed there."
+    fi
+
+    if [ -f "$SCRIPT_DIR/models/silero_vad.onnx" ] || [ -f "$HOME/.cache/tchiko/silero_vad.onnx" ] || [ -n "${TCHIKO_SILERO_ONNX:-}" ]; then
+        echo "[check] Silero VAD weights found."
+    else
+        echo "[warn] Silero ONNX weights missing (models/silero_vad.onnx). Live mode will use the energy VAD fallback."
+    fi
+
+    if ! command -v vllm >/dev/null 2>&1; then
+        echo "[warn] vLLM is not installed. Live STT/TTS/VLM servers were not started."
+        return 0
+    fi
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        echo "[warn] No NVIDIA GPU detected. Live vLLM servers were not started."
+        return 0
+    fi
+
+    start_vllm_if_cached() {
+        local label="$1" port="$2" repo="$3"
+        shift 3
+        if port_open 127.0.0.1 "$port"; then
+            echo "[check] $label already listening on :$port."
+            return 0
+        fi
+        if ! hf_model_cached "$repo"; then
+            echo "[warn] $label weights for $repo are not cached. Not downloading. Start is skipped; Tchiko will continue."
+            return 0
+        fi
+        if [ "$start_servers" -ne 1 ]; then
+            echo "[check] $label weights cached for $repo; server is not running on :$port."
+            return 0
+        fi
+        start_logged "live-${label}" env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+            vllm serve "$repo" --host 127.0.0.1 --port "$port" --trust-remote-code "$@"
+    }
+
+    start_vllm_if_cached stt 8002 "ibm-granite/granite-speech-5.0-470m-turboctc" --enable-prefix-caching --gpu-memory-utilization 0.12
+    start_vllm_if_cached tts 8003 "FunAudioLLM/Fun-CosyVoice3-0.5B-2512" --gpu-memory-utilization 0.12
+    start_vllm_if_cached vlm 8004 "LiquidAI/LFM2.5-VL-3B" --enable-prefix-caching --gpu-memory-utilization 0.18
+    start_vllm_if_cached verify 8005 "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" --gpu-memory-utilization 0.08
+}
+
+CHECK_ONLY=0
+case "${1:-}" in
+    --check|--setup-only) CHECK_ONLY=1 ;;
+esac
+ensure_local_services "$((1 - CHECK_ONLY))"
+
+# ── 5. Dispatch mode (--check, --mcp, or default Tchiko Desktop UI) ─────────
 case "${1:-}" in
     --check|--setup-only)
         echo "[check] Pre-flight check complete. Exiting (--check)."
