@@ -1,0 +1,45 @@
+{
+  "slug": "com-already-open-try",
+  "title": "Com Already Open Try",
+  "description": "Learned from: the com is already open, so try to open a new tab.",
+  "category": "files",
+  "triggers": [
+    "already",
+    "com",
+    "new",
+    "open",
+    "tab",
+    "try"
+  ],
+  "parameters": {
+    "cwd": {
+      "type": "string",
+      "description": "Working directory",
+      "default": "~"
+    }
+  },
+  "maturity": "VERIFIED",
+  "risk_tier": "MUTATING_LOCAL",
+  "version": 1,
+  "enabled": true,
+  "source_prompt": "the com is already open, so try to open a new tab.",
+  "created_at": 1797689337.9552932,
+  "updated_at": 1797689337.9552932,
+  "stats": {
+    "runs": 0,
+    "successes": 0,
+    "failures": 0,
+    "consecutive_failures": 0,
+    "recoveries": 0,
+    "avg_duration_ms": 0,
+    "last_run_at": 0.0,
+    "last_error": ""
+  },
+  "evolution_notes": [
+    {
+      "version": 1,
+      "ts": 1797689337.9552932,
+      "note": "Synthesized from verified multi-step episode"
+    }
+  ]
+}

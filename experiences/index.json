@@ -1,6 +1,6 @@
 {
-  "updated_at": 1797681524.9645588,
-  "count": 18,
+  "updated_at": 1797689656.0988843,
+  "count": 20,
   "items": [
     {
       "slug": "now-turn-fans-light",
@@ -9,8 +9,19 @@
       "maturity": "HARDENED",
       "risk_tier": "MUTATING_LOCAL",
       "version": 1,
-      "enabled": false,
+      "enabled": true,
       "runs": 6,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-chrome",
+      "title": "Open Chrome",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 1,
       "success_rate": 1.0
     },
     {
@@ -23,6 +34,17 @@
       "enabled": true,
       "runs": 1,
       "success_rate": 0.0
+    },
+    {
+      "slug": "com-already-open-try",
+      "title": "Com Already Open Try",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
     },
     {
       "slug": "disk-space-auditor",

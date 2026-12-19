@@ -5,7 +5,7 @@
   "blocked_from": null,
   "blocked_reason": null,
   "created_at": "2026-12-18 14:48:37 +04",
-  "updated_at": "2026-12-19 17:58:36 +04",
+  "updated_at": "2026-12-19 18:40:28 +04",
   "goal": {
     "locked": true,
     "sha256": "6728cf4fe605d4e5a673984cdbc6b82c7490c137b187cf08732a5fd3bbaf4559",
@@ -19,7 +19,7 @@
   "slices": [
     {
       "id": "S01",
-      "title": "Walking skeleton & unit gate (vertical)",
+      "title": "adversarial-review pass 1/2: parallel test barrier mock; e2e ruff fail-closed; compileall+benchmarks",
       "file": "slices/S01-walking-skeleton.md",
       "depends_on": [],
       "acs": [
@@ -221,6 +221,24 @@
       "status": "done",
       "attempts": 1,
       "base_sha": "a67b8c21bd121cb6cc2ca61db4eeff7d4377445a",
+      "notes": []
+    },
+    {
+      "id": "S901",
+      "title": "Gate round-1 remediation (vertical)",
+      "file": "slices/S901-gate-remediation.md",
+      "depends_on": [
+        "S13"
+      ],
+      "acs": [
+        "AC-009",
+        "AC-010",
+        "AC-011",
+        "AC-012"
+      ],
+      "status": "pending",
+      "attempts": 0,
+      "base_sha": null,
       "notes": []
     }
   ],
@@ -602,6 +620,11 @@
       "at": "2026-12-19 17:58:36 +04",
       "event": "verify",
       "result": "pass"
+    },
+    {
+      "at": "2026-12-19 18:40:28 +04",
+      "event": "register-slices",
+      "count": 14
     }
   ]
 }
