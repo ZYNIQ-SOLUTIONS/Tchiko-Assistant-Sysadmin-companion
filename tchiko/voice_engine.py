@@ -25,6 +25,7 @@ import collections
 import http.client
 import io
 import json
+import logging
 import math
 import queue
 import re
@@ -49,6 +50,8 @@ from .config_manager import (
     vllm_base_urls,
 )
 from .live_models import DEFAULT_STT_MODEL, VOICE_MODELS as LIVE_VOICE_MODELS
+
+_log = logging.getLogger("tchiko.voice_engine")
 
 VOICE_CHOICES = (
     ("female-american-english", "Female — American English"),
@@ -1129,7 +1132,7 @@ class TchikoVoiceEngine:
                 pick_stt_target(self.config.data)
                 pick_tts_target(self.config.data)
             except Exception:
-                pass
+                _log.debug("live STT/TTS warmup probe failed", exc_info=True)
             return
         url = f"{self._ollama_url()}/api/chat"
         payload = {
@@ -1365,7 +1368,7 @@ class TchikoVoiceEngine:
                         if self._ensure_silero().end_of_turn(sil_ms) and speech_chunks >= min_speech_chunks:
                             silence_chunks = max(silence_chunks, self._adaptive_silence_chunks(speech_chunks))
                     except Exception:
-                        pass
+                        _log.debug("Silero end-of-turn check failed", exc_info=True)
                     max_sil = self._adaptive_silence_chunks(speech_chunks - silence_chunks)
                     if silence_chunks >= max_sil or speech_chunks >= max_speech_chunks:
                         captured = b"".join(speech_frames)
@@ -1453,7 +1456,7 @@ class TchikoVoiceEngine:
             try:
                 self.on_partial_transcript(text)
             except Exception:
-                pass
+                _log.debug("partial transcript callback failed", exc_info=True)
         if not text or len(text) < 2 or is_stt_hallucination(text):
             self._turn_coalescer.notify_speech_ended_no_text()
             return
@@ -1692,7 +1695,7 @@ class TchikoVoiceEngine:
                 if live:
                     return live
             except Exception:
-                pass
+                _log.debug("live STT transcription failed; falling back", exc_info=True)
         vllm_stt = self._pick_vllm_stt_target()
         if vllm_stt is not None:
             v_url, v_model, mode = vllm_stt
@@ -1723,7 +1726,7 @@ class TchikoVoiceEngine:
                         yield raw_pcm[off : off + 4096]
                     return
             except Exception:
-                pass
+                _log.debug("clone TTS stream failed; falling back", exc_info=True)
         # 1. Native vLLM-Omni MiniCPM-o-4_5 (`modalities: ["text", "audio"]` + `use_tts_template: true`)
         omni_tts = self._pick_vllm_omni_tts_target()
         if omni_tts is not None:
@@ -1804,7 +1807,7 @@ class TchikoVoiceEngine:
                 if cloned:
                     return cloned
             except Exception:
-                pass
+                _log.debug("clone TTS synthesis failed; falling back", exc_info=True)
         omni_tts = self._pick_vllm_omni_tts_target()
         if omni_tts is not None:
             o_url, o_model = omni_tts
@@ -2335,7 +2338,7 @@ class TchikoVoiceEngine:
                 self.play_wav_bytes(wav)
                 return
         except Exception:
-            pass
+            _log.debug("ack TTS clone failed; using default speak path", exc_info=True)
         self.speak(clean, blocking=False)
 
     def narrate_action(self, tool_name: str, tool_args: str = "", min_interval_sec: float = 4.2) -> Optional[str]:

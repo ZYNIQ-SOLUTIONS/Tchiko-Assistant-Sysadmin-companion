@@ -17,7 +17,21 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Tuple
 
-import cairo
+try:
+    import cairo
+except ImportError:  # headless RC / CI can import emotion names without pycairo
+    cairo = None  # type: ignore[assignment]
+
+
+def cairo_available() -> bool:
+    """Return True when the desktop Cairo renderer can draw."""
+    return cairo is not None
+
+
+def _require_cairo() -> Any:
+    if cairo is None:
+        raise RuntimeError("pycairo is required for the desktop renderer")
+    return cairo
 
 
 THEMES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
@@ -122,7 +136,7 @@ def _squircle_points(
     return pts
 
 
-def _trace_poly(cr: cairo.Context, pts: List[Tuple[float, float]]) -> None:
+def _trace_poly(cr: Any, pts: List[Tuple[float, float]]) -> None:
     cr.move_to(pts[0][0], pts[0][1])
     for px, py in pts[1:]:
         cr.line_to(px, py)
@@ -288,6 +302,7 @@ class SvgGhostRenderer:
         **_kwargs: Any,
     ) -> Any:
         """Render frame in pure Python Cairo and return a transparent GdkPixbuf.Pixbuf."""
+        cairo_mod = _require_cairo()
         import gi
 
         gi.require_version("Gdk", "3.0")
@@ -295,8 +310,8 @@ class SvgGhostRenderer:
 
         w = max(64, int(width))
         h = max(64, int(height))
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
-        cr = cairo.Context(surface)
+        surface = cairo_mod.ImageSurface(cairo_mod.FORMAT_ARGB32, w, h)
+        cr = cairo_mod.Context(surface)
         self.draw(cr, width=w, height=h, theme_name=theme_name, opacity=opacity)
         from . import ui_theme as ui
 
@@ -310,21 +325,23 @@ class SvgGhostRenderer:
         theme_name: str = "phantom_cyan",
     ) -> str:
         """Export the exact BoopFace Cairo vector directly into a standalone .svg file."""
-        surface = cairo.SVGSurface(svg_path, float(width), float(height))
-        cr = cairo.Context(surface)
+        cairo_mod = _require_cairo()
+        surface = cairo_mod.SVGSurface(svg_path, float(width), float(height))
+        cr = cairo_mod.Context(surface)
         self.draw(cr, width=width, height=height, theme_name=theme_name, opacity=1.0)
         surface.finish()
         return svg_path
 
     def draw(
         self,
-        cr: cairo.Context,
+        cr: Any,
         width: int = 220,
         height: int = 220,
         theme_name: str = "phantom_cyan",
         opacity: float = 0.98,
     ) -> None:
         """Draw the complete BoopFace robot avatar centered in (width, height)."""
+        _require_cairo()
         theme = THEMES.get(theme_name, THEMES["phantom_cyan"])
         emo_rgb = EMOTION_COLORS.get(self.state, EMOTION_COLORS["idle"])
 
