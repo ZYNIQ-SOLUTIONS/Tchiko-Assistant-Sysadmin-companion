@@ -5,7 +5,7 @@
   "blocked_from": null,
   "blocked_reason": null,
   "created_at": "2026-12-18 14:48:37 +04",
-  "updated_at": "2026-12-19 15:31:06 +04",
+  "updated_at": "2026-12-19 15:31:34 +04",
   "goal": {
     "locked": true,
     "sha256": "6728cf4fe605d4e5a673984cdbc6b82c7490c137b187cf08732a5fd3bbaf4559",
@@ -102,9 +102,9 @@
       "acs": [
         "AC-006"
       ],
-      "status": "pending",
-      "attempts": 0,
-      "base_sha": null,
+      "status": "done",
+      "attempts": 1,
+      "base_sha": "29e1d27c6e54bdff697e9ddff22b3b5db6661667",
       "notes": []
     },
     {
@@ -371,6 +371,24 @@
       "at": "2026-12-19 15:31:06 +04",
       "event": "slice-set",
       "id": "S05",
+      "status": "done"
+    },
+    {
+      "at": "2026-12-19 15:31:33 +04",
+      "event": "slice-set",
+      "id": "S06",
+      "status": "in_progress"
+    },
+    {
+      "at": "2026-12-19 15:31:33 +04",
+      "event": "slice-set",
+      "id": "S06",
+      "status": "review"
+    },
+    {
+      "at": "2026-12-19 15:31:34 +04",
+      "event": "slice-set",
+      "id": "S06",
       "status": "done"
     }
   ]

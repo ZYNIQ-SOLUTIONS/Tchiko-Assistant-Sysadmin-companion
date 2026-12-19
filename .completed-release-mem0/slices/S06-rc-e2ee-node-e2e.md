@@ -11,11 +11,11 @@ depends_on: [S05]
 - `tests/test_remote_e2e.py`, `tests/rc/e2e_channel.test.mjs`, `rc/js/channel.js`, `tchiko/remote/service.py`
 
 ## Tasks
-- [ ] Ensure `tests/test_remote_e2e.py` spawns server and runs `node tests/rc/e2e_channel.test.mjs` covering pairing, ping, telemetry, command, config update, approval, unpair (`AC-006`)
-- [ ] Fix regressions in `rc/js/channel.js` or `RemoteControlService` dispatch if Node test fails under supervised config
-- [ ] Wire test into `scripts/e2e_verify.sh` with skip when `node` missing; CI must install Node 22 (`.github/workflows/ci.yml`)
-- [ ] Document Safety Code / Sigil assumptions in test README or `docs/API.md` pointer if behavior changes
-- [ ] Keep E2EE crypto tests green: `tests/test_remote_crypto.py`, `tests/test_remote_sigil.py`
+- [x] Ensure `tests/test_remote_e2e.py` spawns server and runs `node tests/rc/e2e_channel.test.mjs` covering pairing, ping, telemetry, command, config update, approval, unpair (`AC-006`)
+- [x] Fix regressions in `rc/js/channel.js` or `RemoteControlService` dispatch if Node test fails under supervised config
+- [x] Wire test into `scripts/e2e_verify.sh` with skip when `node` missing; CI must install Node 22 (`.github/workflows/ci.yml`)
+- [x] Document Safety Code / Sigil assumptions in test README or `docs/API.md` pointer if behavior changes
+- [x] Keep E2EE crypto tests green: `tests/test_remote_crypto.py`, `tests/test_remote_sigil.py`
 
 ## Verification
 - `python3 -m unittest tests.test_remote_e2e -v`

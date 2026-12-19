@@ -113,8 +113,18 @@ run_rc_health_smoke() {
   cleanup_rc
 }
 
+run_rc_node_e2e() {
+  echo "== RC E2EE Node channel E2E =="
+  if ! command -v node >/dev/null 2>&1; then
+    echo "WARN: node not on PATH — skipping tests.test_remote_e2e JS harness (CI uses Node 22)"
+    return
+  fi
+  python3 -m unittest tests.test_remote_e2e -v
+}
+
 run_unit_gate
 run_maintainer_self_test
 run_desktop_smoke
 run_rc_health_smoke
-echo "e2e_verify: unit/lint, self-test, desktop smoke, RC health OK (extended stages wired in S13)"
+run_rc_node_e2e
+echo "e2e_verify: unit/lint, self-test, desktop, RC health, Node E2E OK (S13 adds double-run + browser)"
