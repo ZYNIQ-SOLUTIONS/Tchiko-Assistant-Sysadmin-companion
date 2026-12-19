@@ -10,6 +10,7 @@ Launches the Floating SVG Companion on Ubuntu Linux with:
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import signal
 import sys
@@ -23,6 +24,8 @@ os.environ.setdefault("DISPLAY", ":0")
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.config_manager import CONFIG_PATH, ConfigManager, PROJECT_ROOT, supervised_permissions_template
 from tchiko.system_tools import LinuxSystemToolkit
+
+_log = logging.getLogger("tchiko.main")
 
 # Documented maintainer self-test stages (AC-002); stage labels are printed in run_self_test().
 SELF_TEST_STAGES: tuple[str, ...] = (
@@ -580,7 +583,7 @@ class TchikoApplication:
             try:
                 upgrade.speech_timer.mark_classify()
             except Exception:
-                pass
+                _log.debug("speech-to-action classify mark failed", exc_info=True)
 
         # Stop any previous speech/stream
         if self._active_voice_stream is not None:
@@ -645,7 +648,7 @@ class TchikoApplication:
                     upgrade_rt.speech_timer.mark_planner()
                     upgrade_rt.early.reset()
                 except Exception:
-                    pass
+                    _log.debug("speech-to-action planner mark failed", exc_info=True)
             self.voice_engine.set_agent_busy(True)
             self._tchiko_response_spoken = False
             ack_cancel = threading.Event()
@@ -684,7 +687,7 @@ class TchikoApplication:
                 if not upgrade.early.covers(transcript):
                     upgrade.early.cancel_fired()
             except Exception:
-                pass
+                _log.debug("early-start cancel before matched run_goal failed", exc_info=True)
         self.voice_engine.set_agent_busy(True)
         try:
             result = self.engine.desktop_agent.run_goal(
@@ -715,7 +718,7 @@ class TchikoApplication:
                     upgrade.finish_speech_timer()
                     upgrade.early.reset()
                 except Exception:
-                    pass
+                    _log.debug("matched live desktop timer cleanup failed", exc_info=True)
 
     def _on_tchiko_response_ready(self, resp: object) -> None:
         """Speak the brief, natural `<tchiko_response tone='...'>` summary immediately when it arrives."""

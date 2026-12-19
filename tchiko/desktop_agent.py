@@ -1621,7 +1621,7 @@ class DesktopVisionAgent:
 
                 invalidate_model_probe_cache("vision")
             except Exception:
-                pass
+                _log.debug("vision probe cache invalidation failed", exc_info=True)
             _log.debug("vLLM vision request failed for %s", v_model, exc_info=True)
             return None
 
@@ -1810,7 +1810,7 @@ class DesktopVisionAgent:
             try:
                 upgrade.speech_timer.mark_run_goal()
             except Exception:
-                pass
+                _log.debug("speech-to-action run_goal mark failed", exc_info=True)
             try:
                 upgrade.kill.check()
             except Exception as exc:
@@ -1888,7 +1888,7 @@ class DesktopVisionAgent:
                     upgrade.speech_timer.mark_first_action(early_start=True)
                     upgrade.finish_speech_timer()
                 except Exception:
-                    pass
+                    _log.debug("early-start launch timer finish failed", exc_info=True)
                 return ToolResult(
                     ok=True,
                     title="Early-start launch already running",
@@ -1903,7 +1903,7 @@ class DesktopVisionAgent:
                     try:
                         upgrade.speech_timer.mark_first_action()
                     except Exception:
-                        pass
+                        _log.debug("speech-to-action launch mark failed", exc_info=True)
                 subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 elapsed = int((time.monotonic() - start_t) * 1000)
                 self.toolkit._append_audit_entry("desktop_launch", " ".join(argv), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
@@ -1947,7 +1947,7 @@ class DesktopVisionAgent:
                     upgrade.speech_timer.mark_first_action(early_start=True)
                     upgrade.finish_speech_timer()
                 except Exception:
-                    pass
+                    _log.debug("early-start instant timer finish failed", exc_info=True)
                 return ToolResult(
                     ok=True,
                     title="Early-start action already running",
@@ -1961,7 +1961,7 @@ class DesktopVisionAgent:
                 try:
                     upgrade.speech_timer.mark_first_action()
                 except Exception:
-                    pass
+                    _log.debug("speech-to-action instant mark failed", exc_info=True)
             descs = [controller.execute_action(a) for a in acts]
             elapsed = int((time.monotonic() - start_t) * 1000)
             self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
@@ -2114,7 +2114,7 @@ class DesktopVisionAgent:
                             try:
                                 upgrade.speech_timer.mark_first_action()
                             except Exception:
-                                pass
+                                _log.debug("speech-to-action vision-step mark failed", exc_info=True)
                         exec_desc = controller.execute_action(act)
                     recorded_actions.append(act)
                     self.toolkit._append_audit_entry(

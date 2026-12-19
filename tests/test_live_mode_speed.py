@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, List
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from tchiko.config_manager import ConfigManager
 from tchiko.desktop_agent import DesktopActionRecorder, DesktopVisionAgent
@@ -218,7 +218,7 @@ class TestMatchedRunGoalGuards(unittest.TestCase):
                 self.jpeg = b"jpeg-frame"
 
         class _Ring:
-            def latest(self_inner) -> Any:
+            def latest(self) -> Any:
                 hashes["n"] += 1
                 return _Slot(hashes["n"])
 
