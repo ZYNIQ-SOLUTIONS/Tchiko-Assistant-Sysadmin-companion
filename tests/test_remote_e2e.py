@@ -71,6 +71,15 @@ class TestRemoteControlE2E(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("javascript", (resp.getheader("Content-Type") or "").lower())
 
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            health_body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn('"ok":true', health_body)
+            self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+            self.assertIn("application/json", (resp.getheader("Content-Type") or "").lower())
+
             # Path traversal attempts must be blocked
             for bad_path in ("/../main.py", "/%2e%2e/main.py", "/js/../../main.py"):
                 conn.request("GET", bad_path)
