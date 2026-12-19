@@ -1,0 +1,236 @@
+========== e2e_verify pass 1/2 ==========
+== compileall ==
+== ruff ==
+WARN: ruff not installed — skipping lint (ALLOW_SKIP_LINT=1)
+== unittest ==
+WARN: xvfb-run missing — running unittest without display (GTK tests may skip/fail)
+test_classify_all_major_error_classes (test_agent_loop.TestFailureClassifier.test_classify_all_major_error_classes) ... ok
+test_detect_unrecognized_tool_tags_ignores_code_fences (test_agent_loop.TestFailureClassifier.test_detect_unrecognized_tool_tags_ignores_code_fences) ... ok
+test_normalize_common_tag_mistakes (test_agent_loop.TestFailureClassifier.test_normalize_common_tag_mistakes) ... ok
+test_ask_user_tag_pauses_loop_and_populates_trace (test_agent_loop.TestResilientAgentLoop.test_ask_user_tag_pauses_loop_and_populates_trace) ... ok
+test_consecutive_failures_trigger_auto_rollback (test_agent_loop.TestResilientAgentLoop.test_consecutive_failures_trigger_auto_rollback) ... ok
+test_duplicate_failure_guard_blocks_infinite_retry (test_agent_loop.TestResilientAgentLoop.test_duplicate_failure_guard_blocks_infinite_retry) ... ok
+test_network_transient_and_tag_repair_variants (test_agent_loop.TestResilientAgentLoop.test_network_transient_and_tag_repair_variants) ... ok
+test_recovers_from_permission_error_and_repairs_pkexec_tag (test_agent_loop.TestResilientAgentLoop.test_recovers_from_permission_error_and_repairs_pkexec_tag) ... ok
+test_full_consolidation_ingests_all_six_sources_and_builds_curve (test_brain.AdaptiveBrainTests.test_full_consolidation_ingests_all_six_sources_and_builds_curve) ... ok
+test_persistence_across_reload (test_brain.AdaptiveBrainTests.test_persistence_across_reload) ... ok
+test_teach_pin_toggle_promote_to_skill_and_forget (test_brain.AdaptiveBrainTests.test_teach_pin_toggle_promote_to_skill_and_forget) ... ok
+test_engine_brain_slash_and_natural_order_commands (test_brain.BrainEngineAndRemoteTests.test_engine_brain_slash_and_natural_order_commands) ... ok
+test_remote_service_brain_sync_and_commands (test_brain.BrainEngineAndRemoteTests.test_remote_service_brain_sync_and_commands) ... ok
+test_per_session_memory_isolation_and_search (test_chat_sessions.TestChatSessionsAndMem0.test_per_session_memory_isolation_and_search) ... ok
+test_sessions_crud_and_auto_title (test_chat_sessions.TestChatSessionsAndMem0.test_sessions_crud_and_auto_title) ... ok
+test_agy_cli_turn_converts_ask_user_into_clarification_and_pending_task (test_conversation.TestConversationAnalyzer.test_agy_cli_turn_converts_ask_user_into_clarification_and_pending_task) ... ok
+test_anaphora_run_it_asks_clarification_when_no_command_exists (test_conversation.TestConversationAnalyzer.test_anaphora_run_it_asks_clarification_when_no_command_exists) ... ok
+test_anaphora_run_it_falls_back_to_history_code_block (test_conversation.TestConversationAnalyzer.test_anaphora_run_it_falls_back_to_history_code_block) ... ok
+test_anaphora_run_it_resolves_suggested_command_and_converts_sudo (test_conversation.TestConversationAnalyzer.test_anaphora_run_it_resolves_suggested_command_and_converts_sudo) ... ok
+test_ask_before_ambiguous_false_bypasses_preflight (test_conversation.TestConversationAnalyzer.test_ask_before_ambiguous_false_bypasses_preflight) ... ok
+test_casual_greetings_and_thanks (test_conversation.TestConversationAnalyzer.test_casual_greetings_and_thanks) ... ok
+test_elongated_greetings_and_natural_ambiguity (test_conversation.TestConversationAnalyzer.test_elongated_greetings_and_natural_ambiguity) ... ok
+test_extract_suggested_command (test_conversation.TestConversationAnalyzer.test_extract_suggested_command) ... ok
+test_fix_it_proceeds_when_recent_error_in_memory (test_conversation.TestConversationAnalyzer.test_fix_it_proceeds_when_recent_error_in_memory) ... ok
+test_is_anaphoric_run_target (test_conversation.TestConversationAnalyzer.test_is_anaphoric_run_target) ... ok
+test_parse_and_strip_ask_user_tags (test_conversation.TestConversationAnalyzer.test_parse_and_strip_ask_user_tags) ... ok
+test_parse_ask_user_handles_apostrophes_gt_and_ignores_code_fences (test_conversation.TestConversationAnalyzer.test_parse_ask_user_handles_apostrophes_gt_and_ignores_code_fences) ... ok
+test_parse_ask_user_self_closing_with_reason_alias (test_conversation.TestConversationAnalyzer.test_parse_ask_user_self_closing_with_reason_alias) ... ok
+test_pending_task_cancel_phrase (test_conversation.TestConversationAnalyzer.test_pending_task_cancel_phrase) ... ok
+test_pending_task_expiry (test_conversation.TestConversationAnalyzer.test_pending_task_expiry) ... ok
+test_pending_task_merges_ordinal_reply (test_conversation.TestConversationAnalyzer.test_pending_task_merges_ordinal_reply) ... ok
+test_slash_commands_always_bypass_gating (test_conversation.TestConversationAnalyzer.test_slash_commands_always_bypass_gating) ... ok
+test_stream_filter_suppresses_ask_user_char_by_char (test_conversation.TestConversationAnalyzer.test_stream_filter_suppresses_ask_user_char_by_char) ... ok
+test_ui_strip_hidden_blocks_formats_legacy_ask_user_xml (test_conversation.TestConversationAnalyzer.test_ui_strip_hidden_blocks_formats_legacy_ask_user_xml) ... ok
+test_underspecified_prompts_trigger_clarification (test_conversation.TestConversationAnalyzer.test_underspecified_prompts_trigger_clarification) ... ok
+test_atspi_formatting_and_frame_diff (test_desktop_agent.TestDesktopVisionAgent.test_atspi_formatting_and_frame_diff) ... ok
+test_desktop_tag_extraction (test_desktop_agent.TestDesktopVisionAgent.test_desktop_tag_extraction) ... ok
+test_desktop_vision_loop_executes_steps_and_finishes (test_desktop_agent.TestDesktopVisionAgent.test_desktop_vision_loop_executes_steps_and_finishes) ... ok
+test_host_desktop_mcp_handlers_and_atspi_background_invoke (test_desktop_agent.TestDesktopVisionAgent.test_host_desktop_mcp_handlers_and_atspi_background_invoke) ... ok
+test_instant_desktop_actions_and_macro_recorder (test_desktop_agent.TestDesktopVisionAgent.test_instant_desktop_actions_and_macro_recorder) ... ok
+test_mcp_screenenv_client_and_vision_agent_integration (test_desktop_agent.TestDesktopVisionAgent.test_mcp_screenenv_client_and_vision_agent_integration) ... ok
+test_multi_action_burst_execution (test_desktop_agent.TestDesktopVisionAgent.test_multi_action_burst_execution) ... ok
+test_parse_vision_action_json_handles_think_and_fences (test_desktop_agent.TestDesktopVisionAgent.test_parse_vision_action_json_handles_think_and_fences) ... ok
+test_session_aware_backend_priority_wayland_vs_x11 (test_desktop_agent.TestDesktopVisionAgent.test_session_aware_backend_priority_wayland_vs_x11) ... ok
+test_smart_browser_url_launch_and_terminal_focus_guard (test_desktop_agent.TestDesktopVisionAgent.test_smart_browser_url_launch_and_terminal_focus_guard) ... ok
+test_uinput_driver_opens_cleanly_when_accessible (test_desktop_agent.TestDesktopVisionAgent.test_uinput_driver_opens_cleanly_when_accessible) ... ok
+test_ydotool_drag_and_hotkey_and_wtype_actions (test_desktop_agent.TestDesktopVisionAgent.test_ydotool_drag_and_hotkey_and_wtype_actions) ... ok
+test_smoke_desktop_help_lists_flag (test_desktop_smoke_cli.TestDesktopSmokeCli.test_smoke_desktop_help_lists_flag) ... ok
+test_config_manager_permissions_and_denylist (test_engine_and_tools.TestTchikoEngineAndTools.test_config_manager_permissions_and_denylist)
+Verify master permission toggle and denylist enforcement. ... ok
+test_container_systemd_network_tools_and_rbac (test_engine_and_tools.TestTchikoEngineAndTools.test_container_systemd_network_tools_and_rbac)
+Verify new sysadmin tools (containers, systemd, network audit), RBAC gating & ReAct XML parsing. ... ok
+test_direct_shell_detection_and_model_choice (test_engine_and_tools.TestTchikoEngineAndTools.test_direct_shell_detection_and_model_choice)
+Only unmistakable commands skip the AI; model choice ignores embedding/speech-first listings. ... ok
+test_first_turn_briefing_and_path_resolution (test_engine_and_tools.TestTchikoEngineAndTools.test_first_turn_briefing_and_path_resolution)
+The first request carries persona, machine facts, notes, rules; paths expand $HOME and anchor to cwd. ... ok
+test_keyword_routes_do_not_hijack_agent_requests (test_engine_and_tools.TestTchikoEngineAndTools.test_keyword_routes_do_not_hijack_agent_requests)
+Requests that merely mention ssh/claude/diagnose must fall through to the AI agent untouched. ... ok
+test_markdown_rendering_is_always_valid_pango (test_engine_and_tools.TestTchikoEngineAndTools.test_markdown_rendering_is_always_valid_pango)
+Replies (even half-streamed or hostile ones) must render to parseable Pango markup. ... ok
+test_risk_classifier_and_snapshot_rollback_ledger (test_engine_and_tools.TestTchikoEngineAndTools.test_risk_classifier_and_snapshot_rollback_ledger)
+Verify 3-tier shell risk classification and /undo snapshot rollback for patch & write. ... ok
+test_skills_loader_phase2_tools_watchdog_and_e2e_slash (test_engine_and_tools.TestTchikoEngineAndTools.test_skills_loader_phase2_tools_watchdog_and_e2e_slash)
+Verify SkillsLoader, disk/gpu/git/tls tools, SystemWatchdog, and E2E slash routing. ... ok
+test_svg_ghost_renderer_physics_and_svg_export (test_engine_and_tools.TestTchikoEngineAndTools.test_svg_ghost_renderer_physics_and_svg_export)
+Verify procedural Cairo rendering across emotions and themes. ... ok
+test_think_stripping_and_multi_tool_extraction (test_engine_and_tools.TestTchikoEngineAndTools.test_think_stripping_and_multi_tool_extraction)
+Verify <think> blocks and placeholder <bash>COMMAND</bash> tags never leak into execution. ... ok
+test_view_patch_and_grep_files (test_engine_and_tools.TestTchikoEngineAndTools.test_view_patch_and_grep_files)
+Verify file creation, line-numbered viewing, grep search, and atomic .bak patching. ... ok
+test_enabled_draft_experience_cannot_run (test_experiences.TestExperienceRegistryAndEngine.test_enabled_draft_experience_cannot_run) ... ok
+test_engine_slash_commands_for_experiences_and_learn (test_experiences.TestExperienceRegistryAndEngine.test_engine_slash_commands_for_experiences_and_learn) ... ok
+test_learn_from_episode_distills_python_script_and_respects_risk_policy (test_experiences.TestExperienceRegistryAndEngine.test_learn_from_episode_distills_python_script_and_respects_risk_policy) ... ok
+test_match_experiences_and_learning_metrics (test_experiences.TestExperienceRegistryAndEngine.test_match_experiences_and_learning_metrics) ... ok
+test_maturity_progression_hardened_and_needs_repair_and_rollback (test_experiences.TestExperienceRegistryAndEngine.test_maturity_progression_hardened_and_needs_repair_and_rollback) ... ok
+test_open_chrome_experience_present_for_catalog (test_experiences.TestExperienceRegistryAndEngine.test_open_chrome_experience_present_for_catalog) ... ok
+test_security_hardening_blocks_dangerous_imports_and_secrets (test_experiences.TestExperienceRegistryAndEngine.test_security_hardening_blocks_dangerous_imports_and_secrets) ... ok
+test_starter_experiences_seeded_and_executable (test_experiences.TestExperienceRegistryAndEngine.test_starter_experiences_seeded_and_executable) ... ok
+test_structured_tool_distillation_and_synonym_retrieval (test_experiences.TestExperienceRegistryAndEngine.test_structured_tool_distillation_and_synonym_retrieval) ... ok
+test_accepts_valid_script_and_classifies_risk_tier (test_experiences.TestExperienceValidator.test_accepts_valid_script_and_classifies_risk_tier) ... ok
+test_redact_secrets_scrubs_keys_and_passwords (test_experiences.TestExperienceValidator.test_redact_secrets_scrubs_keys_and_passwords) ... ok
+test_rejects_banned_calls_syntax_errors_and_secrets (test_experiences.TestExperienceValidator.test_rejects_banned_calls_syntax_errors_and_secrets) ... ok
+test_config_defaults_and_validation (test_ghost_edge_peek.TestGhostEdgePeekConfigAndRenderer.test_config_defaults_and_validation) ... ok
+test_renderer_left_wall_peek_shows_quarter_on_left_and_looks_right (test_ghost_edge_peek.TestGhostEdgePeekConfigAndRenderer.test_renderer_left_wall_peek_shows_quarter_on_left_and_looks_right) ... ok
+test_renderer_right_wall_peek_shows_quarter_on_right_and_looks_left (test_ghost_edge_peek.TestGhostEdgePeekConfigAndRenderer.test_renderer_right_wall_peek_shows_quarter_on_right_and_looks_left) ... ok
+test_renderer_unhide_resets_peek_state (test_ghost_edge_peek.TestGhostEdgePeekConfigAndRenderer.test_renderer_unhide_resets_peek_state) ... ok
+test_auto_hide_suppressed_while_active_or_disabled (test_ghost_edge_peek.TestGhostWidgetEdgeStateMachine.test_auto_hide_suppressed_while_active_or_disabled) ... ok
+test_compute_edge_target_right_and_left (test_ghost_edge_peek.TestGhostWidgetEdgeStateMachine.test_compute_edge_target_right_and_left) ... ok
+test_idle_timeout_hides_and_activity_wakes (test_ghost_edge_peek.TestGhostWidgetEdgeStateMachine.test_idle_timeout_hides_and_activity_wakes) ... ok
+test_landing_assets_exist (test_landing_canonical.TestLandingCanonical.test_landing_assets_exist) ... ok
+test_root_index_redirects_to_landing (test_landing_canonical.TestLandingCanonical.test_root_index_redirects_to_landing) ... ok
+test_auto_for_unconstrained_goal (test_live_mode.TestExecutionModeDetection.test_auto_for_unconstrained_goal) ... ok
+test_explicit_cli_override (test_live_mode.TestExecutionModeDetection.test_explicit_cli_override) ... ok
+test_explicit_mouse_cursor_override (test_live_mode.TestExecutionModeDetection.test_explicit_mouse_cursor_override) ... ok
+test_look_at_screen_detection (test_live_mode.TestExecutionModeDetection.test_look_at_screen_detection) ... ok
+test_smart_launcher_respects_mouse_override (test_live_mode.TestExecutionModeDetection.test_smart_launcher_respects_mouse_override) ... ok
+test_strip_execution_mode_hint (test_live_mode.TestExecutionModeDetection.test_strip_execution_mode_hint) ... ok
+test_explicit_mouse_routes_to_desktop_agent_force_visual (test_live_mode.TestLiveModeAgentRouting.test_explicit_mouse_routes_to_desktop_agent_force_visual) ... FAIL
+test_unconstrained_goal_uses_antigravity_sdk_when_available (test_live_mode.TestLiveModeAgentRouting.test_unconstrained_goal_uses_antigravity_sdk_when_available) ... ok
+test_start_stop_toggle_unifies_voice_and_vision (test_live_mode.TestLiveModeController.test_start_stop_toggle_unifies_voice_and_vision) ... ok
+test_parse_ignores_code_fence (test_live_mode_enhancements.TestTchikoResponseTag.test_parse_ignores_code_fence) ... ok
+test_parse_unknown_tone_defaults_to_warm (test_live_mode_enhancements.TestTchikoResponseTag.test_parse_unknown_tone_defaults_to_warm) ... ok
+test_parse_with_tone (test_live_mode_enhancements.TestTchikoResponseTag.test_parse_with_tone) ... ok
+test_stream_filter_salvages_unclosed_tag_on_flush (test_live_mode_enhancements.TestTchikoResponseTag.test_stream_filter_salvages_unclosed_tag_on_flush) ... ok
+test_stream_filter_split_chunks (test_live_mode_enhancements.TestTchikoResponseTag.test_stream_filter_split_chunks) ... ok
+test_strip_removes_tag_outside_fence (test_live_mode_enhancements.TestTchikoResponseTag.test_strip_removes_tag_outside_fence) ... ok
+test_controller_emits_cursor_events (test_live_mode_enhancements.TestVirtualRedCursorAndConfig.test_controller_emits_cursor_events) ... ok
+test_defaults_and_live_mode_prompt_injection (test_live_mode_enhancements.TestVirtualRedCursorAndConfig.test_defaults_and_live_mode_prompt_injection) ... ok
+test_desktop_agent_set_cursor_callback (test_live_mode_enhancements.TestVirtualRedCursorAndConfig.test_desktop_agent_set_cursor_callback) ... ok
+test_hex_to_rgb (test_live_mode_enhancements.TestVirtualRedCursorAndConfig.test_hex_to_rgb) ... ok
+test_virtual_cursor_safe_when_disabled_or_headless (test_live_mode_enhancements.TestVirtualRedCursorAndConfig.test_virtual_cursor_safe_when_disabled_or_headless) ... ok
+test_maintainer_catalog_self_check_rejects_enabled_draft (test_maintainer_self_test.TestMaintainerSelfTest.test_maintainer_catalog_self_check_rejects_enabled_draft) ... ok
+test_run_self_test_does_not_escalate_supervised_permissions (test_maintainer_self_test.TestMaintainerSelfTest.test_run_self_test_does_not_escalate_supervised_permissions) ... ok
+test_chat_sessions_backend_name_without_mem0 (test_optional_backends_degrade.TestOptionalBackendsDegrade.test_chat_sessions_backend_name_without_mem0) ... ok
+test_engine_status_label_without_sdk_import (test_optional_backends_degrade.TestOptionalBackendsDegrade.test_engine_status_label_without_sdk_import) ... ok
+test_validate_config_without_gi_import_path (test_optional_backends_degrade.TestOptionalBackendsDegrade.test_validate_config_without_gi_import_path) ... ok
+test_rc_shell_loads_without_console_errors (test_rc_playwright_smoke.TestRcPlaywrightSmoke.test_rc_shell_loads_without_console_errors) ... skipped 'playwright not installed (pip install playwright && playwright install chromium)'
+test_invalid_curve_points_rejected (test_remote_crypto.TestRemoteCrypto.test_invalid_curve_points_rejected) ... ok
+test_pure_python_and_native_aes_gcm_parity (test_remote_crypto.TestRemoteCrypto.test_pure_python_and_native_aes_gcm_parity) ... ok
+test_pure_python_and_native_ecdh_match (test_remote_crypto.TestRemoteCrypto.test_pure_python_and_native_ecdh_match) ... ok
+test_secure_channel_monotonic_counters_and_tamper_rejection (test_remote_crypto.TestRemoteCrypto.test_secure_channel_monotonic_counters_and_tamper_rejection) ... ok
+test_transcript_hkdf_and_safety_code (test_remote_crypto.TestRemoteCrypto.test_transcript_hkdf_and_safety_code) ... ok
+test_full_stack_js_channel_pairing_encryption_and_single_connection (test_remote_e2e.TestRemoteControlE2E.test_full_stack_js_channel_pairing_encryption_and_single_connection) ... ok
+test_http_static_serving_headers_and_path_traversal_protection (test_remote_e2e.TestRemoteControlE2E.test_http_static_serving_headers_and_path_traversal_protection) ... ok
+test_tls_self_signed_certificate_and_https_serving (test_remote_e2e.TestRemoteControlE2E.test_tls_self_signed_certificate_and_https_serving) ... ok
+test_experiences_list_test_toggle_learn_and_delete_commands (test_remote_experiences.TestRemoteExperiencesProtocol.test_experiences_list_test_toggle_learn_and_delete_commands) ... ok
+test_state_sync_includes_experiences_learning_metrics_and_learning_config (test_remote_experiences.TestRemoteExperiencesProtocol.test_state_sync_includes_experiences_learning_metrics_and_learning_config) ... ok
+test_update_config_learning_patch_persists (test_remote_experiences.TestRemoteExperiencesProtocol.test_update_config_learning_patch_persists) ... ok
+test_auto_mask_is_minimum_penalty (test_remote_qr.TestQrEncoder.test_auto_mask_is_minimum_penalty) ... ok
+test_format_and_version_bits (test_remote_qr.TestQrEncoder.test_format_and_version_bits) ... ok
+test_matches_reference_library_when_available (test_remote_qr.TestQrEncoder.test_matches_reference_library_when_available) ... skipped 'optional cross-check: qrcode is not installed'
+test_reed_solomon_known_vector (test_remote_qr.TestQrEncoder.test_reed_solomon_known_vector) ... ok
+test_render_svg (test_remote_qr.TestQrEncoder.test_render_svg) ... ok
+test_url_symbol_structure (test_remote_qr.TestQrEncoder.test_url_symbol_structure) ... ok
+test_version_selection_and_limits (test_remote_qr.TestQrEncoder.test_version_selection_and_limits) ... ok
+test_js_visual_decoder_and_reed_solomon_roundtrip (test_remote_sigil.TestRemoteSigil.test_js_visual_decoder_and_reed_solomon_roundtrip)
+Render warped/rotated/sheared/noisy sigil PNGs and verify rc/js/sigil.js decodes 100%. ... ok
+test_payload_codeword_and_ring_layout (test_remote_sigil.TestRemoteSigil.test_payload_codeword_and_ring_layout) ... ok
+test_render_svg_structure (test_remote_sigil.TestRemoteSigil.test_render_svg_structure) ... ok
+test_named_tunnel_passes_token_via_env_only_and_scrubs_logs (test_remote_tunnel.TestCloudflareTunnelManager.test_named_tunnel_passes_token_via_env_only_and_scrubs_logs) ... ok
+test_named_tunnel_without_token_reports_error (test_remote_tunnel.TestCloudflareTunnelManager.test_named_tunnel_without_token_reports_error) ... ok
+test_quick_tunnel_lifecycle_and_url_detection (test_remote_tunnel.TestCloudflareTunnelManager.test_quick_tunnel_lifecycle_and_url_detection) ... ok
+test_auto_tunnel_when_token_present_and_local_link_when_absent (test_remote_tunnel.TestRemoteServiceTunnelIntegration.test_auto_tunnel_when_token_present_and_local_link_when_absent) ... ok
+test_config_validation_rejects_invalid_tunnel_settings (test_remote_tunnel.TestRemoteServiceTunnelIntegration.test_config_validation_rejects_invalid_tunnel_settings) ... ok
+test_normalize_tunnel_token_extracts_from_cli_commands (test_remote_tunnel.TestRemoteServiceTunnelIntegration.test_normalize_tunnel_token_extracts_from_cli_commands) ... ok
+test_service_prioritizes_tunnel_url_redacts_token_and_allows_tunnel_ws_origin (test_remote_tunnel.TestRemoteServiceTunnelIntegration.test_service_prioritizes_tunnel_url_redacts_token_and_allows_tunnel_ws_origin) ... /usr/lib/python3.13/asyncio/streams.py:410: ResourceWarning: unclosed <StreamWriter transport=<_SelectorSocketTransport closing fd=29 read=idle write=<idle, bufsize=0>> reader=<StreamReader eof transport=<_SelectorSocketTransport closing fd=29 read=idle write=<idle, bufsize=0>>>>
+  warnings.warn(f"unclosed {self!r}", ResourceWarning)
+ok
+test_tls_service_exposes_fixed_loopback_http_tunnel_bridge (test_remote_tunnel.TestRemoteServiceTunnelIntegration.test_tls_service_exposes_fixed_loopback_http_tunnel_bridge) ... /usr/lib/python3.13/asyncio/streams.py:410: ResourceWarning: unclosed <StreamWriter transport=<_SelectorSocketTransport closing fd=36 read=idle write=<idle, bufsize=0>> reader=<StreamReader eof transport=<_SelectorSocketTransport closing fd=36 read=idle write=<idle, bufsize=0>>>>
+  warnings.warn(f"unclosed {self!r}", ResourceWarning)
+ok
+test_origin_allowed_normalizes_ports_and_supports_tunnel_origin (test_remote_tunnel.TestServerProxyAndOriginSecurity.test_origin_allowed_normalizes_ports_and_supports_tunnel_origin) ... ok
+test_resolve_client_peer_trusts_cf_header_only_from_loopback (test_remote_tunnel.TestServerProxyAndOriginSecurity.test_resolve_client_peer_trusts_cf_header_only_from_loopback) ... ok
+test_audit_log_records_shell_and_file_actions (test_security_and_enhancements.TestRedactionAuditAndToolkit.test_audit_log_records_shell_and_file_actions) ... ok
+test_package_manager_and_log_audit (test_security_and_enhancements.TestRedactionAuditAndToolkit.test_package_manager_and_log_audit) ... ok
+test_secrets_redaction_and_sensitive_file_view (test_security_and_enhancements.TestRedactionAuditAndToolkit.test_secrets_redaction_and_sensitive_file_view) ... ok
+test_corrupted_json_falls_back_to_safe_supervised_defaults (test_security_and_enhancements.TestSecurityAndConfigValidation.test_corrupted_json_falls_back_to_safe_supervised_defaults) ... Failed to parse /tmp/tmpjd5hs_tb/settings.json (Expecting property name enclosed in double quotes: line 1 column 2 (char 1)); falling back to safe supervised defaults.
+ok
+test_hardcoded_catastrophic_commands_always_blocked (test_security_and_enhancements.TestSecurityAndConfigValidation.test_hardcoded_catastrophic_commands_always_blocked) ... ok
+test_path_traversal_and_readonly_protection (test_security_and_enhancements.TestSecurityAndConfigValidation.test_path_traversal_and_readonly_protection) ... ok
+test_regex_denylist_and_allowlist_enforcement (test_security_and_enhancements.TestSecurityAndConfigValidation.test_regex_denylist_and_allowlist_enforcement) ... ok
+test_schema_validation_catches_invalid_values (test_security_and_enhancements.TestSecurityAndConfigValidation.test_schema_validation_catches_invalid_values) ... ok
+test_engine_native_tools_and_new_slash_commands (test_security_and_enhancements.TestWatchdogSkillsAndEngineEnhancements.test_engine_native_tools_and_new_slash_commands) ... ok
+test_parallel_concurrent_tasks_run_simultaneously (test_security_and_enhancements.TestWatchdogSkillsAndEngineEnhancements.test_parallel_concurrent_tasks_run_simultaneously) ... ok
+test_rc_custom_tls_and_pairing_security (test_security_and_enhancements.TestWatchdogSkillsAndEngineEnhancements.test_rc_custom_tls_and_pairing_security) ... ok
+test_skills_loader_matches_bundled_skills (test_security_and_enhancements.TestWatchdogSkillsAndEngineEnhancements.test_skills_loader_matches_bundled_skills) ... ok
+test_watchdog_thresholds_and_journal_parsing (test_security_and_enhancements.TestWatchdogSkillsAndEngineEnhancements.test_watchdog_thresholds_and_journal_parsing) ... ok
+test_agent_loop_knows_and_strips_extended_tool_tags (test_stabilization_hardening.TestStabilizationHardening.test_agent_loop_knows_and_strips_extended_tool_tags) ... ok
+test_channel_hidden_block_stripping_keeps_final_answer (test_stabilization_hardening.TestStabilizationHardening.test_channel_hidden_block_stripping_keeps_final_answer) ... ok
+test_chat_sessions_get_messages_returns_latest_in_order (test_stabilization_hardening.TestStabilizationHardening.test_chat_sessions_get_messages_returns_latest_in_order) ... ok
+test_config_manager_rbac_and_thread_safe_save (test_stabilization_hardening.TestStabilizationHardening.test_config_manager_rbac_and_thread_safe_save) ... ok
+test_corrupt_settings_recovery_is_supervised_not_permissive (test_stabilization_hardening.TestStabilizationHardening.test_corrupt_settings_recovery_is_supervised_not_permissive) ... Failed to parse /tmp/tmp6a3zrezg/settings.json (Expecting property name enclosed in double quotes: line 1 column 2 (char 1)); falling back to safe supervised defaults.
+ok
+test_experience_ast_catches_direct_subprocess_import_and_multistep_rollback (test_stabilization_hardening.TestStabilizationHardening.test_experience_ast_catches_direct_subprocess_import_and_multistep_rollback) ... ok
+test_fresh_and_tracked_config_use_supervised_policy (test_stabilization_hardening.TestStabilizationHardening.test_fresh_and_tracked_config_use_supervised_policy) ... ok
+test_rc_update_config_validation_and_malformed_numbers (test_stabilization_hardening.TestStabilizationHardening.test_rc_update_config_validation_and_malformed_numbers) ... ok
+test_tier5_ask_user_persists_pending_task_without_crashing (test_stabilization_hardening.TestStabilizationHardening.test_tier5_ask_user_persists_pending_task_without_crashing) ... ok
+test_tx_id_regex_matches_hyphen_and_underscore (test_stabilization_hardening.TestStabilizationHardening.test_tx_id_regex_matches_hyphen_and_underscore) ... ok
+test_mutating_slash_command_blocked_without_approval_handler (test_supervised_rbac_approval.TestSupervisedRbacApproval.test_mutating_slash_command_blocked_without_approval_handler) ... ok
+test_read_only_echo_allowed_under_supervised_policy (test_supervised_rbac_approval.TestSupervisedRbacApproval.test_read_only_echo_allowed_under_supervised_policy) ... ok
+test_agent_vllm_model_list_pick_and_sse_chat (test_vllm_backend.TestVLLMBackend.test_agent_vllm_model_list_pick_and_sse_chat) ... ok
+test_config_helpers_normalize_vllm_url (test_vllm_backend.TestVLLMBackend.test_config_helpers_normalize_vllm_url) ... ok
+test_screen_analysis_and_desktop_vision_use_vllm_openai_image_url (test_vllm_backend.TestVLLMBackend.test_screen_analysis_and_desktop_vision_use_vllm_openai_image_url) ... ok
+test_vllm_omni_minicpm_o_4_5_audio_in_and_tts_out (test_vllm_backend.TestVLLMBackend.test_vllm_omni_minicpm_o_4_5_audio_in_and_tts_out) ... ok
+test_voice_engine_vllm_stt_chat_and_tts_stream (test_vllm_backend.TestVLLMBackend.test_voice_engine_vllm_stt_chat_and_tts_stream) ... ok
+test_ack_rotation_and_pipelined_speak_interrupt (test_voice_engine.TestVoiceEngineUnit.test_ack_rotation_and_pipelined_speak_interrupt) ... ok
+test_classify_voice_turn_separates_talk_from_tasks (test_voice_engine.TestVoiceEngineUnit.test_classify_voice_turn_separates_talk_from_tasks) ... ok
+test_deterministic_fallback_ack_and_done_summary (test_voice_engine.TestVoiceEngineUnit.test_deterministic_fallback_ack_and_done_summary) ... ok
+test_live_lfm3_audio_tts_stt_and_humanized_flow (test_voice_engine.TestVoiceEngineUnit.test_live_lfm3_audio_tts_stt_and_humanized_flow) ... ok
+test_natural_speech_normalization_sentences_and_hallucinations (test_voice_engine.TestVoiceEngineUnit.test_natural_speech_normalization_sentences_and_hallucinations) ... ok
+test_normalize_transcript_fixes_name_and_strips_wake_phrase (test_voice_engine.TestVoiceEngineUnit.test_normalize_transcript_fixes_name_and_strips_wake_phrase) ... ok
+test_pcm_player_odd_byte_alignment_and_rms (test_voice_engine.TestVoiceEngineUnit.test_pcm_player_odd_byte_alignment_and_rms) ... ok
+test_pcm_rms_and_wav_wrapping (test_voice_engine.TestVoiceEngineUnit.test_pcm_rms_and_wav_wrapping) ... ok
+test_prepare_speech_text_cleans_markdown_and_code (test_voice_engine.TestVoiceEngineUnit.test_prepare_speech_text_cleans_markdown_and_code) ... ok
+test_real_phonetic_wake_words_and_instant_controls (test_voice_engine.TestVoiceEngineUnit.test_real_phonetic_wake_words_and_instant_controls) ... ok
+test_self_echo_filter_blocks_bluetooth_tail_echo (test_voice_engine.TestVoiceEngineUnit.test_self_echo_filter_blocks_bluetooth_tail_echo) ... ok
+test_should_speak_ack_policy (test_voice_engine.TestVoiceEngineUnit.test_should_speak_ack_policy) ... ok
+test_utterance_coalescing_combines_fragmented_pauses_into_one_turn (test_voice_engine.TestVoiceEngineUnit.test_utterance_coalescing_combines_fragmented_pauses_into_one_turn) ... ok
+test_vad_zcr_trim_and_adaptive_endpointing (test_voice_engine.TestVoiceEngineUnit.test_vad_zcr_trim_and_adaptive_endpointing) ... ok
+test_voice_catalog_and_action_narration_briefs (test_voice_engine.TestVoiceEngineUnit.test_voice_catalog_and_action_narration_briefs) ... ok
+test_voice_stream_session_streams_prose_and_skips_code_headers (test_voice_engine.TestVoiceEngineUnit.test_voice_stream_session_streams_prose_and_skips_code_headers) ... ok
+
+======================================================================
+FAIL: test_explicit_mouse_routes_to_desktop_agent_force_visual (test_live_mode.TestLiveModeAgentRouting.test_explicit_mouse_routes_to_desktop_agent_force_visual)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/tests/test_live_mode.py", line 134, in test_explicit_mouse_routes_to_desktop_agent_force_visual
+    mock_run.assert_called_once()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 958, in assert_called_once
+    raise AssertionError(msg)
+AssertionError: Expected 'run_goal' to have been called once. Called 0 times.
+
+----------------------------------------------------------------------
+Ran 183 tests in 53.550s
+
+FAILED (failures=1, skipped=2)
+🔍 [1/5] Testing ConfigManager & Permission Policies...
+    ✓ Supervised policy active (approve_all=False); read-only echo allowed (Permitted by capability policy)
+🔍 [2/5] Testing LinuxSystemToolkit on Ubuntu...
+    ✓ Host: level-78 | OS: Ubuntu 25.10 | RAM: 22.84/60.92 GB
+    ✓ Shell command execution verified (15ms)
+🔍 [3/5] Testing TchikoAgentEngine...
+    ✓ Engine status: Tchiko Autonomous Linux Engine + agy CLI • REVIEW MODE
+🔍 [4/5] Testing SvgGhostRenderer Cairo + SVG + GdkPixbuf pipeline...
+    ✓ Exported exact desktop assistant SVGs to: /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/assets/tchiko-logo.svg & /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/landing/assets
+🔍 [5/5] Testing Experience catalog & VERIFIED-only enablement...
+    ✓ 0 enabled experience(s): 
+
+✅ All Tchiko Assistant self-tests passed!

@@ -118,7 +118,11 @@ class TestLiveModeAgentRouting(unittest.TestCase):
 
     def test_explicit_mouse_routes_to_desktop_agent_force_visual(self) -> None:
         fake_res = ToolResult(ok=True, title="Visual", output="Clicked Firefox")
-        with patch.object(self.engine.desktop_agent, "run_goal", return_value=fake_res) as mock_run:
+        self.engine.memory.pop("pending_task", None)
+        with (
+            patch("tchiko.agent_engine.try_instant_desktop_action", return_value=None),
+            patch.object(self.engine.desktop_agent, "run_goal", return_value=fake_res) as mock_run,
+        ):
             completed: list[str] = []
             asyncio.run(
                 self.engine._handle_prompt(
