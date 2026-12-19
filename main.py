@@ -10,6 +10,7 @@ Launches the Floating SVG Companion on Ubuntu Linux with:
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import signal
 import sys
@@ -23,6 +24,8 @@ os.environ.setdefault("DISPLAY", ":0")
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.config_manager import CONFIG_PATH, ConfigManager, PROJECT_ROOT, supervised_permissions_template
 from tchiko.system_tools import LinuxSystemToolkit
+
+_log = logging.getLogger("tchiko.main")
 
 # Documented maintainer self-test stages (AC-002); stage labels are printed in run_self_test().
 SELF_TEST_STAGES: tuple[str, ...] = (
@@ -577,12 +580,27 @@ class TchikoApplication:
                 return
             upgrade.on_final_turn()
             upgrade.flash_reticle(transcript[:40] or "target")
+            try:
+                upgrade.speech_timer.mark_classify()
+            except Exception:
+                _log.debug("speech-to-action classify mark failed", exc_info=True)
 
         # Stop any previous speech/stream
         if self._active_voice_stream is not None:
             self._active_voice_stream.cancel()
             self._active_voice_stream = None
         self.voice_engine.stop_speaking()
+
+        from tchiko.voice_engine import matched_live_desktop_command
+
+        if self.live_mode.is_active and matched_live_desktop_command(transcript):
+            threading.Thread(
+                target=self._run_matched_live_desktop,
+                args=(transcript,),
+                daemon=True,
+                name="tchiko-live-matched",
+            ).start()
+            return
 
         def _route_and_execute() -> None:
             voice_cfg = self.config.data.get("voice", {})
@@ -624,6 +642,13 @@ class TchikoApplication:
                 return
 
             # 3. Actionable task -> hand off ONCE as a clean combined prompt to Gemini / Antigravity SDK
+            upgrade_rt = getattr(self.live_mode, "upgrade", None)
+            if upgrade_rt is not None:
+                try:
+                    upgrade_rt.speech_timer.mark_planner()
+                    upgrade_rt.early.reset()
+                except Exception:
+                    _log.debug("speech-to-action planner mark failed", exc_info=True)
             self.voice_engine.set_agent_busy(True)
             self._tchiko_response_spoken = False
             ack_cancel = threading.Event()
@@ -653,6 +678,47 @@ class TchikoApplication:
                 )
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
+
+    def _run_matched_live_desktop(self, transcript: str) -> None:
+        """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
+        upgrade = getattr(self.live_mode, "upgrade", None)
+        if upgrade is not None:
+            try:
+                if not upgrade.early.covers(transcript):
+                    upgrade.early.cancel_fired()
+            except Exception:
+                _log.debug("early-start cancel before matched run_goal failed", exc_info=True)
+        self.voice_engine.set_agent_busy(True)
+        try:
+            result = self.engine.desktop_agent.run_goal(
+                transcript,
+                lambda _i, _k, n: n and self._on_desktop_step_narrate(n),
+                self._on_desktop_control_state,
+            )
+            output = str(getattr(result, "output", "") or "").strip() or "Done."
+            if getattr(result, "exit_code", 0) == 409:
+                self.voice_engine.speak(output, blocking=False, interrupt=True)
+            elif getattr(result, "exit_code", 0) == 130:
+                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+            else:
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*\n\n{output}", is_markup=False, auto_hide_sec=8
+                )
+                if self.voice_engine.is_active and bool(
+                    self.config.data.get("voice", {}).get("speak_completions", True)
+                ):
+                    spoken = output.splitlines()[0][:180]
+                    self.voice_engine.speak(spoken, blocking=False)
+            self.engine.record_turn("user", transcript)
+            self.engine.record_turn("assistant", output)
+        finally:
+            self.voice_engine.set_agent_busy(False)
+            if upgrade is not None:
+                try:
+                    upgrade.finish_speech_timer()
+                    upgrade.early.reset()
+                except Exception:
+                    _log.debug("matched live desktop timer cleanup failed", exc_info=True)
 
     def _on_tchiko_response_ready(self, resp: object) -> None:
         """Speak the brief, natural `<tchiko_response tone='...'>` summary immediately when it arrives."""

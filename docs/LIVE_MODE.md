@@ -14,7 +14,8 @@ Skydive-style stack described in the upgrade specification:
    tasks run.
 2. **Visual OS control** — 2–5 FPS `mss` ring buffer with perceptual-hash /
    pixel-diff gating; mid-utterance partial STT so early-start can fire
-   before Silero end-of-turn; early-start only for safe reversible launches; GTK
+   before Silero end-of-turn; early-start for matcher-hit reversible launches
+   and instant desktop actions after two agreeing partials; GTK
    overlay reticle; `LiquidAI/LFM2.5-VL-3B` + `LFM2.5-VL-DSpark` grounding
    with Qwen2.5-VL fallback; SmolVLM2 / moondream verification; optional
    single-model `LFM3-Omni-2B` / WorldSeek-Omni path; xdotool / ydotool /
@@ -62,13 +63,31 @@ The table has no automatic retention window.
 
 Ollama `lfm3-audio:2b` remains selectable as **Legacy Ollama** in Settings.
 
+## Fast path for matched voice commands
+
+When Live Mode is on, a finished transcript that already matches
+`try_instant_desktop_action` or `try_smart_app_or_url_launch` goes straight to
+`DesktopVisionAgent.run_goal`. That path still honors the kill switch,
+desktop-automation permission, and verbal confirmation. Unmatched tasks stay
+on the Antigravity / engine path. Complete actionable transcripts skip the
+650 ms coalescer grace; fragments that end with words such as `and`, `to`, or
+`open` still wait. Early-start uses the same matchers, requires two agreeing
+partials, and can stop a tracked launch if a later partial corrects it.
+
+A speech-to-action timer records onset, end of speech, and the first process
+launch or input event, with stage splits for silence, STT, coalescing,
+classify, planner, and `run_goal`. The existing `run_goal` `latency_ms` field
+is not speech-to-action time.
+
 ## Latency numbers
 
 The specification lists target RTX latencies (time to first action, Firefox
 example, click throughput, macro timing). Those figures are **targets**, not
 measurements from this repository. Measure them on the local RTX GPU after
 the servers above are running; do not treat them as verified results until
-that benchmark has been run.
+that benchmark has been run. Speech-to-first-action for phrases such as
+`open Firefox`, `scroll down`, and a named on-screen click still needs that
+local run, including cold and warm passes and whether early-start fired.
 
 ## Hardware
 

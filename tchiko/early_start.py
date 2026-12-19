@@ -1,17 +1,21 @@
 """Early-start speculative execution from partial transcripts.
 
-Only safe, reversible actions fire before Silero VAD declares end-of-turn
-(for example launching Firefox while the user is still saying the rest of
-the sentence). Destructive work never early-starts.
+Safe, reversible actions can fire before Silero VAD declares end-of-turn.
+Matching uses the same instant-action and smart-launch helpers as
+``DesktopVisionAgent.run_goal``. Two consecutive partials must agree
+before a launch or input event. A later correction can stop or supersede
+a tracked process. Destructive work never early-starts.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .live_guardrails import is_destructive_intent
 
@@ -52,76 +56,184 @@ _SITE = {
     "gmail": "https://mail.google.com",
 }
 
+_AGREE_NEEDED = 2
 
-def classify_early_start(partial: str) -> Optional[Dict[str, str]]:
+
+def _plan_key(plan: Dict[str, Any]) -> str:
+    argv = plan.get("argv") or []
+    return (
+        f"{plan.get('kind')}:{plan.get('app', '')}:{plan.get('url', '')}:"
+        f"{plan.get('goal', '')}:{' '.join(str(part) for part in argv)}"
+    )
+
+
+def classify_early_start(partial: str) -> Optional[Dict[str, Any]]:
     """Return a safe early-start plan, or None if the partial is not eligible."""
     text = (partial or "").strip()
     if not text or is_destructive_intent(text):
         return None
+    try:
+        from .desktop_agent import try_instant_desktop_action, try_smart_app_or_url_launch
+        from .live_mode import detect_execution_mode
+    except Exception:
+        try_instant_desktop_action = None  # type: ignore[assignment]
+        try_smart_app_or_url_launch = None  # type: ignore[assignment]
+        detect_execution_mode = None  # type: ignore[assignment]
+    if detect_execution_mode is not None and detect_execution_mode(text) == "mouse":
+        return None
+    if try_instant_desktop_action is not None:
+        instant = try_instant_desktop_action(text)
+        if instant is not None:
+            narr, _acts = instant
+            return {"kind": "instant", "goal": text, "narration": narr, "intent": text}
+    if try_smart_app_or_url_launch is not None:
+        smart = try_smart_app_or_url_launch(text)
+        if smart is not None:
+            narr, argv = smart
+            app = os.path.basename(str(argv[0])) if argv else ""
+            url = str(argv[1]) if len(argv) > 1 else ""
+            kind = "navigate" if url else "launch"
+            return {
+                "kind": kind,
+                "app": app,
+                "url": url,
+                "argv": list(argv),
+                "goal": text,
+                "narration": narr,
+                "intent": text,
+            }
     nav = _NAV_RE.search(text)
     if nav:
         app = nav.group(1).lower()
         site = nav.group(2).lower()
         url = _SITE.get(site) or (site if site.startswith("http") else f"https://{site}")
-        return {"kind": "navigate", "app": app, "url": url, "intent": text}
+        return {"kind": "navigate", "app": app, "url": url, "goal": text, "intent": text}
     opened = _OPEN_APP_RE.search(text)
     if opened:
         app = opened.group(1).lower()
-        return {"kind": "launch", "app": app, "intent": text}
+        return {"kind": "launch", "app": app, "goal": text, "intent": text}
     return None
 
 
 class EarlyStartController:
-    """Fire each eligible partial intent at most once per turn."""
+    """Fire each eligible partial intent after two agreeing partials."""
 
     def __init__(
         self,
-        launcher: Optional[Callable[[List[str]], None]] = None,
+        launcher: Optional[Callable[[List[str]], Any]] = None,
         on_reticle: Optional[Callable[[str], None]] = None,
+        action_runner: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self._launcher = launcher or _spawn
         self._on_reticle = on_reticle
+        self._action_runner = action_runner
         self._fired: set[str] = set()
+        self._pending_key = ""
+        self._agree = 0
+        self._fired_plan: Optional[Dict[str, Any]] = None
+        self._proc: Any = None
 
     def reset(self) -> None:
         self._fired.clear()
+        self._pending_key = ""
+        self._agree = 0
+        self._fired_plan = None
+        self._proc = None
 
-    def consider(self, partial: str) -> Optional[Dict[str, str]]:
+    def covers(self, goal: str) -> bool:
+        """True when the fired early-start plan still matches ``goal``."""
+        if self._fired_plan is None:
+            return False
+        current = classify_early_start(goal)
+        if current is None:
+            fired_goal = re.sub(r"[^a-z0-9]+", " ", str(self._fired_plan.get("goal") or "").lower()).strip()
+            now_goal = re.sub(r"[^a-z0-9]+", " ", str(goal or "").lower()).strip()
+            return bool(fired_goal) and fired_goal == now_goal
+        if _plan_key(current) == _plan_key(self._fired_plan):
+            return True
+        fired_goal = re.sub(r"[^a-z0-9]+", " ", str(self._fired_plan.get("goal") or "").lower()).strip()
+        now_goal = re.sub(r"[^a-z0-9]+", " ", str(current.get("goal") or goal or "").lower()).strip()
+        return bool(fired_goal) and fired_goal == now_goal
+
+    def cancel_fired(self) -> None:
+        """Stop a tracked early-start process after a correction."""
+        proc = self._proc
+        self._proc = None
+        self._fired_plan = None
+        self._fired.clear()
+        if proc is None:
+            return
+        pid = getattr(proc, "pid", None)
+        try:
+            if pid:
+                os.killpg(int(pid), signal.SIGTERM)
+                return
+        except Exception:
+            _log.debug("early-start process group stop failed", exc_info=True)
+        try:
+            proc.terminate()
+        except Exception:
+            _log.debug("early-start process terminate failed", exc_info=True)
+
+    def consider(self, partial: str) -> Optional[Dict[str, Any]]:
         plan = classify_early_start(partial)
         if plan is None:
+            self._pending_key = ""
+            self._agree = 0
             return None
-        key = f"{plan['kind']}:{plan.get('app')}:{plan.get('url', '')}"
+        key = _plan_key(plan)
+        if self._fired_plan is not None and key != _plan_key(self._fired_plan):
+            self.cancel_fired()
         if key in self._fired:
             return None
-        argv = _argv_for(plan)
-        if not argv:
+        if key == self._pending_key:
+            self._agree += 1
+        else:
+            self._pending_key = key
+            self._agree = 1
+        if self._agree < _AGREE_NEEDED:
             return None
-        self._fired.add(key)
         if self._on_reticle is not None:
             try:
-                self._on_reticle(plan.get("app") or "target")
+                self._on_reticle(str(plan.get("app") or plan.get("goal") or "target")[:40])
             except Exception:
                 _log.debug("early-start reticle callback failed", exc_info=True)
         try:
-            self._launcher(argv)
+            if plan.get("kind") == "instant":
+                if self._action_runner is None:
+                    return None
+                self._action_runner(str(plan.get("goal") or partial))
+            else:
+                argv = list(plan.get("argv") or []) or (_argv_for(plan) or [])
+                if not argv:
+                    return None
+                launched = self._launcher(argv)
+                self._proc = launched
         except Exception:
             return None
+        self._fired.add(key)
+        self._fired_plan = plan
         return plan
 
 
-def _argv_for(plan: Dict[str, str]) -> Optional[List[str]]:
-    app = plan.get("app") or ""
+def _argv_for(plan: Dict[str, Any]) -> Optional[List[str]]:
+    app = str(plan.get("app") or "")
     binary = _APP_BIN.get(app, app)
     exe = shutil.which(binary) or shutil.which("xdg-open")
     if not exe:
         return None
     if plan.get("kind") == "navigate" and plan.get("url"):
-        return [exe, plan["url"]]
+        return [exe, str(plan["url"])]
     return [exe]
 
 
-def _spawn(argv: List[str]) -> None:
-    subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def _spawn(argv: List[str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        argv,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def early_start_pair() -> Tuple[str, str]:

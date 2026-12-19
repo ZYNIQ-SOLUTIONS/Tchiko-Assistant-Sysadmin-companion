@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .config_manager import vllm_api_key, vllm_base_urls
+from .model_probe_cache import get_cached_models, invalidate_model_probe_cache, store_cached_models
 from .live_models import (
     DEFAULT_STT_MODEL,
     REALTIME_ID_HINTS,
@@ -113,17 +114,32 @@ def _headers(config_data: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     return headers
 
 
-def probe_models(base_url: str, config_data: Optional[Dict[str, Any]] = None, timeout: float = 1.0) -> List[str]:
+def probe_models(
+    base_url: str,
+    config_data: Optional[Dict[str, Any]] = None,
+    timeout: float = 1.0,
+    *,
+    use_cache: bool = True,
+) -> List[str]:
+    """GET ``/v1/models``, reusing a Live Mode session cache when present."""
+    if use_cache:
+        cached = get_cached_models("stt", base_url)
+        if cached is not None:
+            return cached
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=_headers(config_data), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            if ids:
+                store_cached_models("stt", base_url, ids)
+            return ids
     except Exception:
         return []
 
 
 PARTIAL_WINDOW_MS = 480
+FIRST_PARTIAL_MS = 500
 
 
 def single_model_id(config_data: Optional[Dict[str, Any]] = None) -> str:
@@ -147,7 +163,7 @@ def should_probe_partial(
     Early-start must see text before Silero finishes its end-of-turn silence
     timeout. Probe on the first silence frame and every ``window_ms`` of speech.
     """
-    if int(speech_ms) < int(window_ms):
+    if int(speech_ms) < FIRST_PARTIAL_MS:
         return False
     if int(silence_chunks) == 1:
         return True
@@ -431,6 +447,7 @@ def transcribe_live(
     if target is None:
         return None
     base, model, mode = target
+    text: Optional[str] = None
     if mode == "realtime":
         text = transcribe_realtime(
             wav_bytes,
@@ -442,7 +459,7 @@ def transcribe_live(
         )
         if text:
             return text
-    return transcribe_wav_vllm(
+    text = transcribe_wav_vllm(
         wav_bytes,
         base_url=base,
         model=model or DEFAULT_STT_MODEL,
@@ -450,6 +467,10 @@ def transcribe_live(
         timeout=timeout,
         enable_prefix_caching=True,
     )
+    if text:
+        return text
+    invalidate_model_probe_cache("stt")
+    return None
 
 
 def iter_partial_windows(pcm: bytes, sample_rate: int = 16000, window_ms: int = 480) -> Iterator[bytes]:
