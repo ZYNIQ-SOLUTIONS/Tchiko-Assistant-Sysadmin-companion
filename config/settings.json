@@ -77,8 +77,11 @@
     "speak_completions": true,
     "vad_sensitivity": 1.0,
     "silence_cutoff_ms": 500,
+    "turn_combine_ms": 650,
+    "incomplete_wait_ms": 1550,
     "stream_tts": true,
-    "llm_acks": false
+    "llm_acks": false,
+    "prefer_tchiko_response_tag": true
   },
   "desktop_control": {
     "enabled": true,
@@ -87,7 +90,9 @@
     "max_steps": 10,
     "backend": "auto",
     "mcp_server_url": "",
-    "use_atspi_invoke": false
+    "use_atspi_invoke": false,
+    "show_virtual_cursor": false,
+    "virtual_cursor_color": "#ff2d3d"
   },
   "remote": {
     "cloudflare_tunnel": {
