@@ -244,6 +244,7 @@ class TestRoutingTelemetryGuardrails(unittest.TestCase):
         launched: list[list[str]] = []
         ctl = EarlyStartController(launcher=launched.append)
         self.assertIsNone(classify_early_start("delete the file"))
+        self.assertIsNone(ctl.consider("Open Firefox"))  # first partial is not enough
         plan = ctl.consider("Open Firefox")
         self.assertIsNotNone(plan)
         self.assertEqual(plan["kind"], "launch")
@@ -381,6 +382,16 @@ class _MockLiveServer:
 
 
 class TestStreamingSttClientShape(unittest.TestCase):
+    def setUp(self) -> None:
+        from tchiko.model_probe_cache import invalidate_model_probe_cache
+
+        invalidate_model_probe_cache()
+
+    def tearDown(self) -> None:
+        from tchiko.model_probe_cache import invalidate_model_probe_cache
+
+        invalidate_model_probe_cache()
+
     def test_transcription_helper_is_callable_without_models(self) -> None:
         # No server is required; the helper must fail closed rather than raise.
         self.assertIsNone(
@@ -449,7 +460,8 @@ class TestStreamingSttClientShape(unittest.TestCase):
 
     def test_partial_probe_runs_before_end_of_turn_silence(self) -> None:
         self.assertFalse(should_probe_partial(200, 0, 200))
-        self.assertTrue(should_probe_partial(480, 0, 480))
+        self.assertFalse(should_probe_partial(480, 0, 480))
+        self.assertTrue(should_probe_partial(500, 0, 500))
         self.assertTrue(should_probe_partial(640, 1, 40))
 
     def test_voxtral_runtime_selects_realtime_mode(self) -> None:
@@ -711,12 +723,15 @@ class TestLiveReviewFixes(unittest.TestCase):
             cfg.data["permissions"]["capabilities"]["desktop_automation"] = False
             cfg.data["permissions"]["approve_all_system_permissions"] = False
             self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
             self.assertFalse(launched)
             cfg.data["permissions"]["capabilities"]["desktop_automation"] = True
             runtime.kill.trip("test")
             self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
             self.assertFalse(launched)
             runtime.kill.reset()
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
             plan = runtime.on_partial_transcript("Open Firefox")
         self.assertIsNotNone(plan)
         self.assertTrue(launched)
@@ -790,6 +805,7 @@ class TestLiveReviewFixes(unittest.TestCase):
 
         def _partial() -> None:
             with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+                runtime.on_partial_transcript("Open Firefox")
                 result.append(runtime.on_partial_transcript("Open Firefox"))
 
         worker = threading.Thread(target=_partial)
@@ -802,6 +818,7 @@ class TestLiveReviewFixes(unittest.TestCase):
         self.assertFalse(launched)
         runtime.kill.reset()
         with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
             self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
         self.assertFalse(launched)
 

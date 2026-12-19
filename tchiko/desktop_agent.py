@@ -1448,14 +1448,21 @@ class DesktopVisionAgent:
             or self.config.data.get("agent", {}).get("vllm_model")
             or ""
         ).strip()
-        api_key = vllm_api_key(self.config.data)
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            from .vlm_runtime import probe_models as _probe_vlm_models
+        except Exception:
+            _probe_vlm_models = None  # type: ignore[assignment]
         for base_url in vllm_base_urls(self.config.data):
             try:
-                req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+                if _probe_vlm_models is not None:
+                    ids = _probe_vlm_models(base_url, self.config.data)
+                else:
+                    api_key = vllm_api_key(self.config.data)
+                    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                    req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
                 if not ids:
                     continue
                 if pref_model and pref_model in ids:
@@ -1609,6 +1616,12 @@ class DesktopVisionAgent:
                 raw = str(((choices[0].get("message") or {}).get("content") or "")) if choices else ""
                 return parse_vision_action_json(raw)
         except Exception:
+            try:
+                from .model_probe_cache import invalidate_model_probe_cache
+
+                invalidate_model_probe_cache("vision")
+            except Exception:
+                pass
             _log.debug("vLLM vision request failed for %s", v_model, exc_info=True)
             return None
 
@@ -1795,6 +1808,10 @@ class DesktopVisionAgent:
         upgrade = getattr(self, "live_upgrade", None)
         if upgrade is not None:
             try:
+                upgrade.speech_timer.mark_run_goal()
+            except Exception:
+                pass
+            try:
                 upgrade.kill.check()
             except Exception as exc:
                 return ToolResult(ok=False, title="Kill-switch", output=str(exc), exit_code=130)
@@ -1865,9 +1882,28 @@ class DesktopVisionAgent:
         smart_launch = None if (is_remote or force_visual) else try_smart_app_or_url_launch(goal)
         if smart_launch is not None:
             narr, argv = smart_launch
+            if upgrade is not None and getattr(upgrade, "early", None) is not None and upgrade.early.covers(goal):
+                elapsed = int((time.monotonic() - start_t) * 1000)
+                try:
+                    upgrade.speech_timer.mark_first_action(early_start=True)
+                    upgrade.finish_speech_timer()
+                except Exception:
+                    pass
+                return ToolResult(
+                    ok=True,
+                    title="Early-start launch already running",
+                    output=f"🚀 {narr}",
+                    command=" ".join(argv),
+                    duration_ms=elapsed,
+                )
             if on_step:
                 on_step(1, "launch", narr)
             try:
+                if upgrade is not None:
+                    try:
+                        upgrade.speech_timer.mark_first_action()
+                    except Exception:
+                        pass
                 subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 elapsed = int((time.monotonic() - start_t) * 1000)
                 self.toolkit._append_audit_entry("desktop_launch", " ".join(argv), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
@@ -1905,8 +1941,27 @@ class DesktopVisionAgent:
         instant = try_instant_desktop_action(goal)
         if instant is not None:
             narr, acts = instant
+            if upgrade is not None and getattr(upgrade, "early", None) is not None and upgrade.early.covers(goal):
+                elapsed = int((time.monotonic() - start_t) * 1000)
+                try:
+                    upgrade.speech_timer.mark_first_action(early_start=True)
+                    upgrade.finish_speech_timer()
+                except Exception:
+                    pass
+                return ToolResult(
+                    ok=True,
+                    title="Early-start action already running",
+                    output=f"🖱️ {narr}",
+                    command=f"desktop_instant:{goal[:60]}",
+                    duration_ms=elapsed,
+                )
             if on_step:
                 on_step(1, acts[0]["action"], narr)
+            if upgrade is not None:
+                try:
+                    upgrade.speech_timer.mark_first_action()
+                except Exception:
+                    pass
             descs = [controller.execute_action(a) for a in acts]
             elapsed = int((time.monotonic() - start_t) * 1000)
             self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
@@ -2025,6 +2080,13 @@ class DesktopVisionAgent:
                     if (not is_remote and self.screen_stream.is_running)
                     else None
                 )
+                before_hash = None
+                if upgrade is not None:
+                    try:
+                        slot_before = upgrade.ring.latest()
+                        before_hash = getattr(slot_before, "phash", None)
+                    except Exception:
+                        before_hash = None
                 goal_wants_terminal = any(k in goal.lower() for k in ("terminal", "shell", "bash", "console", "command line"))
                 for raw_act in batch[:4]:
                     if self._cancel_event.is_set():
@@ -2048,6 +2110,11 @@ class DesktopVisionAgent:
                         if self.ui_tree.invoke_element_action(int(raw_act["target_id"])):
                             exec_desc = f"Invoked AT-SPI element #{raw_act['target_id']} (background)"
                     if not exec_desc:
+                        if upgrade is not None:
+                            try:
+                                upgrade.speech_timer.mark_first_action()
+                            except Exception:
+                                pass
                         exec_desc = controller.execute_action(act)
                     recorded_actions.append(act)
                     self.toolkit._append_audit_entry(
@@ -2064,8 +2131,20 @@ class DesktopVisionAgent:
                         self.recorder.record(goal, recorded_actions)
                     break
 
-                # Reactive frame-diff settle when PipeWire stream is active, else short 0.2s pause
-                if self.screen_stream.is_running and before_frame is not None:
+                # If the ring hash already changed, start the next grounding request
+                # from the latest frame. Keep the settle wait only when the screen
+                # has not changed.
+                hash_changed = False
+                if upgrade is not None and before_hash is not None:
+                    try:
+                        slot_after = upgrade.ring.latest()
+                        after_hash = getattr(slot_after, "phash", None)
+                        hash_changed = after_hash is not None and after_hash != before_hash
+                    except Exception:
+                        hash_changed = False
+                if hash_changed:
+                    pass
+                elif self.screen_stream.is_running and before_frame is not None:
                     self.screen_stream.wait_for_ui_change(before_frame, timeout_sec=1.1)
                 else:
                     time.sleep(0.20)

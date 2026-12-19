@@ -1,0 +1,294 @@
+"""Live Mode speech-to-action speed path tests (no live GPU servers required)."""
+
+from __future__ import annotations
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, List
+from unittest.mock import MagicMock, patch
+
+from tchiko.config_manager import ConfigManager
+from tchiko.desktop_agent import DesktopActionRecorder, DesktopVisionAgent
+from tchiko.early_start import EarlyStartController, classify_early_start
+from tchiko.live_action_timer import SpeechToActionTimer
+from tchiko.live_guardrails import KillSwitch, VerbalConfirmGate
+from tchiko.live_upgrade import LiveUpgradeRuntime
+from tchiko.model_probe_cache import invalidate_model_probe_cache
+from tchiko.streaming_stt import pick_stt_target, probe_models, should_probe_partial
+from tchiko.system_tools import LinuxSystemToolkit
+from tchiko.vlm_runtime import pick_vlm_target
+from tchiko.voice_engine import (
+    TchikoVoiceEngine,
+    is_complete_actionable_live_transcript,
+    is_utterance_incomplete,
+    matched_live_desktop_command,
+)
+
+
+class TestMatchedVoiceRoutingHelpers(unittest.TestCase):
+    def test_scroll_and_type_match_deterministic_executors(self) -> None:
+        self.assertTrue(matched_live_desktop_command("scroll down"))
+        self.assertTrue(matched_live_desktop_command("type hello"))
+        self.assertFalse(matched_live_desktop_command("check my disk space"))
+        self.assertFalse(matched_live_desktop_command("delete the log file"))
+
+    def test_complete_actionable_skips_grace_incomplete_does_not(self) -> None:
+        self.assertTrue(is_complete_actionable_live_transcript("scroll down"))
+        self.assertTrue(is_complete_actionable_live_transcript("check my disk space"))
+        self.assertTrue(is_utterance_incomplete("open firefox and"))
+        self.assertFalse(is_complete_actionable_live_transcript("open firefox and"))
+        self.assertFalse(is_complete_actionable_live_transcript("how are you"))
+
+
+class TestSpeechToActionTimer(unittest.TestCase):
+    def test_stage_splits_are_recorded_without_using_run_goal_latency(self) -> None:
+        timer = SpeechToActionTimer()
+        timer.mark_speech_onset()
+        time.sleep(0.01)
+        timer.mark_end_of_speech()
+        timer.mark_final_stt()
+        timer.mark_coalescer()
+        timer.mark_classify()
+        timer.mark_run_goal()
+        timer.mark_first_action()
+        snap = timer.snapshot()
+        self.assertTrue(snap["complete"])
+        self.assertIsNotNone(snap["splits"]["speech_to_action_ms"])
+        self.assertIsNotNone(snap["splits"]["end_of_speech_to_action_ms"])
+        self.assertGreaterEqual(snap["splits"]["speech_to_action_ms"], snap["splits"]["end_of_speech_to_action_ms"])
+        self.assertIn("silence_wait_ms", snap["splits"])
+        self.assertIn("final_stt_ms", snap["splits"])
+        self.assertIn("coalescer_ms", snap["splits"])
+        self.assertIn("classify_ms", snap["splits"])
+        self.assertIn("planner_ms", snap["splits"])
+        self.assertIn("run_goal_ms", snap["splits"])
+
+
+class TestModelProbeCache(unittest.TestCase):
+    def setUp(self) -> None:
+        invalidate_model_probe_cache()
+
+    def tearDown(self) -> None:
+        invalidate_model_probe_cache()
+
+    def test_stt_probe_is_reused_until_invalidated(self) -> None:
+        from tests.test_live_upgrade import _MockLiveServer
+        from tchiko.live_models import DEFAULT_STT_MODEL
+
+        with _MockLiveServer([DEFAULT_STT_MODEL]) as srv:
+            cfg = {"voice": {"stt_base_url": srv.url, "stt_model": DEFAULT_STT_MODEL}}
+            first = probe_models(srv.url, cfg)
+            self.assertIn(DEFAULT_STT_MODEL, first)
+            with patch("tchiko.streaming_stt.urllib.request.urlopen", side_effect=AssertionError("probe")):
+                second = probe_models(srv.url, cfg)
+            self.assertEqual(second, first)
+            picked = pick_stt_target(cfg)
+            self.assertIsNotNone(picked)
+            invalidate_model_probe_cache("stt")
+            third = probe_models(srv.url, cfg)
+            self.assertEqual(third, first)
+
+    def test_vision_probe_is_reused_until_invalidated(self) -> None:
+        from tests.test_live_upgrade import _MockLiveServer
+
+        with _MockLiveServer(["LiquidAI/LFM2.5-VL-3B"]) as srv:
+            cfg = {"desktop_control": {"vlm_base_url": srv.url, "vision_model": "LiquidAI/LFM2.5-VL-3B"}}
+            first = pick_vlm_target(cfg, role="ground")
+            self.assertIsNotNone(first)
+            with patch("tchiko.vlm_runtime.urllib.request.urlopen", side_effect=AssertionError("probe")):
+                second = pick_vlm_target(cfg, role="ground")
+            self.assertEqual(second, first)
+
+
+class TestPartialWindow(unittest.TestCase):
+    def test_first_partial_waits_for_about_half_a_second(self) -> None:
+        self.assertFalse(should_probe_partial(499, 0, 499))
+        self.assertTrue(should_probe_partial(500, 0, 500))
+
+
+class TestEarlyStartAgreementAndCancel(unittest.TestCase):
+    def test_two_partials_must_agree_and_correction_cancels_launch(self) -> None:
+        launched: List[List[str]] = []
+        stopped: List[str] = []
+
+        class _Proc:
+            pid = 4242
+
+            def terminate(self) -> None:
+                stopped.append("term")
+
+        ctl = EarlyStartController(launcher=lambda argv: launched.append(list(argv)) or _Proc())
+        with (
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/firefox"),
+        ):
+            self.assertIsNone(ctl.consider("Open Firefox"))
+            plan = ctl.consider("Open Firefox")
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(launched), 1)
+        self.assertTrue(ctl.covers("Open Firefox"))
+        with (
+            patch("tchiko.early_start.os.killpg", side_effect=lambda *_a, **_k: stopped.append("pg")),
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            self.assertIsNone(ctl.consider("Open Chrome"))
+        self.assertTrue(stopped)
+        self.assertFalse(ctl.covers("Open Firefox"))
+
+    def test_destructive_partials_never_early_start(self) -> None:
+        self.assertIsNone(classify_early_start("delete the file"))
+        self.assertIsNone(classify_early_start("sudo rm -rf /tmp/x"))
+
+    def test_smart_launcher_phrase_is_eligible_after_agreement(self) -> None:
+        launched: List[List[str]] = []
+        ctl = EarlyStartController(launcher=lambda argv: launched.append(list(argv)))
+        with (
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/firefox"),
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"),
+        ):
+            self.assertIsNone(ctl.consider("open mozilla"))
+            plan = ctl.consider("open mozilla")
+        self.assertIsNotNone(plan)
+        self.assertTrue(launched)
+
+
+class TestMatchedRunGoalGuards(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = ConfigManager(config_path=Path(self.tmp.name) / "settings.json")
+        self.cfg.set_all_permissions(True)
+        self.agent = DesktopVisionAgent(
+            self.cfg, LinuxSystemToolkit(self.cfg, audit_log_path=Path(self.tmp.name) / "audit.jsonl")
+        )
+        self.agent.recorder = DesktopActionRecorder(path=Path(self.tmp.name) / "macros.json")
+        fake_ctrl = type("C", (), {})()
+        fake_ctrl.backend = "xdotool"
+        fake_ctrl.ensure_ready = lambda: (True, "mock")
+        fake_ctrl.execute_action = lambda _a: "scrolled"
+        fake_ctrl._emit_cursor = lambda *_a, **_k: None
+        self.agent._controller = fake_ctrl
+        self.agent._controller_ready = True
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_run_goal_keeps_kill_switch_and_desktop_automation_checks(self) -> None:
+        runtime = LiveUpgradeRuntime(
+            self.cfg,
+            telemetry_path=Path(self.tmp.name) / "tel.sqlite",
+            memory_path=Path(self.tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        self.agent.live_upgrade = runtime
+        runtime.kill.trip("test")
+        blocked = self.agent.run_goal("scroll down")
+        self.assertFalse(blocked.ok)
+        runtime.kill.reset()
+        self.cfg.data["permissions"]["capabilities"]["desktop_automation"] = False
+        self.cfg.data["permissions"]["approve_all_system_permissions"] = False
+        denied = self.agent.run_goal("scroll down")
+        self.assertFalse(denied.ok)
+        self.assertEqual(denied.exit_code, 126)
+
+    def test_verbal_confirmation_still_required_for_destructive_goal(self) -> None:
+        runtime = LiveUpgradeRuntime(
+            self.cfg,
+            telemetry_path=Path(self.tmp.name) / "tel2.sqlite",
+            memory_path=Path(self.tmp.name) / "mem2.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.confirm = VerbalConfirmGate()
+        runtime.kill = KillSwitch()
+        self.agent.live_upgrade = runtime
+        res = self.agent.run_goal("delete the log file")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 409)
+
+    def test_vision_step_skips_settle_when_ring_hash_already_changed(self) -> None:
+        hashes = {"n": 0}
+
+        class _Slot:
+            def __init__(self, phash: int) -> None:
+                self.phash = phash
+                self.jpeg = b"jpeg-frame"
+
+        class _Ring:
+            def latest(self_inner) -> Any:
+                hashes["n"] += 1
+                return _Slot(hashes["n"])
+
+        class _Upgrade:
+            kill = KillSwitch()
+            confirm = VerbalConfirmGate()
+            ring = _Ring()
+            speech_timer = SpeechToActionTimer()
+            early = EarlyStartController(launcher=lambda _a: None)
+
+            def flash_reticle(self, label: str = "target") -> None:
+                return None
+
+            def check_guard(self, _intent: str, confirmed: bool = False) -> str:
+                return "allow"
+
+            def route_intent(self, _intent: str, app_context: str = "ubuntu_desktop", ui_changed: bool = False):
+                return type("D", (), {"tier": 3})()
+
+            def prompt_hints(self, _intent: str, app_context: str = "ubuntu_desktop") -> str:
+                return ""
+
+            def record_outcome(self, **_kwargs: Any) -> str:
+                return "rec"
+
+            def finish_speech_timer(self) -> None:
+                return None
+
+        self.agent.live_upgrade = _Upgrade()
+        replies = [
+            {"action": "click", "x": 10, "y": 10, "narration": "Clicking."},
+            {"action": "done", "done": True, "summary": "Clicked."},
+        ]
+        slept: List[float] = []
+        with (
+            patch.object(self.agent.ui_tree, "snapshot_active_window", return_value=("App", [])),
+            patch.object(self.agent, "_capture_frame", return_value=b"jpeg-frame"),
+            patch.object(self.agent, "_query_vision_step", side_effect=replies),
+            patch.object(self.agent, "_pick_vision_model", return_value="vllm:mock"),
+            patch("tchiko.desktop_agent.time.sleep", side_effect=lambda sec: slept.append(sec)),
+        ):
+            res = self.agent.run_goal("click the mystery widget")
+        self.assertTrue(res.ok)
+        self.assertNotIn(0.20, slept)
+
+
+class TestVoiceEngineActionableFlush(unittest.TestCase):
+    def test_complete_scroll_flushes_without_waiting_for_combine_grace(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: List[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=flushed.append)
+        engine._active = True
+        with patch.object(engine, "transcribe_wav", return_value="scroll down"):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        self.assertEqual(flushed, ["scroll down"])
+
+    def test_incomplete_fragment_still_waits(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: List[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=flushed.append)
+        engine._active = True
+        with patch.object(engine, "transcribe_wav", return_value="open firefox and"):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        self.assertEqual(flushed, [])
+        self.assertTrue(engine._turn_coalescer.pending_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

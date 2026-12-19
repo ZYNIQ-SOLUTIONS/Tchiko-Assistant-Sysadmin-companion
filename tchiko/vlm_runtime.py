@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .action_schema import ActionSchemaError, parse_action_batch
 from .config_manager import vllm_api_key, vllm_base_urls
+from .model_probe_cache import get_cached_models, invalidate_model_probe_cache, store_cached_models
 from .live_models import (
     DEFAULT_VERIFIER,
     DEFAULT_VLM_DRAFTER,
@@ -62,7 +63,17 @@ def _headers(config_data: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     return headers
 
 
-def probe_models(base_url: str, config_data: Optional[Dict[str, Any]] = None) -> List[str]:
+def probe_models(
+    base_url: str,
+    config_data: Optional[Dict[str, Any]] = None,
+    *,
+    use_cache: bool = True,
+) -> List[str]:
+    """GET ``/v1/models``, reusing a Live Mode session cache when present."""
+    if use_cache:
+        cached = get_cached_models("vision", base_url)
+        if cached is not None:
+            return cached
     try:
         req = urllib.request.Request(
             f"{base_url.rstrip('/')}/v1/models",
@@ -71,7 +82,10 @@ def probe_models(base_url: str, config_data: Optional[Dict[str, Any]] = None) ->
         )
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            if ids:
+                store_cached_models("vision", base_url, ids)
+            return ids
     except Exception:
         return []
 
@@ -155,6 +169,7 @@ def _chat_vision(
             choices = data.get("choices") or []
             return str(((choices[0].get("message") or {}).get("content") or "")) if choices else None
     except Exception:
+        invalidate_model_probe_cache("vision")
         return None
 
 

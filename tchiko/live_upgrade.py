@@ -16,7 +16,9 @@ from typing import Any, Callable, Dict, Optional
 _log = logging.getLogger("tchiko.live_upgrade")
 
 from .early_start import EarlyStartController
+from .live_action_timer import SpeechToActionTimer
 from .live_guardrails import KillSwitch, VerbalConfirmGate, bind_kill_hotkey, enable_pyautogui_failsafe, guard_action
+from .model_probe_cache import invalidate_model_probe_cache
 from .live_reflection import IdleReflectionScheduler
 from .live_router import LiveRouter
 from .live_telemetry import LiveTelemetryStore, OutcomeTimer, normalize_intent
@@ -50,6 +52,9 @@ class LiveUpgradeRuntime:
         self.confirm = VerbalConfirmGate()
         self.corrections = CorrectionWindow()
         self.early = EarlyStartController(on_reticle=on_reticle)
+        self.speech_timer = SpeechToActionTimer()
+        self.last_speech_to_action: Optional[Dict[str, Any]] = None
+        self.desktop_agent = None
         self.reflect = IdleReflectionScheduler(self.telemetry)
         self._on_reticle = on_reticle
         self._started = False
@@ -70,6 +75,7 @@ class LiveUpgradeRuntime:
         with self._lock:
             self._started = False
             self.early.reset()
+        invalidate_model_probe_cache()
         self.ring.stop()
         self.reflect.stop()
         self.confirm = VerbalConfirmGate()
@@ -107,11 +113,29 @@ class LiveUpgradeRuntime:
                 return None
             if not bool(self._live_cfg().get("early_start", True)):
                 return None
-            return self.early.consider(text)
+            if self.early._action_runner is None and self.desktop_agent is not None:
+                agent = self.desktop_agent
+
+                def _run_instant(goal: str) -> Any:
+                    return agent.run_goal(goal)
+
+                self.early._action_runner = _run_instant
+            plan = self.early.consider(text)
+            if plan is not None:
+                self.speech_timer.mark_first_action(early_start=True)
+            return plan
 
     def on_final_turn(self) -> None:
-        self.early.reset()
+        # Keep the fired plan until the next speech onset so a matched final
+        # transcript can skip a duplicate launch. Reset still happens in consider()
+        # when a later partial disagrees, and on stop().
         self.reflect.touch()
+
+    def finish_speech_timer(self) -> Optional[Dict[str, Any]]:
+        """Store the last in-memory speech-to-action snapshot. Not a published result."""
+        snap = self.speech_timer.snapshot()
+        self.last_speech_to_action = snap
+        return snap
 
     def flash_reticle(self, label: str = "target") -> None:
         if self._on_reticle is not None:

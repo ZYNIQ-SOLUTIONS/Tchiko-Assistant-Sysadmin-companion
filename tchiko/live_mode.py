@@ -117,7 +117,10 @@ class LiveModeController:
             from .live_upgrade import LiveUpgradeRuntime
 
             self.upgrade = LiveUpgradeRuntime(config)
+            self.upgrade.desktop_agent = desktop_agent
             voice_engine.on_partial_transcript = self._on_partial_transcript
+            voice_engine.live_upgrade = self.upgrade
+            voice_engine.speech_timer = self.upgrade.speech_timer
         except Exception:
             self.upgrade = None
 
@@ -245,11 +248,20 @@ class LiveModeController:
             voice_cfg["enabled"] = True
         self.config.save(notify=False)
 
+        try:
+            from .model_probe_cache import invalidate_model_probe_cache
+
+            invalidate_model_probe_cache()
+        except Exception:
+            _log.debug("model probe cache reset failed", exc_info=True)
         voice_ok = self.voice_engine.start_live()
         if self.upgrade is not None:
             try:
                 self.upgrade.start()
+                self.upgrade.desktop_agent = self.desktop_agent
                 self.desktop_agent.live_upgrade = self.upgrade
+                self.voice_engine.live_upgrade = self.upgrade
+                self.voice_engine.speech_timer = self.upgrade.speech_timer
             except Exception:
                 _log.warning("live upgrade start failed; continuing without upgrade services", exc_info=True)
 

@@ -224,6 +224,34 @@ def is_bare_wake_phrase(text: str) -> bool:
     return bool(_BARE_WAKE_ONLY_RE.match((text or "").strip()))
 
 
+def matched_live_desktop_command(text: str) -> bool:
+    """True when the finished transcript already matches a deterministic desktop executor."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    try:
+        from .desktop_agent import try_instant_desktop_action, try_smart_app_or_url_launch
+    except Exception:
+        return False
+    return try_instant_desktop_action(clean) is not None or try_smart_app_or_url_launch(clean) is not None
+
+
+def is_complete_actionable_live_transcript(text: str) -> bool:
+    """True when a live transcript looks finished and should skip coalescer grace."""
+    clean = (text or "").strip()
+    if not clean or is_utterance_incomplete(clean):
+        return False
+    if matched_live_desktop_command(clean):
+        return True
+    try:
+        from .live_mode import detect_execution_mode
+    except Exception:
+        detect_execution_mode = None  # type: ignore[assignment]
+    if detect_execution_mode is not None and detect_execution_mode(clean) != "auto":
+        return True
+    return bool(_CLEAR_TASK_RE.search(clean))
+
+
 def is_utterance_incomplete(text: str) -> bool:
     """Heuristic check: True if the user appears to have paused mid-sentence / mid-command."""
     t = (text or "").strip()
@@ -933,6 +961,8 @@ class TchikoVoiceEngine:
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
         self.on_partial_transcript: Optional[Callable[[str], None]] = None
+        self.live_upgrade = None
+        self.speech_timer = None
         self._partial_stt_lock = threading.Lock()
         self._silero = None
         self._barge_detector = None
@@ -1346,6 +1376,12 @@ class TchikoVoiceEngine:
                         onset_chunks += 1
                         if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
                             self._turn_coalescer.notify_speech_started()
+                            timer = getattr(self, "speech_timer", None)
+                            if timer is not None:
+                                try:
+                                    timer.mark_speech_onset()
+                                except Exception:
+                                    pass
                             in_speech = True
                             onset_chunks = 0
                             speech_frames = list(pre_buf)
@@ -1387,6 +1423,12 @@ class TchikoVoiceEngine:
                         _log.debug("Silero end-of-turn check failed", exc_info=True)
                     max_sil = self._adaptive_silence_chunks(speech_chunks - silence_chunks)
                     if silence_chunks >= max_sil or speech_chunks >= max_speech_chunks:
+                        timer = getattr(self, "speech_timer", None)
+                        if timer is not None:
+                            try:
+                                timer.mark_end_of_speech()
+                            except Exception:
+                                pass
                         captured = b"".join(speech_frames)
                         in_speech = False
                         speech_frames = []
@@ -1474,6 +1516,13 @@ class TchikoVoiceEngine:
         """Deliver a complete, coalesced user turn to `on_transcript`."""
         if not combined_text or not self._active:
             return
+        timer = getattr(self, "speech_timer", None)
+        if timer is not None:
+            try:
+                timer.mark_coalescer()
+                timer.set_intent(combined_text)
+            except Exception:
+                pass
         if self.on_transcript is not None:
             try:
                 self.on_transcript(combined_text)
@@ -1485,6 +1534,12 @@ class TchikoVoiceEngine:
         trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=self.SAMPLE_RATE, threshold=trim_thresh, pad_ms=120)
         wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=self.SAMPLE_RATE, channels=1)
         raw_text = self.transcribe_wav(wav_bytes) or ""
+        timer = getattr(self, "speech_timer", None)
+        if timer is not None:
+            try:
+                timer.mark_final_stt()
+            except Exception:
+                pass
         if not raw_text.strip():
             self._turn_coalescer.notify_speech_ended_no_text()
             return
@@ -1525,8 +1580,13 @@ class TchikoVoiceEngine:
             self._dispatch_combined_turn(text)
             return
 
-        # Buffer & coalesce fragmented pauses into one coherent user turn before dispatching
+        # Buffer first so a trailing fragment can still join an unfinished turn.
         self._turn_coalescer.add_segment(text)
+        pending = self._turn_coalescer.pending_text
+        if pending and is_complete_actionable_live_transcript(pending):
+            # Complete actionable commands skip the 650 ms coalescer grace.
+            # Incomplete fragments that end with and/to/open still wait.
+            self._turn_coalescer.flush_now()
 
     def classify_voice_turn(self, text: str, history: Optional[List[dict]] = None) -> str:
         """Understand whether a spoken turn is casual `'talk'` (handle locally in ~90ms)

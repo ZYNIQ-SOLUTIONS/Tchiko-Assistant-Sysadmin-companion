@@ -115,6 +115,8 @@ class TestLiveModeController(unittest.TestCase):
         self.assertTrue(self.ctrl.upgrade.ring.is_running)
         with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
             self.ctrl._on_partial_transcript("Open Firefox")
+            self.assertFalse(launched)
+            self.ctrl._on_partial_transcript("Open Firefox")
         self.assertTrue(launched)
         launched.clear()
         self.ctrl.stop()
@@ -122,6 +124,7 @@ class TestLiveModeController(unittest.TestCase):
         self.ctrl.upgrade.kill.reset()
         self.ctrl.upgrade._started = True
         with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            self.ctrl._on_partial_transcript("Open Firefox")
             self.ctrl._on_partial_transcript("Open Firefox")
         self.assertFalse(launched)
         self.assertFalse(self.ctrl.upgrade.ring.is_running)

@@ -577,12 +577,27 @@ class TchikoApplication:
                 return
             upgrade.on_final_turn()
             upgrade.flash_reticle(transcript[:40] or "target")
+            try:
+                upgrade.speech_timer.mark_classify()
+            except Exception:
+                pass
 
         # Stop any previous speech/stream
         if self._active_voice_stream is not None:
             self._active_voice_stream.cancel()
             self._active_voice_stream = None
         self.voice_engine.stop_speaking()
+
+        from tchiko.voice_engine import matched_live_desktop_command
+
+        if self.live_mode.is_active and matched_live_desktop_command(transcript):
+            threading.Thread(
+                target=self._run_matched_live_desktop,
+                args=(transcript,),
+                daemon=True,
+                name="tchiko-live-matched",
+            ).start()
+            return
 
         def _route_and_execute() -> None:
             voice_cfg = self.config.data.get("voice", {})
@@ -624,6 +639,13 @@ class TchikoApplication:
                 return
 
             # 3. Actionable task -> hand off ONCE as a clean combined prompt to Gemini / Antigravity SDK
+            upgrade_rt = getattr(self.live_mode, "upgrade", None)
+            if upgrade_rt is not None:
+                try:
+                    upgrade_rt.speech_timer.mark_planner()
+                    upgrade_rt.early.reset()
+                except Exception:
+                    pass
             self.voice_engine.set_agent_busy(True)
             self._tchiko_response_spoken = False
             ack_cancel = threading.Event()
@@ -653,6 +675,47 @@ class TchikoApplication:
                 )
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
+
+    def _run_matched_live_desktop(self, transcript: str) -> None:
+        """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
+        upgrade = getattr(self.live_mode, "upgrade", None)
+        if upgrade is not None:
+            try:
+                if not upgrade.early.covers(transcript):
+                    upgrade.early.cancel_fired()
+            except Exception:
+                pass
+        self.voice_engine.set_agent_busy(True)
+        try:
+            result = self.engine.desktop_agent.run_goal(
+                transcript,
+                lambda _i, _k, n: n and self._on_desktop_step_narrate(n),
+                self._on_desktop_control_state,
+            )
+            output = str(getattr(result, "output", "") or "").strip() or "Done."
+            if getattr(result, "exit_code", 0) == 409:
+                self.voice_engine.speak(output, blocking=False, interrupt=True)
+            elif getattr(result, "exit_code", 0) == 130:
+                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+            else:
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*\n\n{output}", is_markup=False, auto_hide_sec=8
+                )
+                if self.voice_engine.is_active and bool(
+                    self.config.data.get("voice", {}).get("speak_completions", True)
+                ):
+                    spoken = output.splitlines()[0][:180]
+                    self.voice_engine.speak(spoken, blocking=False)
+            self.engine.record_turn("user", transcript)
+            self.engine.record_turn("assistant", output)
+        finally:
+            self.voice_engine.set_agent_busy(False)
+            if upgrade is not None:
+                try:
+                    upgrade.finish_speech_timer()
+                    upgrade.early.reset()
+                except Exception:
+                    pass
 
     def _on_tchiko_response_ready(self, resp: object) -> None:
         """Speak the brief, natural `<tchiko_response tone='...'>` summary immediately when it arrives."""
