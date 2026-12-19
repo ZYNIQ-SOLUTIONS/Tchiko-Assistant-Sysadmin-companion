@@ -7,6 +7,8 @@ Run with:
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -217,6 +219,26 @@ class TestTchikoEngineAndTools(unittest.TestCase):
             renderer.export_to_svg(str(svg_out), width=240, height=240, theme_name=theme_key)
             self.assertTrue(svg_out.exists())
             self.assertGreater(svg_out.stat().st_size, 1000)
+
+    def test_headless_imports_without_gtk_or_cairo(self) -> None:
+        """Headless RC must import main and the remote service when gi/cairo are absent."""
+        repo = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys; sys.path.insert(0, '.'); "
+            "sys.modules['gi'] = None; sys.modules['cairo'] = None; "
+            "import main, tchiko.remote.service; "
+            "from tchiko.svg_ghost_renderer import EMOTION_LIST, cairo_available; "
+            "assert 'idle' in EMOTION_LIST; "
+            "assert cairo_available() is False"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            cwd=str(repo),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_container_systemd_network_tools_and_rbac(self) -> None:
         """Verify new sysadmin tools (containers, systemd, network audit), RBAC gating & ReAct XML parsing."""

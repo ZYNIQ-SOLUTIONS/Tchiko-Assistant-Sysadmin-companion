@@ -2127,7 +2127,7 @@ class RemoteControlService:
             "voice": {
                 "enabled": live_on,
                 "backend": str(vc.get("backend") or "auto"),
-                "model": str(vc.get("model") or "lfm3-audio:2b"),
+                "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
                 "vllm_tts_url": str(vc.get("vllm_tts_url") or ""),
                 "speak_acknowledgements": bool(vc.get("speak_acknowledgements", True)),
@@ -2138,7 +2138,7 @@ class RemoteControlService:
                 "stream_tts": bool(vc.get("stream_tts", True)),
             },
             "desktop_control": {
-                "vision_model": str(dc.get("vision_model") or "lfm3-vl:2b"),
+                "vision_model": str(dc.get("vision_model") or "LiquidAI/LFM2.5-VL-3B"),
                 "backend": str(dc.get("backend") or "auto"),
                 "use_atspi_invoke": bool(dc.get("use_atspi_invoke", False)),
                 "max_steps": int(dc.get("max_steps", 10) or 10),

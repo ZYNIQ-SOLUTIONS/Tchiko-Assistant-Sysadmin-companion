@@ -1,0 +1,159 @@
+"""Coordinator for the live-mode upgrade stack.
+
+Wires streaming STT, Silero VAD, clone TTS, the diff-gated vision ring,
+early-start, 3-tier routing, telemetry, semantic memory, and guardrails
+into the existing Live Mode entry points.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+_log = logging.getLogger("tchiko.live_upgrade")
+
+from .early_start import EarlyStartController
+from .live_guardrails import KillSwitch, VerbalConfirmGate, bind_kill_hotkey, enable_pyautogui_failsafe, guard_action
+from .live_reflection import IdleReflectionScheduler
+from .live_router import LiveRouter
+from .live_telemetry import LiveTelemetryStore, OutcomeTimer, normalize_intent
+from .live_verify import CorrectionWindow, verify_outcome
+from .semantic_memory import SemanticMemory
+from .silero_vad import SileroVAD
+from .vision_ring import DiffGatedRingBuffer
+
+
+class LiveUpgradeRuntime:
+    """Process-local live-mode upgrade services."""
+
+    def __init__(
+        self,
+        config: Any,
+        *,
+        telemetry_path: Optional[Path] = None,
+        memory_path: Optional[Path] = None,
+        on_reticle: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.config = config
+        self.telemetry = LiveTelemetryStore(telemetry_path) if telemetry_path else LiveTelemetryStore()
+        self.memory = SemanticMemory(memory_path) if memory_path else SemanticMemory()
+        self.router = LiveRouter(self.telemetry)
+        self.vad = SileroVAD()
+        live_cfg = (getattr(config, "data", {}) or {}).get("live_mode") or {}
+        fps = float(live_cfg.get("vision_fps") or 4.0)
+        self.ring = DiffGatedRingBuffer(fps=fps)
+        self.kill = KillSwitch()
+        self.confirm = VerbalConfirmGate()
+        self.corrections = CorrectionWindow()
+        self.early = EarlyStartController(on_reticle=on_reticle)
+        self.reflect = IdleReflectionScheduler(self.telemetry)
+        self._on_reticle = on_reticle
+        self._started = False
+        self._lock = threading.Lock()
+        enable_pyautogui_failsafe()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self.kill.reset()
+        self.ring.start()
+        self.reflect.start()
+        bind_kill_hotkey(self.kill)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._started = False
+        self.ring.stop()
+        self.reflect.stop()
+        self.early.reset()
+        self.confirm = VerbalConfirmGate()
+
+    def on_partial_transcript(self, text: str) -> Optional[Dict[str, str]]:
+        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
+        if not bool(live_cfg.get("early_start", True)):
+            return None
+        self.reflect.touch()
+        return self.early.consider(text)
+
+    def on_final_turn(self) -> None:
+        self.early.reset()
+        self.reflect.touch()
+
+    def flash_reticle(self, label: str = "target") -> None:
+        if self._on_reticle is not None:
+            try:
+                self._on_reticle(label)
+            except Exception:
+                _log.debug("reticle callback failed", exc_info=True)
+
+    def route_intent(self, intent: str, app_context: str = "ubuntu_desktop", ui_changed: bool = False):
+        return self.router.route(normalize_intent(intent), app_context, ui_changed=ui_changed)
+
+    def prompt_hints(self, intent: str, app_context: str = "ubuntu_desktop") -> str:
+        return self.memory.format_prompt_hints(intent, app_context)
+
+    def check_guard(self, intent: str, confirmed: bool = False) -> str:
+        return guard_action(intent, confirmed=confirmed, kill=self.kill)
+
+    def observe_correction(self, utterance: str) -> Optional[str]:
+        rec_id = self.corrections.observe_utterance(utterance)
+        if rec_id:
+            self.telemetry.mark_user_correction(rec_id)
+        return rec_id
+
+    def record_outcome(
+        self,
+        *,
+        voice_intent: str,
+        app_context: str,
+        strategy: str,
+        action_sequence: Any,
+        timer: OutcomeTimer,
+        before=None,
+        after=None,
+        jpeg_after: Optional[bytes] = None,
+        process_found: bool = False,
+        latency_ms: Optional[int] = None,
+    ) -> str:
+        if before is None:
+            before = self.ring.latest()
+        if after is None:
+            after = self.ring.latest()
+        if jpeg_after is None and after is not None:
+            jpeg_after = getattr(after, "jpeg", None)
+        verdict = verify_outcome(
+            goal=voice_intent,
+            before=before,
+            after=after,
+            jpeg_after=jpeg_after,
+            config_data=getattr(self.config, "data", None),
+            process_found=process_found,
+        )
+        rec_id = self.telemetry.record(
+            {
+                "voice_intent": voice_intent,
+                "normalized_intent": normalize_intent(voice_intent),
+                "app_context": app_context,
+                "strategy": strategy,
+                "action_sequence": action_sequence,
+                "success": verdict["success"],
+                "verification_signal": verdict["verification_signal"],
+                "latency_ms": int(latency_ms) if latency_ms is not None else timer.ms(),
+                "failure_reason": verdict["failure_reason"],
+                "user_correction": False,
+            }
+        )
+        self.memory.add(
+            rec_id,
+            intent=voice_intent,
+            app_context=app_context,
+            success=bool(verdict["success"]),
+            document=f"{strategy} {action_sequence} {verdict['verification_signal']}",
+        )
+        self.corrections.remember(rec_id)
+        self.reflect.touch()
+        return rec_id
