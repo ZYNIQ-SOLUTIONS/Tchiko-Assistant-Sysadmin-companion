@@ -11,10 +11,10 @@ depends_on: [S01]
 - `landing/`, `index.html` (repo root), `netlify.toml`, `.github/workflows/pages.yml`
 
 ## Tasks
-- [ ] Make `landing/` canonical marketing site; remove duplicate root `index.html` or replace with redirect stub to `landing/` without broken relative assets (`AC-013`)
-- [ ] Verify `netlify.toml` publish dir and GitHub Pages workflow still deploy `landing/`
-- [ ] Add lightweight check in `scripts/e2e_verify.sh` or unittest: root redirect/HTML references valid `landing/` assets
-- [ ] Update any README/links pointing at old root `index.html`
+- [x] Make `landing/` canonical marketing site; remove duplicate root `index.html` or replace with redirect stub to `landing/` without broken relative assets (`AC-013`)
+- [x] Verify `netlify.toml` publish dir and GitHub Pages workflow still deploy `landing/`
+- [x] Add lightweight check in `scripts/e2e_verify.sh` or unittest: root redirect/HTML references valid `landing/` assets
+- [x] Update any README/links pointing at old root `index.html`
 
 ## Verification
 - `python3 -m http.server` smoke in `landing/` (manual) or static link checker script

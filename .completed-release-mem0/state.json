@@ -5,7 +5,7 @@
   "blocked_from": null,
   "blocked_reason": null,
   "created_at": "2026-12-18 14:48:37 +04",
-  "updated_at": "2026-12-19 16:44:53 +04",
+  "updated_at": "2026-12-19 16:59:45 +04",
   "goal": {
     "locked": true,
     "sha256": "6728cf4fe605d4e5a673984cdbc6b82c7490c137b187cf08732a5fd3bbaf4559",
@@ -149,9 +149,9 @@
       "acs": [
         "AC-011"
       ],
-      "status": "pending",
-      "attempts": 0,
-      "base_sha": null,
+      "status": "done",
+      "attempts": 1,
+      "base_sha": "682d7776230496a3fc7ca88871b532989ffa28a8",
       "notes": []
     },
     {
@@ -164,9 +164,9 @@
       "acs": [
         "AC-013"
       ],
-      "status": "pending",
-      "attempts": 0,
-      "base_sha": null,
+      "status": "done",
+      "attempts": 1,
+      "base_sha": "524181773b4566e1ad1d85733687a5c173c8abdb",
       "notes": []
     },
     {
@@ -431,6 +431,42 @@
       "at": "2026-12-19 16:44:53 +04",
       "event": "slice-set",
       "id": "S08",
+      "status": "done"
+    },
+    {
+      "at": "2026-12-19 16:59:44 +04",
+      "event": "slice-set",
+      "id": "S09",
+      "status": "in_progress"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S09",
+      "status": "review"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S09",
+      "status": "done"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S10",
+      "status": "in_progress"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S10",
+      "status": "review"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S10",
       "status": "done"
     }
   ]
