@@ -4,7 +4,7 @@
 
 PYTHON ?= python3
 
-.PHONY: help run chat settings remote remote-headless remote-tunnel install-cloudflared self-test test doctor export-svg lint typecheck install-desktop docker-build docker-run clean
+.PHONY: help run chat settings remote remote-headless remote-tunnel install-cloudflared self-test test doctor export-svg lint typecheck install-desktop docker-build docker-run e2e-verify clean
 
 VERSION := $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' pyproject.toml)
 IMAGE ?= ghcr.io/zyniq-solutions/tchiko-assistant
@@ -38,6 +38,9 @@ self-test: ## Run the end-to-end subsystem self-test & export canonical SVGs
 
 test: ## Run the automated unit & integration test suite
 	$(PYTHON) -m unittest discover -s tests -v
+
+e2e-verify: ## Full release verification gate (two consecutive passes; see DEPLOYMENT.md)
+	bash scripts/e2e_verify.sh
 
 doctor: ## Run the 6-step autonomous IDE/Application Crash Doctor from CLI
 	@$(PYTHON) -c "from tchiko.config_manager import ConfigManager; from tchiko.system_tools import LinuxSystemToolkit; tk = LinuxSystemToolkit(ConfigManager()); print(tk.diagnose_and_heal_app('Antigravity Code IDE').output)"

@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Tchiko release verification orchestrator.
-# S13 extends with Playwright, landing, and two consecutive full runs.
+# Tchiko release verification orchestrator (AC-009): two consecutive full passes by default.
 #
-# Skip conditions:
-# - Node RC crypto/browser: tests skip when `node` absent; wire full stages in S06/S11/S13.
-# - ALLOW_SKIP_LINT=1 when ruff not installed (local dev only).
-# - ALLOW_SKIP_DESKTOP_SMOKE=1 when xvfb-run missing (not for CI).
+# Skip flags (local dev): ALLOW_SKIP_LINT, ALLOW_SKIP_DESKTOP_SMOKE, ALLOW_SKIP_PLAYWRIGHT
+# E2E_SINGLE_PASS=1 runs one pass only (faster debugging).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -97,18 +94,9 @@ run_rc_health_smoke() {
     exit 1
   }
   headers="$(curl -sfI "http://127.0.0.1:${port}/health")"
-  echo "$headers" | grep -qi 'x-frame-options: DENY' || {
-    echo "ERROR: missing X-Frame-Options on /health"
-    exit 1
-  }
-  echo "$headers" | grep -qi 'x-content-type-options: nosniff' || {
-    echo "ERROR: missing X-Content-Type-Options on /health"
-    exit 1
-  }
-  echo "$headers" | grep -qi 'content-security-policy:' || {
-    echo "ERROR: missing CSP on /health"
-    exit 1
-  }
+  echo "$headers" | grep -qi 'x-frame-options: DENY' || exit 1
+  echo "$headers" | grep -qi 'x-content-type-options: nosniff' || exit 1
+  echo "$headers" | grep -qi 'content-security-policy:' || exit 1
   trap - EXIT
   cleanup_rc
 }
@@ -116,15 +104,48 @@ run_rc_health_smoke() {
 run_rc_node_e2e() {
   echo "== RC E2EE Node channel E2E =="
   if ! command -v node >/dev/null 2>&1; then
-    echo "WARN: node not on PATH — skipping tests.test_remote_e2e JS harness (CI uses Node 22)"
+    echo "WARN: node not on PATH — skipping tests.test_remote_e2e"
     return
   fi
   python3 -m unittest tests.test_remote_e2e -v
 }
 
-run_unit_gate
-run_maintainer_self_test
-run_desktop_smoke
-run_rc_health_smoke
-run_rc_node_e2e
-echo "e2e_verify: unit/lint, self-test, desktop, RC health, Node E2E OK (S13 adds double-run + browser)"
+run_landing_check() {
+  echo "== landing canonical (landing/ + root redirect) =="
+  python3 -m unittest tests.test_landing_canonical -v
+}
+
+run_playwright_rc_smoke() {
+  echo "== Playwright RC shell smoke =="
+  if [[ "${ALLOW_SKIP_PLAYWRIGHT:-}" == "1" ]]; then
+    echo "WARN: ALLOW_SKIP_PLAYWRIGHT=1 — skipping Playwright"
+    return
+  fi
+  if ! python3 -c "import playwright" 2>/dev/null; then
+    echo "WARN: playwright not installed — skip (pip install playwright && playwright install chromium)"
+    return
+  fi
+  python3 -m unittest tests.test_rc_playwright_smoke -v
+}
+
+run_full_pass() {
+  run_unit_gate
+  run_maintainer_self_test
+  run_desktop_smoke
+  run_rc_health_smoke
+  run_rc_node_e2e
+  run_landing_check
+  run_playwright_rc_smoke
+}
+
+if [[ "${E2E_SINGLE_PASS:-}" == "1" ]]; then
+  run_full_pass
+  echo "e2e_verify: single pass OK"
+  exit 0
+fi
+
+echo "========== e2e_verify pass 1/2 =========="
+run_full_pass
+echo "========== e2e_verify pass 2/2 =========="
+run_full_pass
+echo "e2e_verify: two consecutive full passes OK"

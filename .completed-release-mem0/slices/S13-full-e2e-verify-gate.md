@@ -11,11 +11,11 @@ depends_on: [S03, S04, S05, S06, S07, S08, S09, S10, S11, S12]
 - `scripts/e2e_verify.sh`, `.github/workflows/ci.yml`, `Makefile`
 
 ## Tasks
-- [ ] Complete `scripts/e2e_verify.sh`: lint, unit, self-test, desktop smoke, RC health, Node E2EE, Playwright RC smoke, landing check; ordered fail-fast
-- [ ] Implement **two consecutive** full-suite passes in one invocation (`AC-009`) with clear logging between runs
-- [ ] Add CI job or workflow step running `bash scripts/e2e_verify.sh` on Ubuntu 24.04 with xvfb, Node, Chromium deps
-- [ ] Expose `make e2e-verify` target mirroring script for maintainers
-- [ ] Record verification evidence path for sign-off (`verify-record` in release_state) in release notes template
+- [x] Complete `scripts/e2e_verify.sh`: lint, unit, self-test, desktop smoke, RC health, Node E2EE, Playwright RC smoke, landing check; ordered fail-fast
+- [x] Implement **two consecutive** full-suite passes in one invocation (`AC-009`) with clear logging between runs
+- [x] Add CI job or workflow step running `bash scripts/e2e_verify.sh` on Ubuntu 24.04 with xvfb, Node, Chromium deps
+- [x] Expose `make e2e-verify` target mirroring script for maintainers
+- [x] Record verification evidence path for sign-off (`verify-record` in release_state) in release notes template
 
 ## Verification
 - `bash scripts/e2e_verify.sh` (local Ubuntu; two consecutive green)
