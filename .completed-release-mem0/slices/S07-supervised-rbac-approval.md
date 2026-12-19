@@ -11,11 +11,11 @@ depends_on: [S02, S06]
 - `tchiko/config_manager.py`, `tchiko/system_tools.py`, `tchiko/remote/service.py`, `config/audit_log.jsonl` pattern
 
 ## Tasks
-- [ ] Verify privileged toolkit operations without approval are blocked or queued per `ConfigManager` under supervised defaults (`AC-007`)
-- [ ] Ensure RC `approval_needed` / approval response path matches desktop gate (`tchiko/remote/service.py`)
-- [ ] Confirm append-only audit records decision when audit enabled in supervised template (`config/settings.json`)
-- [ ] Extend `tests/test_stabilization_hardening.py` and/or `tests/test_remote_e2e.py` for block-without-approval and audit line presence
-- [ ] Document operator flow for RC `/sysinfo` or equivalent privileged slash under supervision in `docs/` or release notes
+- [x] Verify privileged toolkit operations without approval are blocked or queued per `ConfigManager` under supervised defaults (`AC-007`)
+- [x] Ensure RC `approval_needed` / approval response path matches desktop gate (`tchiko/remote/service.py`)
+- [x] Confirm append-only audit records decision when audit enabled in supervised template (`config/settings.json`)
+- [x] Extend `tests/test_stabilization_hardening.py` and/or `tests/test_remote_e2e.py` for block-without-approval and audit line presence
+- [x] Document operator flow for RC `/sysinfo` or equivalent privileged slash under supervision in `docs/` or release notes
 
 ## Verification
 - `python3 -m unittest tests.test_stabilization_hardening tests.test_security_and_enhancements -v`

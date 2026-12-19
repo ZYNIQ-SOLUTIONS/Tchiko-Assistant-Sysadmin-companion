@@ -21,3 +21,12 @@
 ## `tchiko.remote.server` & `tchiko.remote.service`
 - `ensure_tls_cert(cert_dir, extra_ips=None, custom_cert=None, custom_key=None)` & `provision_acme_cert(domain, email)` — Custom/Let's Encrypt and self-signed TLS management.
 - `RemoteControlService.revoke_pairing_session()` & `compute_device_fingerprint(device_name, peer_pubkey_hex)` — Session revocation, device fingerprinting, and per-IP pairing rate limiting.
+
+## Supervised RBAC & approvals (release v2.0.x)
+
+When `permissions.tool_execution_policy` is `request-review` (default in tracked `config/settings.json`):
+
+- **SAFE_READONLY** shell commands (for example `echo`, read-only `systemctl status`) run without an approval prompt.
+- **Mutating** commands (`touch`, `mkdir`, destructive tiers, non–read-only experiences) require an approval handler. Desktop GTK and Tchiko RC wire `on_approval_needed`; headless callers without a handler receive **blocked** results (exit code `126`) and an append-only `bash_blocked` audit line in `config/audit_log.jsonl`.
+- **Tchiko RC:** pairing clients receive `approval_needed` WebSocket frames with an `id`; approve or deny via `approval_response` (`type`, `id`, `approved`). The Node harness in `tests/rc/e2e_channel.test.mjs` covers the full approve/deny path.
+- **Operator smoke:** `/sysinfo` is read-only and does not require approval; `/run touch /tmp/example` prompts on desktop or RC until approved.

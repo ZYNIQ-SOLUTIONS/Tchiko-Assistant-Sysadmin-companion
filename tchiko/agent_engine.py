@@ -58,11 +58,16 @@ from .conversation import (
     AskUserStreamFilter,
     ClarificationRequest,
     ConversationAnalyzer,
+    LIVE_RESPONSE_TAG_INSTRUCTION,
     PendingTask,
+    TchikoResponse,
+    TchikoResponseStreamFilter,
     extract_suggested_command,
     is_anaphoric_run_target,
     parse_ask_user_tag,
+    parse_tchiko_response_tag,
     strip_ask_user_tags,
+    strip_tchiko_response_tags,
 )
 from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
 from .live_mode import detect_execution_mode, strip_execution_mode_hint
@@ -159,6 +164,8 @@ class TchikoAgentEngine:
         self.desktop_agent = DesktopVisionAgent(self.config, self.toolkit)
         self._on_desktop_active: Optional[Callable[[bool, str], None]] = None
         self._on_desktop_narrate: Optional[Callable[[str], None]] = None
+        self.last_tchiko_response: Optional[TchikoResponse] = None
+        self._on_tchiko_response: Optional[Callable[[TchikoResponse], None]] = None
         self.last_episode: Optional[Dict[str, Any]] = None
         _local_agy = os.path.expanduser("~/.local/bin/agy")
         self.agy_bin = shutil.which("agy") or (_local_agy if os.path.exists(_local_agy) else None)
@@ -234,6 +241,27 @@ class TchikoAgentEngine:
         self._machine_profile_cache = "\n".join(lines)
         return self._machine_profile_cache
 
+    def _is_live_mode_active(self) -> bool:
+        return bool(
+            self.config.data.get("live_mode", {}).get("enabled", False)
+            or self.config.data.get("voice", {}).get("enabled", False)
+        )
+
+    def set_tchiko_response_callback(
+        self, callback: Optional[Callable[[TchikoResponse], None]]
+    ) -> None:
+        """Register a listener notified immediately when `<tchiko_response>` finishes streaming."""
+        self._on_tchiko_response = callback
+
+    def _capture_tchiko_response(self, resp: TchikoResponse) -> None:
+        self.last_tchiko_response = resp
+        cb = self._on_tchiko_response
+        if cb is not None:
+            try:
+                cb(resp)
+            except Exception:
+                pass
+
     def _build_context_brief(self, include_history: bool = True, prompt_hint: str = "") -> str:
         """Persona + machine facts + user memory + matching Experiences + working rules."""
         persona = (self.config.data.get("agent", {}).get("system_instructions", "") or "").strip()
@@ -290,6 +318,8 @@ class TchikoAgentEngine:
         except Exception:
             pass
         parts.append(OPERATING_RULES)
+        if self._is_live_mode_active():
+            parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
         return "\n\n".join(parts)
 
     def set_desktop_callbacks(
@@ -473,6 +503,10 @@ class TchikoAgentEngine:
                 self.sessions.append_message(sid_for_task, "user", user_text)
 
                 def _wrapped_complete(final_text: str) -> None:
+                    parsed_resp = parse_tchiko_response_tag(final_text)
+                    if parsed_resp is not None and self.last_tchiko_response is None:
+                        self._capture_tchiko_response(parsed_resp)
+                    final_text = strip_tchiko_response_tags(final_text)
                     self.record_turn("assistant", final_text)
                     self.sessions.append_message(sid_for_task, "assistant", final_text)
                     # Store distilled per-session Mem0 memory off-thread (0ms added latency)
@@ -542,6 +576,7 @@ class TchikoAgentEngine:
         on_experience_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
     ) -> None:
+        self.last_tchiko_response = None
         on_state_change("thinking")
 
         # 1. Check built-in Slash Commands (/doctor, /experiences, /learn, /memory, /sysinfo, /run, etc.)
@@ -742,15 +777,16 @@ class TchikoAgentEngine:
                 thought_task = asyncio.create_task(_stream_thoughts())
                 tool_task = asyncio.create_task(_stream_tools())
                 ask_filter = AskUserStreamFilter()
+                resp_filter = TchikoResponseStreamFilter(on_response=self._capture_tchiko_response)
 
                 async for token in response:
                     tok_str = str(token)
                     full_text.append(tok_str)
-                    visible_chunk = ask_filter.feed(tok_str)
+                    visible_chunk = resp_filter.feed(ask_filter.feed(tok_str))
                     if visible_chunk:
                         on_token(visible_chunk)
 
-                rem_chunk = ask_filter.flush()
+                rem_chunk = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
                 if rem_chunk:
                     on_token(rem_chunk)
 
@@ -1179,7 +1215,7 @@ class TchikoAgentEngine:
             )
 
             on_thought(f"Generating OpenSSH keypair `{key_file}` for `{key_label}`...")
-            if self.config.requires_manual_review(gen_cmd) and on_approval_needed is not None:
+            if self.config.requires_manual_review(gen_cmd):
                 await self._execute_command_with_policy(
                     gen_cmd,
                     on_thought,
@@ -1813,11 +1849,14 @@ class TchikoAgentEngine:
 
         # A resumed conversation already holds the briefing; a new one gets it up front so the
         # first request lands with the machine, memory, matching Experiences, and rules already known.
-        agent_prompt = (
-            prompt
-            if conv_id
-            else f"{self._build_context_brief(prompt_hint=prompt)}\n\nUser request:\n{prompt}"
-        )
+        if conv_id:
+            agent_prompt = (
+                f"{prompt}\n\n{LIVE_RESPONSE_TAG_INSTRUCTION}"
+                if self._is_live_mode_active()
+                else prompt
+            )
+        else:
+            agent_prompt = f"{self._build_context_brief(prompt_hint=prompt)}\n\nUser request:\n{prompt}"
         cmd_args = [
             str(self.agy_bin), "-p", agent_prompt,
             "--output-format", "stream-json",
@@ -1831,6 +1870,7 @@ class TchikoAgentEngine:
         on_thought("Continuing with the Antigravity agent..." if conv_id else "Briefing the Antigravity agent...")
         tokens: List[str] = []
         ask_filter = AskUserStreamFilter()
+        resp_filter = TchikoResponseStreamFilter(on_response=self._capture_tchiko_response)
         final_response_text = ""
         tools_ran = 0
         captured_steps: List[Dict[str, Any]] = []
@@ -1915,12 +1955,12 @@ class TchikoAgentEngine:
                             step_idx = su.get("step_index")
                             if tokens and step_idx != last_text_step and not tokens[-1].endswith("\n"):
                                 tokens.append("\n\n")
-                                vis_sep = ask_filter.feed("\n\n")
+                                vis_sep = resp_filter.feed(ask_filter.feed("\n\n"))
                                 if vis_sep:
                                     on_token(vis_sep)
                             last_text_step = step_idx
                             tokens.append(delta)
-                            vis_delta = ask_filter.feed(delta)
+                            vis_delta = resp_filter.feed(ask_filter.feed(delta))
                             if vis_delta:
                                 on_token(vis_delta)
 
@@ -1945,7 +1985,7 @@ class TchikoAgentEngine:
                 except Exception:
                     pass
 
-        rem_vis = ask_filter.flush()
+        rem_vis = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
         if rem_vis:
             on_token(rem_vis)
 
@@ -2493,11 +2533,26 @@ class TchikoAgentEngine:
                     and not self.config.is_all_permissions_approved()
                     and self.config.data.get("permissions", {}).get("tool_execution_policy") != "always-proceed"
                 )
-                if needs_review and on_approval_needed is not None:
+                if needs_review:
+                    label = f"experience:{exp.slug} ({exp.risk_tier})"
+                    if on_approval_needed is None:
+                        self.toolkit._append_audit_entry(
+                            "bash_blocked",
+                            label,
+                            exit_code=126,
+                            ok=False,
+                            risk_tier=exp.risk_tier,
+                            detail="Experience requires approval but no approval handler is connected",
+                        )
+                        return tk, ToolResult(
+                            ok=False,
+                            title="Approval Required",
+                            output=f"Experience `{exp.slug}` requires user approval before running.",
+                            exit_code=126,
+                        )
                     loop = asyncio.get_running_loop()
                     approval_fut: asyncio.Future[bool] = loop.create_future()
                     on_state_change("thinking")
-                    label = f"experience:{exp.slug} ({exp.risk_tier})"
                     on_token(f"🔒 **Approval Required** for Python Experience `{exp.slug}` (`{exp.risk_tier}`)...\n")
 
                     def _approve_exp() -> None:
@@ -2536,7 +2591,23 @@ class TchikoAgentEngine:
                 return tk, res_exp
 
             cmd = act["command"]
-            if self.config.requires_manual_review(cmd) and on_approval_needed is not None:
+            if self.config.requires_manual_review(cmd):
+                if on_approval_needed is None:
+                    tier, _ = self.config.classify_command(cmd)
+                    self.toolkit._append_audit_entry(
+                        "bash_blocked",
+                        cmd,
+                        exit_code=126,
+                        ok=False,
+                        risk_tier=tier,
+                        detail="Manual approval required but no approval handler is connected",
+                    )
+                    return tk, ToolResult(
+                        ok=False,
+                        title="Approval Required",
+                        output=f"Command blocked until approved: `{cmd}`",
+                        exit_code=126,
+                    )
                 loop = asyncio.get_running_loop()
                 approval_fut = loop.create_future()
                 on_state_change("thinking")
@@ -3686,7 +3757,26 @@ class TchikoAgentEngine:
         active_cwd = self.memory.get("cwd", str(Path.home()))
         on_thought(f"Executing in `{active_cwd}`: `{cmd}`")
 
-        if self.config.requires_manual_review(cmd) and on_approval_needed is not None:
+        if self.config.requires_manual_review(cmd):
+            if on_approval_needed is None:
+                tier, _ = self.config.classify_command(cmd)
+                self.toolkit._append_audit_entry(
+                    "bash_blocked",
+                    cmd,
+                    exit_code=126,
+                    ok=False,
+                    risk_tier=tier,
+                    detail="Manual approval required but no approval handler is connected",
+                )
+                out = (
+                    f"\n🔒 **Blocked** — `request-review` policy requires approval before running:\n"
+                    f"`{cmd}`\n"
+                )
+                on_token(out)
+                on_state_change("idle")
+                on_complete(out)
+                return
+
             on_state_change("thinking")
             on_token(
                 f"🔒 **Approval Required** (Tool Policy is `request-review`).\n"
