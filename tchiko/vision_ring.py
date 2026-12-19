@@ -32,9 +32,21 @@ class FrameSlot:
     jpeg: Optional[bytes] = None
 
 
-def _downsample_luma(rgb: bytes, width: int, height: int, size: int = HASH_SIZE) -> List[int]:
+def _rgb_array(rgb: bytes, width: int, height: int):
+    """Return an ``(H, W, 3)`` uint8 view when numpy is available and the buffer is complete."""
     if width <= 0 or height <= 0 or not rgb:
-        return [0] * (size * size)
+        return None
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    expected = int(width) * int(height) * 3
+    if len(rgb) < expected:
+        return None
+    return np.frombuffer(rgb, dtype=np.uint8, count=expected).reshape((int(height), int(width), 3))
+
+
+def _downsample_luma_py(rgb: bytes, width: int, height: int, size: int = HASH_SIZE) -> List[int]:
     out: List[int] = []
     for gy in range(size):
         y0 = int(gy * height / size)
@@ -54,6 +66,29 @@ def _downsample_luma(rgb: bytes, width: int, height: int, size: int = HASH_SIZE)
                     total += (r * 30 + g * 59 + b * 11) // 100
                     count += 1
             out.append(total // max(1, count))
+    return out
+
+
+def _downsample_luma(rgb: bytes, width: int, height: int, size: int = HASH_SIZE) -> List[int]:
+    if width <= 0 or height <= 0 or not rgb:
+        return [0] * (size * size)
+    arr = _rgb_array(rgb, width, height)
+    if arr is None:
+        return _downsample_luma_py(rgb, width, height, size)
+    luma = (
+        arr[:, :, 0].astype("int32") * 30
+        + arr[:, :, 1].astype("int32") * 59
+        + arr[:, :, 2].astype("int32") * 11
+    ) // 100
+    out: List[int] = []
+    for gy in range(size):
+        y0 = int(gy * height / size)
+        y1 = max(y0 + 1, int((gy + 1) * height / size))
+        for gx in range(size):
+            x0 = int(gx * width / size)
+            x1 = max(x0 + 1, int((gx + 1) * width / size))
+            cell = luma[y0 : min(y1, height), x0 : min(x1, width)]
+            out.append(int(cell.sum()) // max(1, int(cell.size)))
     return out
 
 
@@ -125,6 +160,13 @@ def downscale_rgb(rgb: bytes, width: int, height: int, max_w: int, max_h: int) -
     scale = min(max_w / float(width), max_h / float(height))
     nw = max(1, int(width * scale))
     nh = max(1, int(height * scale))
+    arr = _rgb_array(rgb, width, height)
+    if arr is not None:
+        import numpy as np  # type: ignore[import-not-found]
+
+        ys = np.minimum(height - 1, (np.arange(nh) * height) // nh)
+        xs = np.minimum(width - 1, (np.arange(nw) * width) // nw)
+        return arr[ys][:, xs].tobytes(), nw, nh
     out = bytearray(nw * nh * 3)
     for y in range(nh):
         sy = min(height - 1, int(y * height / nh))
@@ -145,7 +187,7 @@ def rgb_to_jpeg(rgb: bytes, width: int, height: int, quality: int = 68) -> Optio
 
         img = Image.frombytes("RGB", (int(width), int(height)), rgb)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=int(quality), optimize=True)
+        img.save(buf, format="JPEG", quality=int(quality), optimize=False)
         return buf.getvalue()
     except Exception:
         return None
