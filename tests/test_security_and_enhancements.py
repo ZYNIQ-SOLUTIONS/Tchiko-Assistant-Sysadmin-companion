@@ -236,17 +236,28 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
         active_lock = threading.Lock()
         active_count = 0
         peak_concurrent = 0
-        start_barrier = threading.Barrier(3)
+        mock_entered = 0
+        release_all = threading.Event()
 
         def mock_run_shell(cmd: str, *args, **kwargs) -> ToolResult:
-            nonlocal active_count, peak_concurrent
+            nonlocal active_count, peak_concurrent, mock_entered
             m = re.search(r"task_(\d+)", cmd)
             task_id = m.group(1) if m else "?"
             with active_lock:
+                mock_entered += 1
                 active_count += 1
                 peak_concurrent = max(peak_concurrent, active_count)
+                if mock_entered >= 3:
+                    release_all.set()
             try:
-                start_barrier.wait(timeout=15.0)
+                if not release_all.wait(timeout=20.0):
+                    return ToolResult(
+                        ok=False,
+                        title="mock shell timeout",
+                        output="timed out waiting for parallel peers",
+                        command=cmd,
+                        exit_code=124,
+                    )
                 time.sleep(0.2)
                 return ToolResult(
                     ok=True,
