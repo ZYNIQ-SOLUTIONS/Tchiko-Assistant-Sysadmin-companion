@@ -19,6 +19,7 @@ from .live_guardrails import KillSwitch, VerbalConfirmGate, bind_kill_hotkey, en
 from .live_reflection import IdleReflectionScheduler
 from .live_router import LiveRouter
 from .live_telemetry import LiveTelemetryStore, OutcomeTimer, normalize_intent
+from .system_tools import redact_secrets
 from .live_verify import CorrectionWindow, verify_outcome
 from .semantic_memory import SemanticMemory
 from .silero_vad import SileroVAD
@@ -72,9 +73,23 @@ class LiveUpgradeRuntime:
         self.early.reset()
         self.confirm = VerbalConfirmGate()
 
+    def _desktop_automation_allowed(self) -> bool:
+        checker = getattr(self.config, "can_execute_capability", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker("desktop_automation"))
+        except Exception:
+            _log.debug("desktop_automation capability check failed", exc_info=True)
+            return False
+
     def on_partial_transcript(self, text: str) -> Optional[Dict[str, str]]:
         live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
         if not bool(live_cfg.get("early_start", True)):
+            return None
+        if self.kill.tripped:
+            return None
+        if not self._desktop_automation_allowed():
             return None
         self.reflect.touch()
         return self.early.consider(text)
@@ -100,6 +115,9 @@ class LiveUpgradeRuntime:
         return guard_action(intent, confirmed=confirmed, kill=self.kill)
 
     def observe_correction(self, utterance: str) -> Optional[str]:
+        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
+        if not bool(live_cfg.get("telemetry", True)):
+            return None
         rec_id = self.corrections.observe_utterance(utterance)
         if rec_id:
             self.telemetry.mark_user_correction(rec_id)
@@ -119,6 +137,10 @@ class LiveUpgradeRuntime:
         process_found: bool = False,
         latency_ms: Optional[int] = None,
     ) -> str:
+        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
+        if not bool(live_cfg.get("telemetry", True)):
+            return ""
+        voice_intent = redact_secrets(voice_intent or "")
         if before is None:
             before = self.ring.latest()
         if after is None:

@@ -43,8 +43,21 @@ Parakeet can also be served by Speaches (`voice.speaches_url` or
 download weights.
 
 Place a clean 10–30 s WAV of the target voice at `config/voice_sample.wav`
-(or set `TCHIKO_VOICE_SAMPLE`). Optional Silero ONNX weights can live at
-`models/silero_vad.onnx` or `TCHIKO_SILERO_ONNX`.
+(or set `TCHIKO_VOICE_SAMPLE`). Use only a voice you own, or a recording whose
+speaker has given consent to clone. CosyVoice3 weights are Apache-2.0; that
+license does not grant rights to someone else's voice. Optional Silero ONNX
+weights can live at `models/silero_vad.onnx` or `TCHIKO_SILERO_ONNX`.
+
+`LiquidAI/LFM2.5-VL-3B-DSpark` is published under the LFM Open License v1.0.
+Commercial use by an organization whose annual revenue is $10 million or more
+needs a separate license from Liquid AI. Check the model card `LICENSE` before
+serving the drafter.
+
+Live-mode outcome telemetry is stored in `config/live_telemetry.sqlite`. Set
+`live_mode.telemetry` to `false` to stop recording. Stored voice intents and
+action text go through the existing secret redaction. Screenshots are used for
+verification in memory and are not written into the telemetry table. The table
+has no automatic retention window.
 
 Ollama `lfm3-audio:2b` remains selectable as **Legacy Ollama** in Settings.
 
