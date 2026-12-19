@@ -138,6 +138,30 @@ def run_self_test() -> int:
     return 0
 
 
+def run_desktop_smoke(timeout_sec: float = 5.0) -> int:
+    """Boot GTK companion briefly for CI/Xvfb smoke (AC-004). Exits cleanly without user interaction."""
+    if not os.environ.get("DISPLAY"):
+        print("❌ Desktop smoke requires DISPLAY (use xvfb-run -a)", file=sys.stderr)
+        return 1
+
+    app = TchikoApplication()
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib
+
+    def _stop() -> bool:
+        app.quit()
+        return False
+
+    GLib.timeout_add(max(500, int(timeout_sec * 1000)), _stop)
+    print(f"🔍 Desktop GTK smoke: starting main loop ({timeout_sec}s bounded)...")
+    app.run()
+    print("✅ Desktop GTK smoke passed")
+    return 0
+
+
 class TchikoApplication:
     """Coordinates the Floating Tchiko Companion, Quick Input Bubble, Chat Window, Settings, and RC."""
 
@@ -199,6 +223,7 @@ class TchikoApplication:
             on_state_change=self._on_live_mode_state,
         )
         self.voice_engine.on_voice_state = self.live_mode.on_voice_state_update
+        self.remote_service.attach_live_mode(self.live_mode, self.voice_engine)
 
         self.settings_win = TchikoSettingsWindow(
             self.config,
@@ -471,6 +496,8 @@ class TchikoApplication:
     def _on_desktop_step_narrate(self, narration: str) -> None:
         """Show and speak each live visual desktop control step."""
         self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
+        if hasattr(self, "remote_service"):
+            self.remote_service.notify_live_narration(narration)
         if self.voice_engine.is_active and bool(self.config.data.get("voice", {}).get("speak_progress", True)):
             self.voice_engine.speak(narration, blocking=False)
 
@@ -802,6 +829,11 @@ def main() -> int:
         help="Run automated self-tests and render preview PNG without opening GUI",
     )
     parser.add_argument(
+        "--smoke-desktop",
+        action="store_true",
+        help="Boot GTK UI under DISPLAY/Xvfb for a few seconds and exit (CI desktop smoke)",
+    )
+    parser.add_argument(
         "--open-chat",
         action="store_true",
         help="Open the full Tchiko Chat Canvas window alongside the floating companion on startup",
@@ -910,6 +942,9 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
+
+    if args.smoke_desktop:
+        return run_desktop_smoke()
 
     tunnel_override: Optional[bool] = True if (args.rc_tunnel or args.rc_tunnel_token) else None
 

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Tchiko release verification orchestrator.
-# S01 skeleton: compileall, ruff, unittest (xvfb when available).
-# S13 extends: self-test, RC health, Node E2EE, Playwright, landing — plus two consecutive full runs.
+# S13 extends with Playwright, landing, and two consecutive full runs.
 #
-# Skip conditions (documented; full gates in later slices):
-# - tests/test_remote_e2e.py JS channel cases skip when `node` is not on PATH (see setUp/skipTest).
-# - tests/rc/*.mjs are invoked from Python only when Node is present; CI uses Node 22 (.github/workflows/ci.yml).
-# - This script does not invoke Node directly until S06/S13 wire RC crypto/browser stages.
+# Skip conditions:
+# - Node RC crypto/browser: tests skip when `node` absent; wire full stages in S06/S11/S13.
+# - ALLOW_SKIP_LINT=1 when ruff not installed (local dev only).
+# - ALLOW_SKIP_DESKTOP_SMOKE=1 when xvfb-run missing (not for CI).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -57,6 +56,65 @@ run_maintainer_self_test() {
   fi
 }
 
+run_desktop_smoke() {
+  echo "== desktop GTK smoke (main.py --smoke-desktop, bounded 45s) =="
+  if ((${#XVFBRUN[@]} == 0)); then
+    if [[ "${ALLOW_SKIP_DESKTOP_SMOKE:-}" == "1" ]]; then
+      echo "WARN: xvfb-run missing — skipping desktop smoke (ALLOW_SKIP_DESKTOP_SMOKE=1)"
+      return
+    fi
+    echo "ERROR: xvfb-run required for desktop GTK smoke"
+    exit 1
+  fi
+  timeout 45 "${XVFBRUN[@]}" python3 main.py --smoke-desktop
+}
+
+run_rc_health_smoke() {
+  echo "== RC health & security headers =="
+  local port="${TCHIKO_E2E_RC_PORT:-38765}"
+  python3 main.py --remote --rc-port "$port" --rc-no-tls &
+  local pid=$!
+  cleanup_rc() {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  }
+  trap cleanup_rc EXIT
+  local ready=0
+  for _ in $(seq 1 50); do
+    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$ready" != 1 ]]; then
+    echo "ERROR: RC /health did not become ready on port ${port}"
+    exit 1
+  fi
+  body="$(curl -sf "http://127.0.0.1:${port}/health")"
+  echo "$body" | grep -q '"ok":true' || {
+    echo "ERROR: unexpected /health body: $body"
+    exit 1
+  }
+  headers="$(curl -sfI "http://127.0.0.1:${port}/health")"
+  echo "$headers" | grep -qi 'x-frame-options: DENY' || {
+    echo "ERROR: missing X-Frame-Options on /health"
+    exit 1
+  }
+  echo "$headers" | grep -qi 'x-content-type-options: nosniff' || {
+    echo "ERROR: missing X-Content-Type-Options on /health"
+    exit 1
+  }
+  echo "$headers" | grep -qi 'content-security-policy:' || {
+    echo "ERROR: missing CSP on /health"
+    exit 1
+  }
+  trap - EXIT
+  cleanup_rc
+}
+
 run_unit_gate
 run_maintainer_self_test
-echo "e2e_verify: unit/lint + maintainer self-test OK (extended stages wired in S13)"
+run_desktop_smoke
+run_rc_health_smoke
+echo "e2e_verify: unit/lint, self-test, desktop smoke, RC health OK (extended stages wired in S13)"

@@ -55,6 +55,10 @@ Documented in `.staible-version-mem0/06-e2e-test-plan.md` — four flows: CLI su
 
 S01 verified locally: `compileall` (incl. `benchmarks/`) OK; `unittest discover` 151 tests OK (1 skip when `node` absent); parallel concurrency test uses barrier + mocked shell (peak ≥3, wall &lt;0.55s). `scripts/e2e_verify.sh` exits non-zero when `ruff` is missing unless `ALLOW_SKIP_LINT=1`. CI `test-and-lint` installs `ruff==0.17.6` via pip.
 
+**Desktop smoke (S04):** `xvfb-run -a python3 main.py --smoke-desktop` or `scripts/e2e_verify.sh` desktop stage (`timeout 45`; requires `xvfb-run`, or `ALLOW_SKIP_DESKTOP_SMOKE=1` locally).
+
+**RC health (S05):** `e2e_verify.sh` spawns `main.py --remote --rc-no-tls` on `TCHIKO_E2E_RC_PORT` (default `38765`) and asserts `/health` JSON + CSP/XFO/nosniff headers.
+
 ## Flaky / Skip Conditions
 
 - `test_remote_e2e.test_full_stack_js_channel_*` skips if `node` absent (`tests/test_remote_e2e.py:L118-120`).
