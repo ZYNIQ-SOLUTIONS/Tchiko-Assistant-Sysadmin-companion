@@ -59,6 +59,10 @@ S01 verified locally: `compileall` (incl. `benchmarks/`) OK; `unittest discover`
 
 **RC health (S05):** `e2e_verify.sh` spawns `main.py --remote --rc-no-tls` on `TCHIKO_E2E_RC_PORT` (default `38765`) and asserts `/health` JSON + CSP/XFO/nosniff headers.
 
+**Playwright (S11):** `pip install playwright && playwright install chromium` then `python3 -m unittest tests.test_rc_playwright_smoke`. CI sets `ALLOW_SKIP_PLAYWRIGHT=1` until browsers are installed in the workflow.
+
+**Full gate (S13):** `make e2e-verify` or `bash scripts/e2e_verify.sh` runs **two consecutive** full passes; `E2E_SINGLE_PASS=1` for debugging.
+
 ## Flaky / Skip Conditions
 
 - `test_remote_e2e.test_full_stack_js_channel_*` skips if `node` absent (`tests/test_remote_e2e.py:L118-120`).

@@ -12,11 +12,11 @@ depends_on: [S06]
 - `.github/workflows/ci.yml`, `pyproject.toml` (optional playwright dep / uv.lock)
 
 ## Tasks
-- [ ] Add minimal Playwright test under `tests/` (e.g. `tests/rc/playwright_pair_chat.spec.ts` or Python playwright) launching headless RC and completing pair+chat happy path (`AC-010`)
-- [ ] Capture browser console errors; fail test on unexpected errors on RC shell
-- [ ] Install Chromium + Playwright in CI job (Ubuntu 24.04); document local run in `06-quality-and-tests.md`
-- [ ] Wire into `scripts/e2e_verify.sh` stage with skip flag for environments without Playwright
-- [ ] Keep test runtime bounded for CI (< few minutes)
+- [x] Add minimal Playwright test under `tests/` (e.g. `tests/rc/playwright_pair_chat.spec.ts` or Python playwright) launching headless RC and completing pair+chat happy path (`AC-010`)
+- [x] Capture browser console errors; fail test on unexpected errors on RC shell
+- [x] Install Chromium + Playwright in CI job (Ubuntu 24.04); document local run in `06-quality-and-tests.md`
+- [x] Wire into `scripts/e2e_verify.sh` stage with skip flag for environments without Playwright
+- [x] Keep test runtime bounded for CI (< few minutes)
 
 ## Verification
 - `npx playwright test` or documented `python3 -m playwright install chromium` + test command

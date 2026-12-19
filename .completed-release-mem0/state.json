@@ -179,9 +179,9 @@
       "acs": [
         "AC-010"
       ],
-      "status": "pending",
-      "attempts": 0,
-      "base_sha": null,
+      "status": "done",
+      "attempts": 1,
+      "base_sha": "800140e32466ed66c99540c3a5c038e0b7f00802",
       "notes": []
     },
     {
@@ -467,6 +467,24 @@
       "at": "2026-12-19 16:59:45 +04",
       "event": "slice-set",
       "id": "S10",
+      "status": "done"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S11",
+      "status": "in_progress"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S11",
+      "status": "review"
+    },
+    {
+      "at": "2026-12-19 16:59:45 +04",
+      "event": "slice-set",
+      "id": "S11",
       "status": "done"
     }
   ]
