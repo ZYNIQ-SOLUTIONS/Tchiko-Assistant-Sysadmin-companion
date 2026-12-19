@@ -104,6 +104,21 @@ class TestLiveModeController(unittest.TestCase):
         self.voice.stop_live.assert_called_once()
         self.assertEqual(self.states[-1], ("off", "Live Mode off"))
 
+    def test_live_mode_wires_upgrade_partials_and_early_start(self) -> None:
+        self.assertIsNotNone(self.ctrl.upgrade)
+        self.assertEqual(self.voice.on_partial_transcript, self.ctrl._on_partial_transcript)
+        launched: list[list[str]] = []
+        assert self.ctrl.upgrade is not None
+        self.ctrl.upgrade.early._launcher = launched.append
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(self.ctrl.upgrade.ring.is_running)
+        with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            self.ctrl._on_partial_transcript("Open Firefox")
+        self.assertTrue(launched)
+        self.ctrl.stop()
+        self.assertFalse(self.ctrl.upgrade.ring.is_running)
+
 
 class TestLiveModeAgentRouting(unittest.TestCase):
     def setUp(self) -> None:

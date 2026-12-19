@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 
 PENDING_TASK_TTL_SEC = 15 * 60  # 15 minutes before a stale clarification auto-expires

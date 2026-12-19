@@ -13,9 +13,12 @@ while letting the Antigravity SDK choose the fastest approach otherwise.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
+
+_log = logging.getLogger("tchiko.live_mode")
 
 if TYPE_CHECKING:
     from .config_manager import ConfigManager
@@ -109,6 +112,14 @@ class LiveModeController:
         self._unified_state = "off"
         self._unified_detail = "Live Mode off"
         self._subscribers: list[Callable[[str, str], None]] = []
+        self.upgrade = None
+        try:
+            from .live_upgrade import LiveUpgradeRuntime
+
+            self.upgrade = LiveUpgradeRuntime(config)
+            voice_engine.on_partial_transcript = self._on_partial_transcript
+        except Exception:
+            self.upgrade = None
 
     def subscribe(self, callback: Callable[[str, str], None]) -> None:
         """Register an observer notified with `(state, detail)` on every Live Mode state update."""
@@ -235,6 +246,12 @@ class LiveModeController:
         self.config.save(notify=False)
 
         voice_ok = self.voice_engine.start_live()
+        if self.upgrade is not None:
+            try:
+                self.upgrade.start()
+                self.desktop_agent.live_upgrade = self.upgrade
+            except Exception:
+                _log.warning("live upgrade start failed; continuing without upgrade services", exc_info=True)
 
         # Arm PipeWire Live Screen Stream + persistent /dev/uinput off-thread so startup is instant.
         def _arm_vision() -> None:
@@ -242,7 +259,7 @@ class LiveModeController:
                 return
             ok, _msg = self.desktop_agent.arm_live_vision()
             with self._lock:
-                self._vision_active = bool(ok)
+                self._vision_active = bool(ok or (self.upgrade is not None and self.upgrade.ring.is_running))
             self._emit_unified_state()
 
         threading.Thread(target=_arm_vision, daemon=True, name="tchiko-live-arm").start()
@@ -269,10 +286,24 @@ class LiveModeController:
             voice_cfg["enabled"] = False
         self.config.save(notify=False)
 
+        if self.upgrade is not None:
+            try:
+                self.upgrade.kill.trip("live-mode-stop")
+                self.upgrade.stop()
+            except Exception:
+                _log.warning("live upgrade stop failed", exc_info=True)
         self.desktop_agent.cancel()
         self.desktop_agent.disarm_live_vision()
         self.voice_engine.stop_live()
         self._emit_unified_state()
+
+    def _on_partial_transcript(self, text: str) -> None:
+        if self.upgrade is None:
+            return
+        try:
+            self.upgrade.on_partial_transcript(text)
+        except Exception:
+            _log.debug("partial transcript upgrade hook failed", exc_info=True)
 
     def toggle(self) -> bool:
         """Toggle unified Live Mode on or off; returns the new active state."""

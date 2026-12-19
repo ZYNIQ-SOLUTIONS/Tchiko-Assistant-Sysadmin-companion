@@ -419,15 +419,19 @@ class ScreenEnvSandbox:
 
 def build_host_desktop_handlers() -> Dict[str, Any]:
     """Create the stateful Direct Host Ubuntu desktop tool handlers (usable by FastMCP or tests)."""
+    from . import desktop_agent as _desktop_agent
     from .desktop_agent import (
         DesktopInputController,
         capture_silent_jpeg,
         capture_wayland_portal_png,
         detect_display_session,
-        get_screen_size,
         resize_to_jpeg,
         try_smart_app_or_url_launch,
     )
+
+    def get_screen_size() -> Tuple[int, int]:
+        return _desktop_agent.get_screen_size()
+
     from .ui_grounding import DesktopUITree
     import subprocess
 

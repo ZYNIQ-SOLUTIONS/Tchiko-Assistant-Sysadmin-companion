@@ -195,7 +195,7 @@ Both **Desktop GTK3** (`ExperiencesView` + `LearningCurveChart` via PyCairo) and
 
 ## 9. Live Voice (`tchiko/voice_engine.py`) & Screen Vision (`analyze_screen`)
 
-- **Hands-Free Local Voice Pipeline**: Streams 16 kHz mono PCM from PipeWire (`pw-record`, with `arecord` fallback) through an adaptive RMS Voice Activity Detector (VAD) with a 400 ms pre-speech ring buffer, optional `"Hey Tchiko"` wake-word gating (with a 15-second conversational follow-up window), and instant barge-in interruption.
-- **Ollama `lfm3-audio:2b` STT & TTS**: Utterances are transcribed via `POST /v1/audio/transcriptions` and spoken replies (warm start acknowledgements, rate-limited live action narration briefs, and completion wrap-ups) are synthesized via `POST /v1/audio/speech` across 40 voices in 20 languages, played via `pw-play` / `aplay`.
-- **Screen Vision**: `/screen [question]` or natural voice phrases (*"look at my screen"*) capture the desktop via `gnome-screenshot`/`grim`/`scrot`/`ffmpeg` and send a resized PNG to local Ollama vision models (`gemma4:e4b` / `lfm3-omni:2b`).
+- **Hands-Free Local Voice Pipeline**: Streams 16 kHz mono PCM from PipeWire (`pw-record`, with `arecord` fallback) through Silero VAD (energy fallback if the ONNX weights are absent) with a 400 ms pre-speech ring buffer, optional `"Hey Tchiko"` wake-word gating, and instant barge-in interruption.
+- **Upgrade-stack STT & TTS**: Live mode defaults to vLLM `/v1/audio/transcriptions` or `/v1/realtime` (`granite-speech` / `parakeet`, Qwen3-ASR / Voxtral alternatives) and CosyVoice3 clone TTS, with Kokoro/phonon for short acks. Sentence-by-sentence playback and spoken acknowledgements while Antigravity tasks run are unchanged. Ollama `lfm3-audio:2b` is legacy-only.
+- **Screen Vision**: A 2–5 FPS diff-gated `mss` ring buffer plus `/screen` capture feed `LFM2.5-VL-3B` grounding (Qwen2.5-VL fallback) and SmolVLM2/moondream verification.
 - **Tchiko RC Mobile Voice**: `rc/js/app.js` integrates browser `SpeechRecognition` and `speechSynthesis` in the encrypted web composer.

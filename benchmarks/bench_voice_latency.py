@@ -23,8 +23,6 @@ from tchiko.config_manager import ConfigManager
 from tchiko.voice_engine import (
     TchikoVoiceEngine,
     normalize_transcript,
-    pcm16_to_wav_bytes,
-    trim_pcm16_silence,
 )
 
 

@@ -179,7 +179,6 @@ class TestVoiceEngineUnit(unittest.TestCase):
 
     def test_voice_stream_session_streams_prose_and_skips_code_headers(self) -> None:
         # 1. Pure markdown heading + code block should NOT count as spoken prose
-        spoken_clauses: list[str] = []
         with patch.object(self.engine, "_run_streaming_queue", side_effect=lambda q, _e, _s: None):
             sess = self.engine.start_stream_session()
             sess.feed("### 💾 Disk Space\n```text\n/dev/nvme0n1 42%\n```\n")

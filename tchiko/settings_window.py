@@ -425,16 +425,16 @@ class TchikoSettingsWindow(Gtk.Window):
         self.voice_backend_combo = self._combo([
             ("auto", "Auto (Follow Local AI Backend)"),
             ("vllm", "vLLM (OpenAI API + Ollama TTS fallback)"),
-            ("ollama", "Ollama (lfm3-audio:2b)"),
+            ("ollama", "Legacy Ollama (lfm3-audio:2b)"),
         ])
-        self._row(voice, "Voice backend", "Choose vLLM or Ollama for live voice STT, chat, and TTS", self.voice_backend_combo)
+        self._row(voice, "Voice backend", "vLLM streaming STT/TTS is the live-mode default; Ollama is legacy only", self.voice_backend_combo)
         self.vllm_tts_url_entry = Gtk.Entry()
-        self.vllm_tts_url_entry.set_placeholder_text("Optional: http://127.0.0.1:8091 (vllm-omni / OpenAI TTS)")
+        self.vllm_tts_url_entry.set_placeholder_text("http://127.0.0.1:8003 (CosyVoice3 /v1/audio/speech)")
         self.vllm_tts_url_entry.set_width_chars(28)
         self.vllm_tts_url_entry.connect("changed", self._on_field_changed)
-        self._row(voice, "vLLM TTS URL", "Optional `/v1/audio/speech` server (falls back to Ollama if empty)", self.vllm_tts_url_entry)
+        self._row(voice, "TTS URL", "CosyVoice3 / Kokoro speech server (`/v1/audio/speech`)", self.vllm_tts_url_entry)
         self.voice_model_combo = self._combo([(m, m) for m in VOICE_MODELS])
-        self._row(voice, "Audio model", "Local Ollama model used for STT and TTS", self.voice_model_combo)
+        self._row(voice, "STT / voice model", "Default: granite-speech; parakeet, Qwen3-ASR, and Voxtral are listed alternatives", self.voice_model_combo)
         self.voice_preset_combo = self._combo(list(VOICE_CHOICES))
         voice_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         voice_box.pack_start(self.voice_preset_combo, False, False, 0)
@@ -457,7 +457,7 @@ class TchikoSettingsWindow(Gtk.Window):
 
         vision = self._group(page, "Visual Desktop Control (Computer Use)")
         self.vision_model_combo = self._combo([(m, m) for m in VISION_MODELS])
-        self._row(vision, "Vision model", "Local Ollama vision model that sees the screen and guides the cursor", self.vision_model_combo)
+        self._row(vision, "Vision model", "Default: LFM2.5-VL-3B + DSpark; Qwen2.5-VL is the slow-brain fallback", self.vision_model_combo)
         self.desktop_backend_combo = self._combo(list(DESKTOP_BACKENDS))
         self._row(
             vision,
@@ -782,7 +782,7 @@ class TchikoSettingsWindow(Gtk.Window):
             saved_vtts = str(voice_cfg.get("vllm_tts_base_url", ""))
             if self.vllm_tts_url_entry.get_text() != saved_vtts:
                 self.vllm_tts_url_entry.set_text(saved_vtts)
-            self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "lfm3-audio:2b")))
+            self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "ibm-granite/granite-speech-5.0-470m-turboctc")))
             self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
             self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", True)))
             self.voice_wake_switch.set_active(bool(voice_cfg.get("wake_word_only", False)))
@@ -790,7 +790,7 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
             self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
             dc_cfg = data.get("desktop_control", {})
-            self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "lfm3-vl:2b")))
+            self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "LiquidAI/LFM2.5-VL-3B")))
             self.desktop_backend_combo.set_active_id(str(dc_cfg.get("backend", "auto")))
             self.desktop_mcp_url_entry.set_text(str(dc_cfg.get("mcp_server_url", "")))
             self.desktop_atspi_invoke_switch.set_active(bool(dc_cfg.get("use_atspi_invoke", False)))
@@ -811,7 +811,7 @@ class TchikoSettingsWindow(Gtk.Window):
             if saved_tok:
                 self.cf_hero_title.set_text("Cloudflare Tunnel token configured")
                 self.cf_hero_desc.set_text(
-                    f"Tchiko RC will automatically use your Cloudflare Tunnel"
+                    "Tchiko RC will automatically use your Cloudflare Tunnel"
                     + (f" ({saved_pub})." if saved_pub else ". Set a Public URL below for custom-domain QR codes.")
                 )
             else:
@@ -905,7 +905,8 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg["enabled"] = self.voice_enabled_switch.get_active()
         voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
-        voice_cfg["model"] = self.voice_model_combo.get_active_id() or "lfm3-audio:2b"
+        voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
+        voice_cfg["stt_model"] = voice_cfg["model"]
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"
         voice_cfg["speak_acknowledgements"] = self.voice_ack_switch.get_active()
         voice_cfg["wake_word_only"] = self.voice_wake_switch.get_active()
