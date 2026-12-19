@@ -837,6 +837,19 @@ class ExperienceRegistry:
             return ToolResult(ok=False, title="Experience Not Found", output=f"No experience named `{slug}`.", exit_code=127)
         if not exp.enabled and not dry_run:
             return ToolResult(ok=False, title="Experience Disabled", output=f"Experience `{exp.slug}` is currently disabled.", exit_code=126)
+        if (
+            not dry_run
+            and exp.maturity not in (MATURITY_VERIFIED, MATURITY_HARDENED)
+        ):
+            return ToolResult(
+                ok=False,
+                title="Experience Not Runnable",
+                output=(
+                    f"Experience `{exp.slug}` has maturity `{exp.maturity}`; "
+                    "only VERIFIED or HARDENED tools may run."
+                ),
+                exit_code=126,
+            )
 
         tool_path = Path(exp.script_path)
         if not tool_path.exists():

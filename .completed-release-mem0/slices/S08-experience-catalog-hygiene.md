@@ -11,11 +11,11 @@ depends_on: [S03]
 - `experiences/index.json`, `experiences/open-chrome-chrome-browser/`, `tchiko/experiences.py`, `tests/test_experiences.py`
 
 ## Tasks
-- [ ] Commit `experiences/open-chrome-chrome-browser/` (manifest + `tool.py`) to git; align `experiences/index.json` entry
-- [ ] Disable catalog entries not marked **VERIFIED** (e.g. DRAFT `install-openrgb`, `try-open-mozilla-using`) per interview Q5 (`AC-012`)
-- [ ] Ensure `ExperienceRegistry` load path respects disabled flag / maturity at runtime (`tchiko/experiences.py`)
-- [ ] Verify `python3 experiences/open-chrome-chrome-browser/tool.py --self-test` (or documented path) returns ok; wire into `main.py --self-test` if applicable
-- [ ] Update `tests/test_experiences.py` for VERIFIED-only enablement defaults
+- [x] Commit `experiences/open-chrome-chrome-browser/` (manifest + `tool.py`) to git; align `experiences/index.json` entry
+- [x] Disable catalog entries not marked **VERIFIED** (e.g. DRAFT `install-openrgb`, `try-open-mozilla-using`) per interview Q5 (`AC-012`)
+- [x] Ensure `ExperienceRegistry` load path respects disabled flag / maturity at runtime (`tchiko/experiences.py`)
+- [x] Verify `python3 experiences/open-chrome-chrome-browser/tool.py --self-test` (or documented path) returns ok; wire into `main.py --self-test` if applicable
+- [x] Update `tests/test_experiences.py` for VERIFIED-only enablement defaults
 
 ## Verification
 - `python3 main.py --self-test` (experience stages)

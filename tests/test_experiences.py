@@ -273,6 +273,33 @@ class TestExperienceRegistryAndEngine(unittest.TestCase):
         port_matches = self.registry.match_experiences("check listening ports on tcp")
         self.assertTrue(port_matches and port_matches[0].slug == "port-socket-inspector")
 
+    def test_enabled_draft_experience_cannot_run(self) -> None:
+        slug = "draft-run-block"
+        self.registry.save_experience(
+            slug=slug,
+            title="Draft block",
+            description="test",
+            code=VALID_TOOL_TEMPLATE,
+            triggers=["draft-block"],
+            auto_promote=False,
+        )
+        self.registry.set_enabled(slug, True)
+        res = self.registry.run_experience(slug)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 126)
+        self.assertIn("VERIFIED", res.output)
+
+    def test_open_chrome_experience_present_for_catalog(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        chrome_tool = root / "experiences" / "open-chrome-chrome-browser" / "tool.py"
+        self.assertTrue(chrome_tool.is_file())
+        exp = ExperienceRegistry(experiences_dir=root / "experiences", seed_starters=False).get_experience(
+            "open-chrome-chrome-browser"
+        )
+        self.assertIsNotNone(exp)
+        assert exp is not None
+        self.assertEqual(exp.maturity, MATURITY_VERIFIED)
+
 
 if __name__ == "__main__":
     unittest.main()
