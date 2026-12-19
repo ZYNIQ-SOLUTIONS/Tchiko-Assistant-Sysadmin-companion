@@ -482,6 +482,13 @@ class TchikoSettingsWindow(Gtk.Window):
             "Invoke accessible buttons directly without moving your physical mouse cursor",
             self.desktop_atspi_invoke_switch,
         )
+        self.desktop_red_cursor_switch = self._switch()
+        self._row(
+            vision,
+            "Show Tchiko red cursor (second cursor)",
+            "Display a click-through red companion cursor overlay during Live Mode instead of relying only on your system pointer",
+            self.desktop_red_cursor_switch,
+        )
         self.vision_steps_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 25, 1)
         self.vision_steps_scale.set_draw_value(False)
         self.vision_steps_scale.set_size_request(220, -1)
@@ -787,6 +794,7 @@ class TchikoSettingsWindow(Gtk.Window):
             self.desktop_backend_combo.set_active_id(str(dc_cfg.get("backend", "auto")))
             self.desktop_mcp_url_entry.set_text(str(dc_cfg.get("mcp_server_url", "")))
             self.desktop_atspi_invoke_switch.set_active(bool(dc_cfg.get("use_atspi_invoke", False)))
+            self.desktop_red_cursor_switch.set_active(bool(dc_cfg.get("show_virtual_cursor", False)))
             self.vision_steps_scale.set_value(float(dc_cfg.get("max_steps", 10)))
 
             cf_cfg = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
@@ -910,6 +918,7 @@ class TchikoSettingsWindow(Gtk.Window):
         dc_cfg["backend"] = self.desktop_backend_combo.get_active_id() or "auto"
         dc_cfg["mcp_server_url"] = self.desktop_mcp_url_entry.get_text().strip()
         dc_cfg["use_atspi_invoke"] = self.desktop_atspi_invoke_switch.get_active()
+        dc_cfg["show_virtual_cursor"] = self.desktop_red_cursor_switch.get_active()
         dc_cfg["max_steps"] = int(self.vision_steps_scale.get_value())
 
         self.config.save(notify=True)

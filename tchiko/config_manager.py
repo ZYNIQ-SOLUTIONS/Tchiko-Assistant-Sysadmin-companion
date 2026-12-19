@@ -234,6 +234,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "incomplete_wait_ms": 1550,
         "stream_tts": True,
         "llm_acks": False,
+        "prefer_tchiko_response_tag": True,
     },
     "desktop_control": {
         "enabled": True,
@@ -243,6 +244,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "backend": "auto",
         "mcp_server_url": "",
         "use_atspi_invoke": False,
+        "show_virtual_cursor": False,
+        "virtual_cursor_color": "#ff2d3d",
     },
     "remote": {
         "cloudflare_tunnel": {

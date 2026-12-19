@@ -186,6 +186,7 @@ class TchikoApplication:
         from tchiko.remote.pair_window import TchikoPairWindow
         from tchiko.remote.service import RemoteControlService
         from tchiko.settings_window import TchikoSettingsWindow
+        from tchiko.virtual_cursor import VirtualRedCursor
         from tchiko.voice_engine import TchikoVoiceEngine
         from tchiko.watchdog import SystemWatchdog
 
@@ -243,6 +244,13 @@ class TchikoApplication:
             on_response_token=self._on_agent_response_token,
         )
         self._active_voice_stream = None
+        self._tchiko_response_spoken = False
+        self.virtual_cursor = VirtualRedCursor(
+            is_enabled=lambda: bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)),
+            color=str(self.config.data.get("desktop_control", {}).get("virtual_cursor_color") or "#ff2d3d"),
+        )
+        self.engine.desktop_agent.set_cursor_callback(self.virtual_cursor.handle_cursor_event)
+        self.engine.set_tchiko_response_callback(self._on_tchiko_response_ready)
         self.ghost_win = FloatingGhostWidget(
             config=self.config,
             on_toggle_chat=self.toggle_chat,
@@ -583,13 +591,17 @@ class TchikoApplication:
 
             # 3. Actionable task -> hand off ONCE as a clean combined prompt to Gemini / Antigravity SDK
             self.voice_engine.set_agent_busy(True)
+            self._tchiko_response_spoken = False
             ack_cancel = threading.Event()
             self._ack_cancel_event = ack_cancel
 
-            if speak_done and bool(voice_cfg.get("stream_tts", True)):
+            prefer_tag = bool(voice_cfg.get("prefer_tchiko_response_tag", True))
+            if speak_done and bool(voice_cfg.get("stream_tts", True)) and not prefer_tag:
                 self._active_voice_stream = self.voice_engine.start_stream_session(
                     on_first_spoken=ack_cancel.set,
                 )
+            else:
+                self._active_voice_stream = None
 
             self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
 
@@ -608,6 +620,26 @@ class TchikoApplication:
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
+    def _on_tchiko_response_ready(self, resp: object) -> None:
+        """Speak the brief, natural `<tchiko_response tone='...'>` summary immediately when it arrives."""
+        text = str(getattr(resp, "text", "") or "").strip()
+        tone = str(getattr(resp, "tone", "warm") or "warm").strip().lower()
+        if not text:
+            return
+        voice_cfg = self.config.data.get("voice", {})
+        if not self.voice_engine.is_active or not bool(voice_cfg.get("speak_completions", True)):
+            return
+        ack_ev = getattr(self, "_ack_cancel_event", None)
+        if ack_ev is not None:
+            ack_ev.set()
+        self._tchiko_response_spoken = True
+        if self._active_voice_stream is not None:
+            self._active_voice_stream.cancel()
+            self._active_voice_stream = None
+        if hasattr(self, "ghost_win"):
+            self.ghost_win.show_speech_bubble(text, is_markup=False, auto_hide_sec=10)
+        self.voice_engine.speak(text, blocking=False, interrupt=self.voice_engine.is_speaking, tone=tone)
+
     def _on_agent_response_token(self, _tid: int, token: str, from_voice: bool) -> None:
         """Stream LLM tokens directly into the active live PCM speech session with zero GTK delay."""
         stream = self._active_voice_stream
@@ -618,8 +650,9 @@ class TchikoApplication:
         stream.feed(token)
 
     def _on_agent_response_done(self, prompt: str, full_reply: str, from_voice: bool) -> None:
-        """Finish live speech stream or speak a concise completion summary when a voice task finishes."""
+        """Finish live speech stream or speak `<tchiko_response>` (fallback: concise summary)."""
         import threading
+        from tchiko.conversation import parse_tchiko_response_tag
 
         ack_ev = getattr(self, "_ack_cancel_event", None)
         if ack_ev is not None:
@@ -632,11 +665,22 @@ class TchikoApplication:
             if stream.finish():
                 return
 
+        if self._tchiko_response_spoken:
+            self._tchiko_response_spoken = False
+            return
+
         voice_cfg = self.config.data.get("voice", {})
         if not (from_voice or self.voice_engine.is_active):
             return
         if not bool(voice_cfg.get("speak_completions", True)):
             return
+
+        tagged = getattr(self.engine, "last_tchiko_response", None) or parse_tchiko_response_tag(full_reply)
+        if tagged is not None and getattr(tagged, "text", "").strip():
+            self._on_tchiko_response_ready(tagged)
+            self._tchiko_response_spoken = False
+            return
+
         if not full_reply.strip():
             return
 
@@ -648,6 +692,8 @@ class TchikoApplication:
         threading.Thread(target=_speak_done, daemon=True, name="tchiko-voice-done").start()
 
     def quit(self) -> None:
+        if hasattr(self, "virtual_cursor"):
+            self.virtual_cursor.destroy()
         if hasattr(self, "live_mode"):
             self.live_mode.stop()
         if hasattr(self, "engine") and hasattr(self.engine, "desktop_agent"):

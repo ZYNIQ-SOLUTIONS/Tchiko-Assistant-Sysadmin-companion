@@ -619,13 +619,22 @@ class DesktopInputController:
     - **MCP / `screenenv`**: Streamable HTTP MCP client (`tchiko.desktop_mcp.MCPDesktopClient`)
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_cursor_event: Optional[Callable[[str, float, float, str], None]] = None) -> None:
         self._uinput = _UInputDriver()
         self._mcp_client: Any = None
         self._screenenv: Any = None
         self.backend = "none"
         self._configured_mode = "auto"
         self._configured_mcp_url = ""
+        self.on_cursor_event = on_cursor_event
+
+    def _emit_cursor(self, event: str, nx: float, ny: float, detail: str = "") -> None:
+        cb = self.on_cursor_event
+        if cb is not None:
+            try:
+                cb(event, nx, ny, detail)
+            except Exception:
+                pass
 
     @property
     def is_remote_mcp(self) -> bool:
@@ -698,7 +707,10 @@ class DesktopInputController:
         if mode == "ydotool":
             if shutil.which("ydotool"):
                 self.backend = "ydotool"
-                return True, f"ydotool ({session})"
+                note = f"ydotool ({session})"
+                if not shutil.which("ydotoold"):
+                    note += " — ydotoold missing, may be slower"
+                return True, note
             return False, "ydotool is not installed (install with: sudo apt install ydotool)."
 
         if mode == "wtype":
@@ -789,6 +801,18 @@ class DesktopInputController:
         ny = max(0.0, min(1000.0, float(act.get("y", 500) or 500))) / 1000.0
         sw, sh = get_screen_size()
         px, py = int(nx * sw), int(ny * sh)
+
+        # Notify optional red second-cursor overlay before executing pointer action
+        if kind in ("move", "click", "double_click", "right_click"):
+            self._emit_cursor(kind, nx, ny, f"({px}, {py})")
+        elif kind == "drag":
+            nx2_ev = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
+            ny2_ev = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+            self._emit_cursor("drag", nx2_ev, ny2_ev, f"({int(nx2_ev*sw)}, {int(ny2_ev*sh)})")
+        elif kind == "scroll" and has_xy:
+            self._emit_cursor("scroll", nx, ny, "")
+        elif kind == "type" and has_xy:
+            self._emit_cursor("click", nx, ny, "focus")
 
         if self.backend == "uinput":
             if kind == "move":
@@ -1223,17 +1247,28 @@ Rules:
 class DesktopVisionAgent:
     """3-Tier AT-SPI-First + Live PipeWire Vision + Persistent uinput controller (`lfm3-vl:2b`)."""
 
-    def __init__(self, config: ConfigManager, toolkit: LinuxSystemToolkit) -> None:
+    def __init__(
+        self,
+        config: ConfigManager,
+        toolkit: LinuxSystemToolkit,
+        on_cursor_event: Optional[Callable[[str, float, float, str], None]] = None,
+    ) -> None:
         self.config = config
         self.toolkit = toolkit
         self.recorder = DesktopActionRecorder()
         self.ui_tree = DesktopUITree()
         self.screen_stream = LiveScreenStream(max_width=960, jpeg_quality=72)
-        self._controller = DesktopInputController()
+        self._controller = DesktopInputController(on_cursor_event=on_cursor_event)
         self._controller_ready = False
         self._cancel_event = threading.Event()
         self._active = False
         self._lock = threading.Lock()
+
+    def set_cursor_callback(
+        self, callback: Optional[Callable[[str, float, float, str], None]]
+    ) -> None:
+        """Register or clear the optional click-through red second-cursor callback."""
+        self._controller.on_cursor_event = callback
 
     @property
     def is_active(self) -> bool:
@@ -1350,7 +1385,7 @@ class DesktopVisionAgent:
             if remote_jpg:
                 return remote_jpg
         if self.screen_stream.is_running:
-            live = self.screen_stream.get_latest_jpeg(wait_sec=0.25)
+            live = self.screen_stream.get_latest_jpeg(wait_sec=0.25, max_age_sec=1.5)
             if live:
                 return live
         jpg = capture_silent_jpeg(max_width=max_width, quality=quality)
@@ -1404,9 +1439,15 @@ class DesktopVisionAgent:
         base_url = ollama_base_urls()[0].rstrip("/")
         hist_txt = "\n".join(history_lines[-5:]) if history_lines else "(none)"
         learned_ctx = self.recorder.format_learning_context(limit=6)
+        vision_hint = (
+            "Live video frame: ATTACHED — use it directly and return exact normalized (x, y) coordinates; do NOT set need_vision: true.\n"
+            if jpg_bytes
+            else "Live video frame: NOT attached — set need_vision: true if you cannot locate the target from AT-SPI.\n"
+        )
         user_msg = (
             f"Goal: {goal}\n"
             f"Step {step_idx}/{max_steps}\n"
+            f"{vision_hint}"
             f"AT-SPI UI Elements:\n{atspi_text}\n"
             + (f"{learned_ctx}\n" if learned_ctx else "")
             + f"Done so far:\n{hist_txt}\n"
@@ -1456,25 +1497,40 @@ class DesktopVisionAgent:
             "model": model,
             "stream": False,
             "keep_alive": "15m",
+            "think": False,
             "options": {"temperature": 0.0, "num_predict": 220},
             "messages": [
                 {"role": "system", "content": _VISION_SYSTEM_PROMPT},
                 msg_obj,
             ],
         }
-        req = urllib.request.Request(
-            f"{base_url}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
+            req = urllib.request.Request(
+                f"{base_url}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 raw = str((data.get("message") or {}).get("content") or "")
                 return parse_vision_action_json(raw)
         except Exception:
-            return None
+            # Some Ollama models (e.g. lfm3-vl) may reject `think: false`; retry once without it.
+            payload.pop("think", None)
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/api/chat",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    raw = str((data.get("message") or {}).get("content") or "")
+                    return parse_vision_action_json(raw)
+            except Exception:
+                return None
 
     def _resolve_target_action(self, act: Dict[str, Any]) -> Dict[str, Any]:
         """Resolve `target_id` from the AT-SPI2 UI tree to exact 0px-drift normalized coordinates."""
@@ -1703,6 +1759,7 @@ class DesktopVisionAgent:
         finally:
             with self._lock:
                 self._active = False
+            self._controller._emit_cursor("hide", 0.5, 0.5, "")
             if on_active_change:
                 try:
                     on_active_change(False, "")
