@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tchiko.config_manager import ConfigManager, supervised_permissions_template
+from tchiko.config_manager import supervised_permissions_template
 from tchiko.experiences import MATURITY_DRAFT, Experience, ExperienceRegistry
 
 

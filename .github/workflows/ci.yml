@@ -50,9 +50,12 @@ jobs:
       - name: Run ruff lint
         run: python3 -m ruff check main.py tchiko tests benchmarks
 
+      - name: Install Playwright (AC-010 RC shell smoke)
+        run: |
+          python3 -m pip install --user --break-system-packages "playwright>=1.49,<2"
+          python3 -m playwright install chromium
+
       - name: Release e2e verification (double pass)
-        env:
-          ALLOW_SKIP_PLAYWRIGHT: "1"
         run: bash scripts/e2e_verify.sh
 
   container:

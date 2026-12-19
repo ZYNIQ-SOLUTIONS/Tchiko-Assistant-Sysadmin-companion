@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.agent_loop import (

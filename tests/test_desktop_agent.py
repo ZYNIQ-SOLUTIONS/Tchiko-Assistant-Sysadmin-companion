@@ -217,7 +217,7 @@ class TestDesktopVisionAgent(unittest.TestCase):
         # Typing into terminal was completely blocked AND a lesson was automatically learned!
         self.assertEqual(fake_ctrl.execute_action.call_count, 0)
         lessons = agent.recorder.list_lessons()
-        self.assertTrue(any("Terminal" in l for l in lessons))
+        self.assertTrue(any("Terminal" in lesson for lesson in lessons))
 
     def test_session_aware_backend_priority_wayland_vs_x11(self) -> None:
         # Wayland should prefer ydotool -> wtype -> xdotool when /dev/uinput is unavailable

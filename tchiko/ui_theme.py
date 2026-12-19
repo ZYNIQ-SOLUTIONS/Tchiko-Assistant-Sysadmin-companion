@@ -865,10 +865,8 @@ class RingGauge(Gtk.Image):
         self.set_fraction(0.0)
 
     def set_fraction(self, fraction: float) -> None:
-        import io
 
         import cairo
-        from gi.repository import GdkPixbuf
 
         shown = max(0.0, min(1.0, fraction))
         px = self._size * max(1, self.get_scale_factor())

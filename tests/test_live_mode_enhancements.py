@@ -5,7 +5,6 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.config_manager import ConfigManager

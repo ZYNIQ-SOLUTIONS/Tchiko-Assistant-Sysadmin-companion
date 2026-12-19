@@ -33,7 +33,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1246,7 +1246,6 @@ class AdaptiveBrain:
         with self._lock:
             items = [it for it in self._items.values() if it.enabled]
             src = dict(self._stats.get("sources") or {})
-            up = dict(self._user_profile)
             sp = dict(self._system_profile)
 
         by_cat = Counter(it.category for it in items)

@@ -8,7 +8,6 @@ preferences stay in sync across all windows.
 from __future__ import annotations
 
 import copy
-import getpass
 import json
 import logging
 import os

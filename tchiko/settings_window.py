@@ -811,7 +811,7 @@ class TchikoSettingsWindow(Gtk.Window):
             if saved_tok:
                 self.cf_hero_title.set_text("Cloudflare Tunnel token configured")
                 self.cf_hero_desc.set_text(
-                    f"Tchiko RC will automatically use your Cloudflare Tunnel"
+                    "Tchiko RC will automatically use your Cloudflare Tunnel"
                     + (f" ({saved_pub})." if saved_pub else ". Set a Public URL below for custom-domain QR codes.")
                 )
             else:

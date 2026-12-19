@@ -15,7 +15,6 @@ Top-level **Brain** section unifying Tchiko's self-learning intelligence:
 from __future__ import annotations
 
 from datetime import datetime
-import html
 import math
 import threading
 from typing import Any, Callable, Dict, List, Optional

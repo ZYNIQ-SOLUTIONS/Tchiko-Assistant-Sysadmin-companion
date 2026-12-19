@@ -9,7 +9,7 @@
       "maturity": "HARDENED",
       "risk_tier": "MUTATING_LOCAL",
       "version": 1,
-      "enabled": true,
+      "enabled": false,
       "runs": 6,
       "success_rate": 1.0
     },

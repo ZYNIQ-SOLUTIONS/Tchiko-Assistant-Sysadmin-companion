@@ -1,8 +1,8 @@
-Last Updated: 2026-12-19 16:59:47 +04
+Last Updated: 2026-12-19 17:58:36 +04
 
 # Release To-Do
 
-**Current Phase:** VERIFICATION
+**Current Phase:** SIGNOFF
 
 ## Open / To Do
 
@@ -37,3 +37,4 @@ Last Updated: 2026-12-19 16:59:47 +04
 
 | Round | Architect | Product Owner | Notes |
 |---|---|---|---|
+| 1 | REQUEST_CHANGES | REQUEST_CHANGES | rejected @ 2026-12-19 17:51:35 +04 |

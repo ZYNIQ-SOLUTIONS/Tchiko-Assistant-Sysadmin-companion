@@ -14,12 +14,12 @@ Renders the **BoopFace** floating companion avatar with:
 
 from __future__ import annotations
 
-import io
 import math
 from typing import Any, Dict, List, Tuple
 
 import cairo
 
+from .mood_names import EMOTION_LIST as _EMOTION_LIST
 
 THEMES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
     "phantom_cyan": {
@@ -80,17 +80,7 @@ THEMES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
     },
 }
 
-EMOTION_LIST: List[str] = [
-    "idle",
-    "happy",       # Smiling crescent eyes + rosy blush + bouncy hop
-    "roar",        # Wide surprised eyes + shockwave puff
-    "wing_slash",  # Playful tumble spin
-    "excited",     # Wide bright starry eyes + energetic bounce
-    "thinking",    # Curious narrowed inspect eyes + head tilt + scanner
-    "executing",   # Alternating wave eyes + sleek orbital progress arc
-    "sleepy",      # Soft sleep slits + floating Zs
-    "dizzy",       # Wobbly spin eyes
-]
+EMOTION_LIST: List[str] = _EMOTION_LIST
 
 EMOTION_COLORS: Dict[str, Tuple[float, float, float]] = {
     "idle": (0.90, 0.28, 0.30),
@@ -293,7 +283,6 @@ class SvgGhostRenderer:
 
         gi.require_version("Gdk", "3.0")
         gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import Gdk, GdkPixbuf
 
         w = max(64, int(width))
         h = max(64, int(height))

@@ -3531,7 +3531,7 @@ class TchikoAgentEngine:
             if sub in ("sync", "update", "consolidate", "refresh"):
                 on_thought("Consolidating chats, commands, memory, skills, experiences, and system signals...")
                 on_state_change("executing")
-                on_tool_call("brain_consolidate", f"{{'reason': 'user_order'}}")
+                on_tool_call("brain_consolidate", "{'reason': 'user_order'}")
                 res = await asyncio.to_thread(self.brain.consolidate, "user_order")
                 out = (
                     f"### 🧠 Brain Updated\n"

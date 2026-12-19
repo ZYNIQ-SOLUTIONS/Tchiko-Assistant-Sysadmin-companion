@@ -104,8 +104,12 @@ run_rc_health_smoke() {
 run_rc_node_e2e() {
   echo "== RC E2EE Node channel E2E =="
   if ! command -v node >/dev/null 2>&1; then
-    echo "WARN: node not on PATH — skipping tests.test_remote_e2e"
-    return
+    if [[ "${ALLOW_SKIP_NODE_E2E:-}" == "1" ]]; then
+      echo "WARN: node not on PATH — skipping tests.test_remote_e2e (ALLOW_SKIP_NODE_E2E=1)"
+      return
+    fi
+    echo "ERROR: node required for RC E2EE channel E2E — install Node or set ALLOW_SKIP_NODE_E2E=1"
+    exit 1
   fi
   python3 -m unittest tests.test_remote_e2e -v
 }
