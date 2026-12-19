@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import struct
 import tempfile
 import threading
@@ -702,7 +703,11 @@ class TestLiveReviewFixes(unittest.TestCase):
         )
         launched: list[list[str]] = []
         runtime.early._launcher = launched.append
+        self.addCleanup(runtime.stop)
         with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+            self.assertFalse(launched)
+            runtime.start()
             cfg.data["permissions"]["capabilities"]["desktop_automation"] = False
             cfg.data["permissions"]["approve_all_system_permissions"] = False
             self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
@@ -755,6 +760,225 @@ class TestLiveReviewFixes(unittest.TestCase):
         self.assertIn("[REDACTED]", row["voice_intent"])
         dumped = json.dumps(row["action_sequence"])
         self.assertNotIn("hunter2secret", dumped)
+
+    def test_early_start_does_not_launch_after_stop_even_if_kill_reset(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        entered = threading.Event()
+        release = threading.Event()
+        original_allowed = runtime._desktop_automation_allowed
+
+        def _slow_allowed() -> bool:
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+            return original_allowed()
+
+        runtime._desktop_automation_allowed = _slow_allowed  # type: ignore[method-assign]
+        result: list[Any] = []
+
+        def _partial() -> None:
+            with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+                result.append(runtime.on_partial_transcript("Open Firefox"))
+
+        worker = threading.Thread(target=_partial)
+        worker.start()
+        self.assertTrue(entered.wait(2.0))
+        runtime.stop()
+        release.set()
+        worker.join(2.0)
+        self.assertEqual(result, [None])
+        self.assertFalse(launched)
+        runtime.kill.reset()
+        with patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"):
+            self.assertIsNone(runtime.on_partial_transcript("Open Firefox"))
+        self.assertFalse(launched)
+
+    def test_record_outcome_verifies_original_intent_then_redacts_storage(self) -> None:
+        from tchiko.live_telemetry import OutcomeTimer
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        seen: list[str] = []
+
+        def _verify(**kwargs: Any) -> Dict[str, Any]:
+            seen.append(str(kwargs.get("goal") or ""))
+            return {
+                "success": True,
+                "verification_signal": "process_found",
+                "failure_reason": None,
+                "vlm_raw": None,
+            }
+
+        secret_goal = "paste api_key=supersecretvalue now"
+        with patch("tchiko.live_upgrade.verify_outcome", side_effect=_verify):
+            runtime.record_outcome(
+                voice_intent=secret_goal,
+                app_context="ubuntu_desktop",
+                strategy="cli_shortcut",
+                action_sequence=[{"action": "type"}],
+                timer=OutcomeTimer(),
+                process_found=True,
+            )
+        self.assertEqual(seen, [secret_goal])
+        row = runtime.telemetry.recent(limit=1)[0]
+        self.assertNotIn("supersecretvalue", row["voice_intent"])
+        self.assertIn("[REDACTED]", row["voice_intent"])
+
+    def test_correction_stops_control_when_telemetry_is_off(self) -> None:
+        from tchiko.live_telemetry import OutcomeTimer
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        cfg.data.setdefault("live_mode", {})["telemetry"] = False
+        rec_id = runtime.record_outcome(
+            voice_intent="open firefox",
+            app_context="ubuntu_desktop",
+            strategy="cli_shortcut",
+            action_sequence=[{"action": "launch"}],
+            timer=OutcomeTimer(),
+            process_found=True,
+        )
+        self.assertEqual(rec_id, "")
+        self.assertEqual(runtime.telemetry.recent(limit=5), [])
+        hit = runtime.observe_correction("no, undo")
+        self.assertIsNotNone(hit)
+        self.assertIsNone(runtime.observe_correction("no, undo"))
+
+    def test_telemetry_opt_out_during_verification_skips_write(self) -> None:
+        from tchiko.live_telemetry import OutcomeTimer
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+
+        def _verify(**_kwargs: Any) -> Dict[str, Any]:
+            cfg.data.setdefault("live_mode", {})["telemetry"] = False
+            return {
+                "success": True,
+                "verification_signal": "process_found",
+                "failure_reason": None,
+                "vlm_raw": None,
+            }
+
+        with patch("tchiko.live_upgrade.verify_outcome", side_effect=_verify):
+            rec_id = runtime.record_outcome(
+                voice_intent="open firefox",
+                app_context="ubuntu_desktop",
+                strategy="cli_shortcut",
+                action_sequence=[{"action": "launch"}],
+                timer=OutcomeTimer(),
+                process_found=True,
+            )
+        self.assertEqual(rec_id, "")
+        self.assertEqual(runtime.telemetry.recent(limit=5), [])
+
+    def test_jwt_and_supplied_normalized_intent_are_redacted(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = LiveTelemetryStore(Path(tmp.name) / "tel.sqlite")
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        rec_id = store.record(
+            {
+                "voice_intent": f"use {jwt}",
+                "normalized_intent": jwt,
+                "success": True,
+                "verification_signal": "process_found",
+            }
+        )
+        self.assertTrue(rec_id)
+        row = store.recent(limit=1)[0]
+        self.assertNotIn(jwt, row["voice_intent"])
+        self.assertNotIn(jwt, row["normalized_intent"])
+        dest = Path(tmp.name) / "jwt.jsonl"
+        store.export_jsonl(dest, only_success=True)
+        exported = dest.read_text(encoding="utf-8")
+        self.assertNotIn(jwt, exported)
+
+    def test_legacy_unredacted_rows_are_redacted_on_read(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = LiveTelemetryStore(Path(tmp.name) / "tel.sqlite")
+        mem = SemanticMemory(Path(tmp.name) / "mem.sqlite")
+        secret = "api_key=legacysecretvalue"
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        with sqlite3.connect(str(store.path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO live_outcomes (
+                    id, timestamp, voice_intent, normalized_intent, app_context, strategy,
+                    action_sequence, success, verification_signal, latency_ms, failure_reason,
+                    user_correction
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "legacy-1",
+                    "2026-01-01T00:00:00Z",
+                    f"paste {secret} {jwt}",
+                    jwt,
+                    "ubuntu_desktop",
+                    "cli_shortcut",
+                    json.dumps([{"action": "type", "text": secret}]),
+                    1,
+                    "process_found",
+                    10,
+                    secret,
+                    0,
+                ),
+            )
+        row = store.recent(limit=1)[0]
+        dumped = json.dumps(row)
+        self.assertNotIn("legacysecretvalue", dumped)
+        self.assertNotIn(jwt, dumped)
+        dest = Path(tmp.name) / "legacy.jsonl"
+        store.export_jsonl(dest, only_success=True)
+        exported = dest.read_text(encoding="utf-8")
+        self.assertNotIn("legacysecretvalue", exported)
+        self.assertNotIn(jwt, exported)
+
+        with sqlite3.connect(str(mem.path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO memories (id, app_context, intent, success, document, embedding)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("legacy-mem", "ubuntu_desktop", f"paste {secret}", 1, f"typed {secret} {jwt}", "[]"),
+            )
+        hits = mem.retrieve("paste api_key", "ubuntu_desktop")
+        memory_dump = json.dumps(hits)
+        self.assertNotIn("legacysecretvalue", memory_dump)
+        self.assertNotIn(jwt, memory_dump)
 
 
 if __name__ == "__main__":

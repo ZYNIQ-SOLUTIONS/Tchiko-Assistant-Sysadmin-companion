@@ -278,6 +278,14 @@ class LiveModeController:
             self._voice_state = "off"
             self._voice_detail = "Live Mode off"
 
+        # Trip the kill switch before config I/O so a partial that already
+        # passed the _active check cannot launch after stop begins.
+        if self.upgrade is not None:
+            try:
+                self.upgrade.kill.trip("live-mode-stop")
+            except Exception:
+                _log.warning("live upgrade kill-switch trip failed", exc_info=True)
+
         lm_cfg = self.config.data.setdefault("live_mode", {})
         if bool(lm_cfg.get("enabled", False)):
             lm_cfg["enabled"] = False
@@ -288,7 +296,6 @@ class LiveModeController:
 
         if self.upgrade is not None:
             try:
-                self.upgrade.kill.trip("live-mode-stop")
                 self.upgrade.stop()
             except Exception:
                 _log.warning("live upgrade stop failed", exc_info=True)

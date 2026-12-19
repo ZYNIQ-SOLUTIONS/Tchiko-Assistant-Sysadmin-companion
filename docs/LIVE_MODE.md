@@ -54,10 +54,11 @@ needs a separate license from Liquid AI. Check the model card `LICENSE` before
 serving the drafter.
 
 Live-mode outcome telemetry is stored in `config/live_telemetry.sqlite`. Set
-`live_mode.telemetry` to `false` to stop recording. Stored voice intents and
-action text go through the existing secret redaction. Screenshots are used for
-verification in memory and are not written into the telemetry table. The table
-has no automatic retention window.
+`live_mode.telemetry` to `false` to stop recording. Verification still sees the
+original voice intent. Stored and later-read intents, action text, and semantic
+memory go through secret redaction, including standalone JWTs. Screenshots are
+used for verification in memory and are not written into the telemetry table.
+The table has no automatic retention window.
 
 Ollama `lfm3-audio:2b` remains selectable as **Legacy Ollama** in Settings.
 

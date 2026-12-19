@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -68,10 +69,18 @@ class LiveUpgradeRuntime:
     def stop(self) -> None:
         with self._lock:
             self._started = False
+            self.early.reset()
         self.ring.stop()
         self.reflect.stop()
-        self.early.reset()
         self.confirm = VerbalConfirmGate()
+
+    def _live_cfg(self) -> Dict[str, Any]:
+        """Return the current `live_mode` settings mapping."""
+        return (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
+
+    def _telemetry_enabled(self) -> bool:
+        """Return True when live-mode outcome telemetry is enabled."""
+        return bool(self._live_cfg().get("telemetry", True))
 
     def _desktop_automation_allowed(self) -> bool:
         checker = getattr(self.config, "can_execute_capability", None)
@@ -84,15 +93,21 @@ class LiveUpgradeRuntime:
             return False
 
     def on_partial_transcript(self, text: str) -> Optional[Dict[str, str]]:
-        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
+        live_cfg = self._live_cfg()
         if not bool(live_cfg.get("early_start", True)):
             return None
-        if self.kill.tripped:
+        if not self._started or self.kill.tripped:
             return None
         if not self._desktop_automation_allowed():
             return None
         self.reflect.touch()
-        return self.early.consider(text)
+        # Recheck under the same lock stop() uses so a launch cannot land after stop returns.
+        with self._lock:
+            if not self._started or self.kill.tripped:
+                return None
+            if not bool(self._live_cfg().get("early_start", True)):
+                return None
+            return self.early.consider(text)
 
     def on_final_turn(self) -> None:
         self.early.reset()
@@ -115,11 +130,8 @@ class LiveUpgradeRuntime:
         return guard_action(intent, confirmed=confirmed, kill=self.kill)
 
     def observe_correction(self, utterance: str) -> Optional[str]:
-        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
-        if not bool(live_cfg.get("telemetry", True)):
-            return None
         rec_id = self.corrections.observe_utterance(utterance)
-        if rec_id:
+        if rec_id and self._telemetry_enabled():
             self.telemetry.mark_user_correction(rec_id)
         return rec_id
 
@@ -137,10 +149,13 @@ class LiveUpgradeRuntime:
         process_found: bool = False,
         latency_ms: Optional[int] = None,
     ) -> str:
-        live_cfg = (getattr(self.config, "data", {}) or {}).get("live_mode") or {}
-        if not bool(live_cfg.get("telemetry", True)):
+        raw_intent = voice_intent or ""
+        if not self._telemetry_enabled():
+            rec_id = str(uuid.uuid4())
+            self.corrections.remember(rec_id)
+            self.reflect.touch()
             return ""
-        voice_intent = redact_secrets(voice_intent or "")
+        stored_intent = redact_secrets(raw_intent)
         if before is None:
             before = self.ring.latest()
         if after is None:
@@ -148,17 +163,22 @@ class LiveUpgradeRuntime:
         if jpeg_after is None and after is not None:
             jpeg_after = getattr(after, "jpeg", None)
         verdict = verify_outcome(
-            goal=voice_intent,
+            goal=raw_intent,
             before=before,
             after=after,
             jpeg_after=jpeg_after,
             config_data=getattr(self.config, "data", None),
             process_found=process_found,
         )
+        if not self._telemetry_enabled():
+            rec_id = str(uuid.uuid4())
+            self.corrections.remember(rec_id)
+            self.reflect.touch()
+            return ""
         rec_id = self.telemetry.record(
             {
-                "voice_intent": voice_intent,
-                "normalized_intent": normalize_intent(voice_intent),
+                "voice_intent": stored_intent,
+                "normalized_intent": normalize_intent(stored_intent),
                 "app_context": app_context,
                 "strategy": strategy,
                 "action_sequence": action_sequence,
@@ -171,7 +191,7 @@ class LiveUpgradeRuntime:
         )
         self.memory.add(
             rec_id,
-            intent=voice_intent,
+            intent=stored_intent,
             app_context=app_context,
             success=bool(verdict["success"]),
             document=f"{strategy} {action_sequence} {verdict['verification_signal']}",
