@@ -40,7 +40,7 @@ from ..config_manager import (
 )
 from ..desktop_agent import DESKTOP_BACKENDS, VISION_MODELS, get_screen_size
 from ..live_mode import LiveModeController
-from ..svg_ghost_renderer import EMOTION_LIST
+from ..mood_names import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
 from ..voice_engine import (
     VOICE_CHOICES,

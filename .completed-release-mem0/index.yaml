@@ -117,6 +117,11 @@ docs:
     summary: scripts/e2e_verify.sh two consecutive passes; AC-009.
     covers: [scripts/e2e_verify.sh, Makefile, .github/workflows/ci.yml]
     last_updated: "2026-12-18 15:00:00 +04"
+  - file: slices/S901-gate-remediation.md
+    title: "S901: Gate round-1 remediation"
+    summary: Close PO/Architect round-1 blockers — Docker cairo-free RC (AC-011), Playwright pair+chat (AC-010), fail-closed e2e_verify (AC-009), VERIFIED-only catalog (AC-012).
+    covers: [tchiko/remote/service.py, Dockerfile, tests/test_rc_playwright_smoke.py, scripts/e2e_verify.sh, experiences/index.json]
+    last_updated: "2026-12-19 18:36:00 +04"
   - file: to_do.md
     title: Release task board
     summary: Open/in-progress/blocked/done items and gate log. Line 1 is Last Updated.

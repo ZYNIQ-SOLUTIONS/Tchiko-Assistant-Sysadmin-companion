@@ -2,12 +2,12 @@
   "app_name": "Tchiko Assistant",
   "version": "2.0.0",
   "permissions": {
-    "approve_all_system_permissions": false,
-    "tool_execution_policy": "request-review",
-    "terminal_sandbox": true,
-    "non_workspace_file_access": "ask",
-    "internet_access_policy": "ask",
-    "artifact_review_mode": "request-review",
+    "approve_all_system_permissions": true,
+    "tool_execution_policy": "always-proceed",
+    "terminal_sandbox": false,
+    "non_workspace_file_access": "allow",
+    "internet_access_policy": "allow",
+    "artifact_review_mode": "always-proceed",
     "capabilities": {
       "bash_execution": true,
       "filesystem_read_write": true,
@@ -20,7 +20,7 @@
     "command_denylist": []
   },
   "agent": {
-    "model": "gemini-2.5-pro",
+    "model": "gemini-2.5-flash",
     "workspace_dir": "~",
     "system_instructions": "You are Tchiko, a friendly, powerful floating ghost AI assistant living on the user's Ubuntu Linux desktop. Powered by the Google Antigravity SDK, you can inspect and control the Linux system, run shell commands, manage files, launch applications, and assist with coding and daily tasks whenever permissions are enabled in the Tchiko Settings window.",
     "use_antigravity_sdk": true,
@@ -31,18 +31,18 @@
     "vllm_model": ""
   },
   "ghost_widget": {
-    "size": 140,
-    "opacity": 0.96,
+    "size": 90,
+    "opacity": 1.0,
     "always_on_top": true,
     "stick_all_workspaces": true,
-    "theme": "phantom_cyan",
-    "animation_speed": 1.0,
+    "theme": "emerald_matrix",
+    "animation_speed": 0.4,
     "show_speech_bubble": true,
     "show_permission_badge": true,
     "auto_hide_edge": true,
-    "auto_hide_delay": 15,
-    "position_x": 1120,
-    "position_y": 140
+    "auto_hide_delay": 115,
+    "position_x": 1664,
+    "position_y": 617
   },
   "ui": {
     "theme_mode": "dark",
@@ -111,15 +111,15 @@
     "backend": "auto",
     "mcp_server_url": "",
     "use_atspi_invoke": false,
-    "show_virtual_cursor": false,
+    "show_virtual_cursor": true,
     "virtual_cursor_color": "#ff2d3d"
   },
   "remote": {
     "cloudflare_tunnel": {
-      "enabled": false,
-      "mode": "quick",
-      "tunnel_token": "",
-      "public_url": "",
+      "enabled": true,
+      "mode": "named",
+      "tunnel_token": "eyJhIjoiN2ZiMmNhOWRkMDIwMzA4YTBjYTM1Yzg1N2ZlYzI3YTciLCJ0IjoiMTg4NDE3MTAtOTAyNC00OTQyLTgyMDAtZTE4ODJiYTExMDEwIiwicyI6Ik56RXlObUkzTnpRdE56aGpNeTAwWWpjd0xUZ3laREF0TVdReE9ESXdOVEZqTW1FeCJ9",
+      "public_url": "https://tchiko-rc.zyniq.cloud",
       "protocol": "auto"
     }
   }
