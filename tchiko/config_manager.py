@@ -8,7 +8,6 @@ preferences stay in sync across all windows.
 from __future__ import annotations
 
 import copy
-import getpass
 import json
 import logging
 import os
@@ -215,13 +214,24 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "live_mode": {
         "enabled": False,
+        "early_start": True,
+        "vision_fps": 4,
+        "telemetry": True,
     },
     "voice": {
         "enabled": False,
         "backend": "auto",
-        "model": "lfm3-audio:2b",
-        "vllm_stt_model": "",
-        "vllm_tts_base_url": "",
+        "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+        "stt_model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+        "stt_runtime": "transcriptions",
+        "stt_base_url": "http://127.0.0.1:8002",
+        "vllm_stt_model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+        "tts_model": "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+        "ack_tts_model": "hexgrad/Kokoro-82M",
+        "tts_base_url": "http://127.0.0.1:8003",
+        "clone_sample_wav": "config/voice_sample.wav",
+        "vllm_tts_base_url": "http://127.0.0.1:8003",
+        "vad": "silero",
         "voice": "female-american-english",
         "wake_word_only": False,
         "barge_in": True,
@@ -238,8 +248,15 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "desktop_control": {
         "enabled": True,
-        "vision_model": "lfm3-vl:2b",
-        "vllm_vision_model": "",
+        "vision_model": "LiquidAI/LFM2.5-VL-3B",
+        "vlm_drafter": "LFM2.5-VL-DSpark",
+        "vlm_fallback": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "verifier_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+        "vlm_base_url": "http://127.0.0.1:8004",
+        "use_single_model": False,
+        "single_model": "LiquidAI/LFM3-Omni-2B",
+        "use_playwright": False,
+        "vllm_vision_model": "LiquidAI/LFM2.5-VL-3B",
         "max_steps": 10,
         "backend": "auto",
         "mcp_server_url": "",
@@ -301,7 +318,7 @@ class ConfigManager:
             self.data["version"] = CURRENT_CONFIG_VERSION
             changed = True
         # Ensure newly added nested keys exist
-        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "voice", "desktop_control", "remote"):
+        for section in ("permissions", "agent", "ghost_widget", "ui", "learning", "live_mode", "voice", "desktop_control", "remote"):
             if not isinstance(self.data.get(section), dict):
                 self.data[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
                 changed = True
@@ -309,6 +326,20 @@ class ConfigManager:
         if isinstance(remote, dict) and not isinstance(remote.get("cloudflare_tunnel"), dict):
             remote["cloudflare_tunnel"] = copy.deepcopy(DEFAULT_SETTINGS["remote"]["cloudflare_tunnel"])
             changed = True
+        voice = self.data.get("voice")
+        if isinstance(voice, dict):
+            backend = str(voice.get("backend") or "auto").strip().lower()
+            model = str(voice.get("model") or "").strip()
+            if backend != "ollama" and model in ("lfm3-audio:2b", "lfm3-omni:2b", ""):
+                voice["model"] = DEFAULT_SETTINGS["voice"]["model"]
+                voice.setdefault("stt_model", DEFAULT_SETTINGS["voice"]["stt_model"])
+                changed = True
+        desktop = self.data.get("desktop_control")
+        if isinstance(desktop, dict):
+            vmodel = str(desktop.get("vision_model") or "").strip()
+            if vmodel in ("lfm3-vl:2b", "lfm3-omni:2b", ""):
+                desktop["vision_model"] = DEFAULT_SETTINGS["desktop_control"]["vision_model"]
+                changed = True
         return changed
 
     def validate_config(self) -> List[str]:

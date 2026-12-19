@@ -14,7 +14,6 @@ Renders the **BoopFace** floating companion avatar with:
 
 from __future__ import annotations
 
-import io
 import math
 from typing import Any, Dict, List, Tuple
 
@@ -293,7 +292,6 @@ class SvgGhostRenderer:
 
         gi.require_version("Gdk", "3.0")
         gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import Gdk, GdkPixbuf
 
         w = max(64, int(width))
         h = max(64, int(height))

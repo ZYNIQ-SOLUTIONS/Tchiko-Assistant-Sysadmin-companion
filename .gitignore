@@ -31,6 +31,13 @@ config/audit_log.jsonl
 config/chat_sessions.db
 config/desktop_macros.json
 config/screencast_token.txt
+config/live_telemetry.sqlite
+config/live_semantic.sqlite
+config/chroma_live/
+config/live_lora_export.jsonl
+config/live_reflection_rules.json
+config/voice_sample.wav
+models/
 config/rc_pair.json
 config/snapshots/
 config/tchiko_sigil.svg

@@ -235,9 +235,12 @@ class VirtualRedCursor:
     def handle_cursor_event(self, event: str, nx: float = 0.5, ny: float = 0.5, detail: str = "") -> None:
         """Thread-safe entry point invoked by ``DesktopVisionAgent`` during Live Mode cursor actions.
 
-        Events: ``"show"`` | ``"hide"`` | ``"move"`` | ``"click"`` | ``"right_click"`` | ``"double_click"`` | ``"drag"`` | ``"scroll"``
+        Events: ``"show"`` | ``"hide"`` | ``"move"`` | ``"click"`` | ``"right_click"`` | ``"double_click"`` | ``"drag"`` | ``"scroll"`` | ``"reticle"``
         """
         ev = (event or "").strip().lower()
+        if ev == "reticle":
+            self._schedule(self._flash_reticle_on_main, max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny))))
+            return
         if ev == "hide" or not self._is_enabled():
             self._schedule(self._hide_on_main)
             return
@@ -277,6 +280,24 @@ class VirtualRedCursor:
         if ev in ("click", "double_click", "right_click"):
             self._animate_move(nx, ny, duration=0.11)
             self._start_ripple("right" if ev == "right_click" else "left")
+
+    def _flash_reticle_on_main(self, nx: float, ny: float) -> None:
+        """Flash a target reticle even when the red companion cursor is disabled."""
+        if not self._ensure_gtk_window():
+            return
+        self._move_window_to_norm(nx, ny)
+        if self._win is not None:
+            self._win.show_all()
+            self._visible = True
+        self._start_ripple("left")
+        GLib = self._GLib
+
+        def _hide_later() -> bool:
+            if not self._is_enabled():
+                self._hide_on_main()
+            return False
+
+        GLib.timeout_add(420, _hide_later)
 
     def _animate_move(self, tx: float, ty: float, duration: float = 0.14) -> None:
         GLib = self._GLib

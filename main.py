@@ -250,6 +250,13 @@ class TchikoApplication:
             color=str(self.config.data.get("desktop_control", {}).get("virtual_cursor_color") or "#ff2d3d"),
         )
         self.engine.desktop_agent.set_cursor_callback(self.virtual_cursor.handle_cursor_event)
+        if getattr(self.live_mode, "upgrade", None) is not None:
+            def _reticle(_label: str) -> None:
+                self.virtual_cursor.handle_cursor_event("reticle", 0.5, 0.5, _label)
+
+            self.live_mode.upgrade._on_reticle = _reticle
+            self.live_mode.upgrade.early._on_reticle = _reticle
+            self.engine.desktop_agent.live_upgrade = self.live_mode.upgrade
         self.engine.set_tchiko_response_callback(self._on_tchiko_response_ready)
         self.ghost_win = FloatingGhostWidget(
             config=self.config,
@@ -544,6 +551,32 @@ class TchikoApplication:
             self.voice_engine.speak(last or "I haven't said anything yet.", blocking=False, interrupt=True)
             return
 
+        upgrade = getattr(self.live_mode, "upgrade", None)
+        if upgrade is not None:
+            corrected = upgrade.observe_correction(transcript)
+            if corrected:
+                self.engine.stop_desktop_control()
+                self.voice_engine.speak("Okay, I'll undo that.", blocking=False, interrupt=True)
+                return
+            resolved = upgrade.confirm.resolve(transcript)
+            if resolved == "deny":
+                self.voice_engine.speak("Cancelled.", blocking=False, interrupt=True)
+                return
+            if resolved == "confirm":
+                pending = upgrade.confirm.take_confirmed()
+                if pending:
+                    self.engine.desktop_agent.confirm_destructive()
+                    transcript = pending
+            gate = upgrade.check_guard(transcript)
+            if gate == "confirm":
+                prompt = upgrade.confirm.request(transcript)
+                self.voice_engine.speak(prompt, blocking=False, interrupt=True)
+                return
+            if gate == "abort":
+                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+                return
+            upgrade.on_final_turn()
+
         # Stop any previous speech/stream
         if self._active_voice_stream is not None:
             self._active_voice_stream.cancel()
@@ -612,7 +645,7 @@ class TchikoApplication:
                 )
                 # Wait briefly so ultra-fast (<180ms) commands or immediate streamed tokens skip redundant acks
                 if not ack_cancel.wait(timeout=0.18):
-                    self.voice_engine.speak(ack, blocking=False)
+                    self.voice_engine.speak_ack(ack)
             else:
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0

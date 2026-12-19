@@ -45,18 +45,12 @@ from .config_manager import (
 )
 from .screen_stream import LiveScreenStream
 from .system_tools import LinuxSystemToolkit, ToolResult
+from .live_models import VISION_MODELS as LIVE_VISION_MODELS
 from .ui_grounding import DesktopUITree
 
 MACROS_PATH = PROJECT_ROOT / "config" / "desktop_macros.json"
 
-VISION_MODELS = (
-    "lfm3-vl:2b",
-    "lfm3-omni:2b",
-    "gemma4:e4b",
-    "qwen3.8:27b-mtp-q4_K_M",
-    "gemma4:26b",
-    "llama3.2-vision:11b",
-)
+VISION_MODELS = LIVE_VISION_MODELS
 
 DESKTOP_BACKENDS: Tuple[Tuple[str, str], ...] = (
     ("auto", "Auto (Wayland: uinput/ydotool/wtype · X11: uinput/xdotool)"),
@@ -64,6 +58,7 @@ DESKTOP_BACKENDS: Tuple[Tuple[str, str], ...] = (
     ("ydotool", "ydotool (Wayland native)"),
     ("wtype", "wtype (Wayland keyboard)"),
     ("xdotool", "xdotool (X11 / XWayland)"),
+    ("pyautogui", "pyautogui (cross-session fallback, FAILSAFE on)"),
     ("mcp", "MCP Streamable HTTP (Direct Host / Remote)"),
     ("screenenv", "Hugging Face screenenv (Isolated Docker Ubuntu)"),
 )
@@ -719,6 +714,16 @@ class DesktopInputController:
                 return True, "wtype (Wayland keyboard)"
             return False, "wtype is not installed (install with: sudo apt install wtype)."
 
+        if mode == "pyautogui":
+            try:
+                import pyautogui  # type: ignore[import-not-found]
+
+                pyautogui.FAILSAFE = True
+                self.backend = "pyautogui"
+                return True, "pyautogui (FAILSAFE enabled)"
+            except Exception:
+                return False, "pyautogui is not installed."
+
         if mode == "xdotool":
             if shutil.which("xdotool"):
                 self.backend = "xdotool"
@@ -752,6 +757,14 @@ class DesktopInputController:
         if shutil.which("ydotool"):
             self.backend = "ydotool"
             return True, "ydotool"
+        try:
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.FAILSAFE = True
+            self.backend = "pyautogui"
+            return True, "pyautogui (FAILSAFE enabled)"
+        except Exception:
+            pass
         return False, "No input driver available (add user to 'input' group for /dev/uinput or install xdotool/ydotool)."
 
     def close(self) -> None:
@@ -796,9 +809,23 @@ class DesktopInputController:
             return self._mcp_client.execute_action(act)
 
         kind = str(act.get("action") or "").strip().lower()
+        if kind == "left_click":
+            kind = "click"
+            act = dict(act)
+            act["action"] = "click"
+        if act.get("coordinate") is not None and (act.get("x") is None or act.get("y") is None):
+            coord = act.get("coordinate")
+            if isinstance(coord, (list, tuple)) and len(coord) >= 2:
+                act = dict(act)
+                act["x"], act["y"] = coord[0], coord[1]
         has_xy = act.get("x") is not None and act.get("y") is not None
-        nx = max(0.0, min(1000.0, float(act.get("x", 500) or 500))) / 1000.0
-        ny = max(0.0, min(1000.0, float(act.get("y", 500) or 500))) / 1000.0
+        raw_x = float(act.get("x", 500) or 500)
+        raw_y = float(act.get("y", 500) or 500)
+        if has_xy and 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
+            nx, ny = raw_x, raw_y
+        else:
+            nx = max(0.0, min(1000.0, raw_x)) / 1000.0
+            ny = max(0.0, min(1000.0, raw_y)) / 1000.0
         sw, sh = get_screen_size()
         px, py = int(nx * sw), int(ny * sh)
 
@@ -978,6 +1005,36 @@ class DesktopInputController:
                 time.sleep(secs)
                 return f"Waited {secs:.1f}s"
             return f"Skipped pointer action '{kind}' (wtype is keyboard-only)"
+
+        if self.backend == "pyautogui":
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.FAILSAFE = True
+            if kind in ("move", "click", "double_click", "right_click"):
+                pyautogui.moveTo(px, py, duration=0.08)
+                if kind == "click":
+                    pyautogui.click()
+                elif kind == "double_click":
+                    pyautogui.doubleClick()
+                elif kind == "right_click":
+                    pyautogui.rightClick()
+                return f"{kind} at ({px}, {py})"
+            if kind == "type":
+                txt = str(act.get("text") or "")
+                pyautogui.write(txt, interval=0.02)
+                if act.get("press_enter"):
+                    pyautogui.press("enter")
+                return f"Typed {len(txt)} chars"
+            if kind in ("key", "hotkey"):
+                raw_keys = act.get("keys") or act.get("text") or []
+                keys = [k.strip() for k in raw_keys.split("+")] if isinstance(raw_keys, str) else list(raw_keys)
+                if keys:
+                    pyautogui.hotkey(*keys)
+                return f"Pressed {'+'.join(keys)}"
+            if kind == "scroll":
+                amt = int(act.get("scroll_y", -4) or -4)
+                pyautogui.scroll(amt)
+                return f"Scrolled {amt:+d}"
         return f"Skipped ({kind})"
 
 
@@ -1207,7 +1264,21 @@ def parse_vision_action_json(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         obj = json.loads(cand)
-        return obj if isinstance(obj, dict) else None
+        if isinstance(obj, dict):
+            try:
+                from .action_schema import parse_action
+
+                if obj.get("coordinate") is not None or str(obj.get("action") or "") == "left_click":
+                    parsed = parse_action(obj, strict=False)
+                    obj = dict(obj)
+                    obj["action"] = parsed.get("action") or obj.get("action")
+                    if parsed.get("x") is not None:
+                        obj["x"] = parsed["x"]
+                        obj["y"] = parsed["y"]
+            except Exception:
+                pass
+            return obj
+        return None
     except Exception:
         return None
 
@@ -1263,6 +1334,14 @@ class DesktopVisionAgent:
         self._cancel_event = threading.Event()
         self._active = False
         self._lock = threading.Lock()
+        self.live_upgrade = None
+        self._confirmed_destructive = False
+        try:
+            from .live_guardrails import enable_pyautogui_failsafe
+
+            enable_pyautogui_failsafe()
+        except Exception:
+            pass
 
     def set_cursor_callback(
         self, callback: Optional[Callable[[str, float, float, str], None]]
@@ -1318,6 +1397,46 @@ class DesktopVisionAgent:
         """Emergency kill-switch: immediately abort any running visual desktop control loop."""
         self._cancel_event.set()
 
+    def confirm_destructive(self) -> None:
+        """Allow the next destructive desktop goal after verbal confirmation."""
+        self._confirmed_destructive = True
+
+    def _try_hybrid_dom_or_atspi(self, goal: str) -> Optional[ToolResult]:
+        """Optional Playwright DOM click or AT-SPI invoke before pure vision grounding."""
+        dc_cfg = self.config.data.get("desktop_control", {})
+        if bool(dc_cfg.get("use_playwright", False)):
+            try:
+                from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+
+                # Only handle a trivial focused-page title read; full flows stay on vision.
+                if "page title" in goal.lower() or "current url" in goal.lower():
+                    with sync_playwright() as p:
+                        browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+                        ctx = browser.contexts[0] if browser.contexts else None
+                        page = ctx.pages[0] if ctx and ctx.pages else None
+                        if page is not None:
+                            info = page.title() if "title" in goal.lower() else page.url
+                            return ToolResult(ok=True, title="Playwright DOM", output=str(info), exit_code=0)
+            except Exception:
+                pass
+        if bool(dc_cfg.get("use_atspi_invoke", False)):
+            try:
+                sw, sh = get_screen_size()
+                _title, elements = self.ui_tree.snapshot_active_window(sw, sh)
+                g = goal.lower()
+                for el in elements:
+                    if el.name and el.name.lower() in g and "click" in g:
+                        if self.ui_tree.invoke_element_action(el.element_id):
+                            return ToolResult(
+                                ok=True,
+                                title="AT-SPI invoke",
+                                output=f"Invoked {el.role} '{el.name}'",
+                                exit_code=0,
+                            )
+            except Exception:
+                pass
+        return None
+
     def _find_vllm_vision(self) -> Optional[Tuple[str, str]]:
         """Return `(base_url, model_id)` if a local vLLM server is serving a model."""
         pref_model = str(
@@ -1352,6 +1471,14 @@ class DesktopVisionAgent:
             vllm_hit = self._find_vllm_vision()
             if vllm_hit is not None:
                 return f"vllm:{vllm_hit[1]}"
+        try:
+            from .vlm_runtime import pick_vlm_target
+
+            hit = pick_vlm_target(self.config.data, role="ground")
+            if hit is not None:
+                return f"vllm:{hit[1]}"
+        except Exception:
+            pass
         cfg_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         base_url = ollama_base_urls()[0].rstrip("/")
         v_names: List[str] = []
@@ -1366,7 +1493,7 @@ class DesktopVisionAgent:
         for pref in ("lfm3-vl:2b", "lfm3-omni:2b", "gemma4:e4b", "gemma4:e4b-128k", "qwen3.8:27b-mtp-q4_K_M", "llama3.2-vision:11b"):
             if pref in v_names:
                 return pref
-        return v_names[0] if v_names else (cfg_model or "lfm3-vl:2b")
+        return v_names[0] if v_names else (cfg_model or "LiquidAI/LFM2.5-VL-3B")
 
     def _is_remote_mcp_active(self) -> bool:
         return self._controller.backend in ("mcp", "screenenv") and bool(
@@ -1384,6 +1511,11 @@ class DesktopVisionAgent:
             remote_jpg = self._controller.capture_remote_jpeg(max_width=max_width, quality=quality)
             if remote_jpg:
                 return remote_jpg
+        upgrade = getattr(self, "live_upgrade", None)
+        if upgrade is not None:
+            slot = upgrade.ring.latest()
+            if slot is not None and slot.jpeg:
+                return slot.jpeg
         if self.screen_stream.is_running:
             live = self.screen_stream.get_latest_jpeg(wait_sec=0.25, max_age_sec=1.5)
             if live:
@@ -1439,6 +1571,14 @@ class DesktopVisionAgent:
         base_url = ollama_base_urls()[0].rstrip("/")
         hist_txt = "\n".join(history_lines[-5:]) if history_lines else "(none)"
         learned_ctx = self.recorder.format_learning_context(limit=6)
+        upgrade = getattr(self, "live_upgrade", None)
+        if upgrade is not None:
+            try:
+                hints = upgrade.prompt_hints(goal)
+                if hints:
+                    learned_ctx = (learned_ctx + "\n" + hints).strip()
+            except Exception:
+                pass
         vision_hint = (
             "Live video frame: ATTACHED — use it directly and return exact normalized (x, y) coordinates; do NOT set need_vision: true.\n"
             if jpg_bytes
@@ -1455,6 +1595,13 @@ class DesktopVisionAgent:
         )
         if model.startswith("vllm:"):
             vllm_hit = self._find_vllm_vision()
+            if vllm_hit is None:
+                try:
+                    from .vlm_runtime import pick_vlm_target
+
+                    vllm_hit = pick_vlm_target(self.config.data, role="ground")
+                except Exception:
+                    vllm_hit = None
             if vllm_hit is not None:
                 v_url, v_model = vllm_hit
                 api_key = vllm_api_key(self.config.data)
@@ -1472,6 +1619,9 @@ class DesktopVisionAgent:
                         {"role": "user", "content": content_parts},
                     ],
                 }
+                drafter = str(self.config.data.get("desktop_control", {}).get("vlm_drafter") or "").strip()
+                if drafter:
+                    v_payload["extra_body"] = {"speculative_model": drafter, "dspark": True}
                 v_headers = {"Content-Type": "application/json"}
                 if api_key:
                     v_headers["Authorization"] = f"Bearer {api_key}"
@@ -1570,6 +1720,60 @@ class DesktopVisionAgent:
         dc_cfg = self.config.data.get("desktop_control", {})
         use_atspi_invoke = bool(dc_cfg.get("use_atspi_invoke", False)) and not is_remote
         start_t = time.monotonic()
+        upgrade = getattr(self, "live_upgrade", None)
+        if upgrade is not None:
+            try:
+                upgrade.kill.check()
+            except Exception as exc:
+                return ToolResult(ok=False, title="Kill-switch", output=str(exc), exit_code=130)
+            decision = upgrade.check_guard(goal, confirmed=self._confirmed_destructive)
+            if decision == "abort":
+                return ToolResult(ok=False, title="Aborted", output="Live mode kill-switch is active.", exit_code=130)
+            if decision == "confirm":
+                prompt = upgrade.confirm.request(goal)
+                return ToolResult(
+                    ok=False,
+                    title="Verbal confirmation required",
+                    output=prompt,
+                    exit_code=409,
+                )
+        else:
+            from .live_guardrails import is_destructive_intent
+
+            if is_destructive_intent(goal) and not self._confirmed_destructive:
+                return ToolResult(
+                    ok=False,
+                    title="Verbal confirmation required",
+                    output="Say yes to confirm this destructive action, or no to cancel.",
+                    exit_code=409,
+                )
+        self._confirmed_destructive = False
+
+        # Optional Playwright / AT-SPI shortcut for structured apps
+        if not force_visual:
+            hybrid = self._try_hybrid_dom_or_atspi(goal)
+            if hybrid is not None:
+                return hybrid
+
+        # 3-tier router: replay a cached macro on Tier 1 when telemetry says it is reliable
+        if upgrade is not None:
+            try:
+                route = upgrade.route_intent(goal)
+                if route.tier == 1:
+                    saved_macro = self.recorder.find_match(goal)
+                    if saved_macro and saved_macro.get("actions"):
+                        if on_step:
+                            on_step(1, "replay", f"Tier 1 macro for {goal[:40]}.")
+                        descs = [controller.execute_action(a) for a in saved_macro["actions"]]
+                        elapsed = int((time.monotonic() - start_t) * 1000)
+                        return ToolResult(
+                            ok=True,
+                            title=f"Tier 1 Fast Path ({elapsed}ms)",
+                            output="⚡ " + "; ".join(descs),
+                            duration_ms=elapsed,
+                        )
+            except Exception:
+                pass
 
         # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks, host only) ──
         smart_launch = None if (is_remote or force_visual) else try_smart_app_or_url_launch(goal)
@@ -1610,7 +1814,13 @@ class DesktopVisionAgent:
 
         # ── Tier 1B: Replay recorded macro if exact workflow was saved ───────
         saved_macro = self.recorder.find_match(goal)
-        if saved_macro and saved_macro.get("actions"):
+        allow_replay = True
+        if upgrade is not None:
+            try:
+                allow_replay = upgrade.route_intent(goal).tier == 1
+            except Exception:
+                allow_replay = False
+        if allow_replay and saved_macro and saved_macro.get("actions"):
             if on_step:
                 on_step(1, "replay", f"Replaying saved workflow for {goal[:40]}.")
             descs = []
@@ -1648,6 +1858,12 @@ class DesktopVisionAgent:
                 pass
 
         final_summary = ""
+        before_slot = None
+        if upgrade is not None:
+            try:
+                before_slot = upgrade.ring.latest()
+            except Exception:
+                before_slot = None
         try:
             sw, sh = get_screen_size()
             for step_i in range(1, steps_limit + 1):
@@ -1748,6 +1964,35 @@ class DesktopVisionAgent:
                 final_summary = f"Reached step limit ({steps_limit}) while working on: {goal}"
 
             elapsed = int((time.monotonic() - start_t) * 1000)
+            if upgrade is not None:
+                try:
+                    from .live_telemetry import OutcomeTimer
+
+                    after_slot = None
+                    try:
+                        after_slot = upgrade.ring.latest()
+                    except Exception:
+                        after_slot = None
+                    jpeg_after = None
+                    if after_slot is not None:
+                        jpeg_after = after_slot.jpeg
+                    if jpeg_after is None:
+                        jpeg_after = self.capture_frame_jpeg(max_width=960, quality=68)
+                    timer = OutcomeTimer()
+                    upgrade.record_outcome(
+                        voice_intent=goal,
+                        app_context="ubuntu_desktop",
+                        strategy="vlm_click",
+                        action_sequence=recorded_actions,
+                        timer=timer,
+                        before=before_slot,
+                        after=after_slot,
+                        jpeg_after=jpeg_after,
+                        process_found=False,
+                        latency_ms=elapsed,
+                    )
+                except Exception:
+                    pass
             steps_md = "\n".join(f"- {h}" for h in history)
             return ToolResult(
                 ok=not self._cancel_event.is_set(),

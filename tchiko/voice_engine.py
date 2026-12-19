@@ -1,10 +1,11 @@
 """Ultra-Fast Natural Live Voice Interaction Engine for Tchiko (`tchiko/voice_engine.py`).
 
-Uses the local Ollama `lfm3-audio:2b` model (via `/v1/audio/transcriptions` for STT,
-chunked raw PCM `/v1/audio/speech` for ~35ms time-to-first-audio streaming TTS,
-and `/api/chat` for optional conversational summarization) plus native Linux PipeWire
-(`pw-record --latency 20ms`, `pw-cat --playback --raw --latency 25ms`) with ALSA fallbacks
-and zero mandatory third-party Python dependencies.
+Live mode defaults to the upgrade stack: vLLM streaming STT (`granite-speech` /
+`parakeet`, with Qwen3-ASR / Voxtral alternatives), Silero VAD turn detection and
+barge-in, and CosyVoice3 voice-clone TTS (Kokoro/phonon for short acks). Native
+Linux PipeWire (`pw-record --latency 20ms`, `pw-cat --playback --raw --latency 25ms`)
+with ALSA fallbacks remains the capture/playback path. Ollama `lfm3-audio:2b` is
+kept only as an explicit legacy option.
 
 Key low-latency & naturalness features:
 - 20ms frame capture with RMS + Zero-Crossing Rate (ZCR) voice-band VAD, 60ms onset guard,
@@ -38,7 +39,7 @@ import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Callable, Deque, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Iterator, List, Optional, Tuple
 
 from .config_manager import (
     ConfigManager,
@@ -47,6 +48,7 @@ from .config_manager import (
     vllm_api_key,
     vllm_base_urls,
 )
+from .live_models import DEFAULT_STT_MODEL, VOICE_MODELS as LIVE_VOICE_MODELS
 
 VOICE_CHOICES = (
     ("female-american-english", "Female — American English"),
@@ -91,7 +93,7 @@ VOICE_CHOICES = (
     ("male-hebrew", "Male — Hebrew"),
 )
 
-VOICE_MODELS = ("lfm3-audio:2b", "lfm3-omni:2b")
+VOICE_MODELS = LIVE_VOICE_MODELS
 
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
@@ -927,6 +929,9 @@ class TchikoVoiceEngine:
         self._awake_until = 0.0
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
+        self.on_partial_transcript: Optional[Callable[[str], None]] = None
+        self._silero = None
+        self._barge_detector = None
         self._turn_coalescer = UtteranceTurnCoalescer(
             on_flush=self._dispatch_combined_turn,
             get_complete_wait=lambda: max(0.15, min(2.0, float(self._voice_cfg().get("turn_combine_ms") or 650) / 1000.0)),
@@ -940,7 +945,7 @@ class TchikoVoiceEngine:
 
     @property
     def model_name(self) -> str:
-        return str(self._voice_cfg().get("model") or "lfm3-audio:2b")
+        return str(self._voice_cfg().get("stt_model") or self._voice_cfg().get("model") or DEFAULT_STT_MODEL)
 
     @property
     def voice_name(self) -> str:
@@ -973,11 +978,17 @@ class TchikoVoiceEngine:
         return ollama_base_urls()[0].rstrip("/")
 
     def _voice_backend(self) -> str:
-        """Effective voice backend: 'vllm', 'ollama', or 'auto' (vLLM first, Ollama fallback)."""
+        """Effective voice backend: 'vllm', 'ollama', or 'auto' (upgrade stack / vLLM first)."""
         vb = str(self._voice_cfg().get("backend") or "auto").strip().lower()
         if vb in ("vllm", "ollama"):
             return vb
+        if vb in ("legacy", "lfm3"):
+            return "ollama"
         return local_backend_preference(self.config.data)
+
+    def _legacy_ollama_voice(self) -> bool:
+        model = str(self._voice_cfg().get("model") or "").strip()
+        return self._voice_backend() == "ollama" or model in ("lfm3-audio:2b", "lfm3-omni:2b")
 
     def _vllm_tts_url(self) -> Optional[str]:
         raw = str(self._voice_cfg().get("vllm_tts_base_url") or "").strip().rstrip("/")
@@ -1100,8 +1111,26 @@ class TchikoVoiceEngine:
         self._emit_state("listening", "Listening…")
         return True
 
+    def _ensure_silero(self) -> Any:
+        if self._silero is None:
+            from .silero_vad import BargeInDetector, SileroVAD
+
+            self._silero = SileroVAD()
+            self._barge_detector = BargeInDetector(self._silero, consecutive_frames=3)
+        return self._silero
+
     def _warm_up_model(self) -> None:
-        """Preload the local audio model into Ollama VRAM so first STT/TTS is ~35-90ms."""
+        """Probe the live STT/TTS servers; only warm Ollama when legacy voice is selected."""
+        if not self._legacy_ollama_voice():
+            try:
+                from .streaming_stt import pick_stt_target
+                from .tts_runtime import pick_tts_target
+
+                pick_stt_target(self.config.data)
+                pick_tts_target(self.config.data)
+            except Exception:
+                pass
+            return
         url = f"{self._ollama_url()}/api/chat"
         payload = {
             "model": self.model_name,
@@ -1252,14 +1281,22 @@ class TchikoVoiceEngine:
                 sens = max(0.4, min(2.5, sens))
                 threshold = max(300.0 / sens, (noise_floor * 2.45) / sens)
 
-                # Echo-aware instant barge-in while Tchiko is speaking
+                # Silero VAD barge-in while Tchiko is speaking (energy fallback if ONNX missing)
                 if self._is_speaking:
                     allow_barge = bool(self._voice_cfg().get("barge_in", True))
                     barge_thresh = max(1450.0, threshold * 2.3, self._playback_rms * 0.24)
-                    if allow_barge and is_voice_like_frame(rms, zcr, barge_thresh):
+                    silero_hit = False
+                    try:
+                        self._ensure_silero()
+                        if self._barge_detector is not None:
+                            silero_hit = self._barge_detector.observe(chunk, speaking=True)
+                    except Exception:
+                        silero_hit = False
+                    energy_hit = is_voice_like_frame(rms, zcr, barge_thresh)
+                    if allow_barge and (silero_hit or energy_hit):
                         barge_chunks += 1
                         pre_buf.append(chunk)
-                        if barge_chunks >= 6:  # 120ms clear human voice over speaker
+                        if silero_hit or barge_chunks >= 6:  # 120ms clear human voice over speaker
                             self.stop_speaking()
                             self._turn_coalescer.notify_speech_started()
                             barge_chunks = 0
@@ -1293,7 +1330,12 @@ class TchikoVoiceEngine:
                         noise_floor = noise_floor * 0.97 + rms * 0.03
 
                     pre_buf.append(chunk)
-                    if is_voice_like_frame(rms, zcr, threshold):
+                    silero_speech = False
+                    try:
+                        silero_speech = bool(self._ensure_silero().is_speech(chunk))
+                    except Exception:
+                        silero_speech = False
+                    if silero_speech or is_voice_like_frame(rms, zcr, threshold):
                         onset_chunks += 1
                         if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
                             self._turn_coalescer.notify_speech_started()
@@ -1308,11 +1350,22 @@ class TchikoVoiceEngine:
                 else:
                     speech_frames.append(chunk)
                     speech_chunks += 1
-                    if rms < threshold * 0.70:
+                    still_speech = False
+                    try:
+                        still_speech = bool(self._ensure_silero().is_speech(chunk))
+                    except Exception:
+                        still_speech = False
+                    if (not still_speech) and rms < threshold * 0.70:
                         silence_chunks += 1
                     else:
                         silence_chunks = 0
 
+                    sil_ms = silence_chunks * self.CHUNK_MS
+                    try:
+                        if self._ensure_silero().end_of_turn(sil_ms) and speech_chunks >= min_speech_chunks:
+                            silence_chunks = max(silence_chunks, self._adaptive_silence_chunks(speech_chunks))
+                    except Exception:
+                        pass
                     max_sil = self._adaptive_silence_chunks(speech_chunks - silence_chunks)
                     if silence_chunks >= max_sil or speech_chunks >= max_speech_chunks:
                         captured = b"".join(speech_frames)
@@ -1396,6 +1449,11 @@ class TchikoVoiceEngine:
             return
 
         text = normalize_transcript(raw_text)
+        if text and self.on_partial_transcript is not None:
+            try:
+                self.on_partial_transcript(text)
+            except Exception:
+                pass
         if not text or len(text) < 2 or is_stt_hallucination(text):
             self._turn_coalescer.notify_speech_ended_no_text()
             return
@@ -1620,7 +1678,21 @@ class TchikoVoiceEngine:
         return audio_bytes
 
     def transcribe_wav(self, wav_bytes: bytes, timeout: int = 30) -> Optional[str]:
-        """Transcribe WAV audio via vLLM (Whisper / MiniCPM-o `input_audio`) or Ollama `lfm3-audio:2b`."""
+        """Transcribe WAV via the live STT runtime, then MiniCPM chat-audio, then legacy Ollama."""
+        if not self._legacy_ollama_voice():
+            try:
+                from .streaming_stt import transcribe_live
+
+                live = transcribe_live(
+                    wav_bytes,
+                    self.config.data,
+                    timeout=timeout,
+                    on_partial=self.on_partial_transcript,
+                )
+                if live:
+                    return live
+            except Exception:
+                pass
         vllm_stt = self._pick_vllm_stt_target()
         if vllm_stt is not None:
             v_url, v_model, mode = vllm_stt
@@ -1631,13 +1703,27 @@ class TchikoVoiceEngine:
                 res = self._post_transcription(v_url, v_model, wav_bytes, api_key=api_key, timeout=timeout)
             if res:
                 return res
-        return self._post_transcription(self._ollama_url(), self.model_name, wav_bytes, timeout=timeout)
+        if self._legacy_ollama_voice() or self._voice_backend() != "vllm":
+            return self._post_transcription(self._ollama_url(), "lfm3-audio:2b", wav_bytes, timeout=timeout)
+        return None
 
     def stream_pcm_chunks(self, text: str, timeout: int = 30) -> Iterator[bytes]:
         """Stream raw 24kHz 16-bit mono PCM chunks from vLLM-Omni (MiniCPM-o-4_5 / OpenAI TTS) or Ollama."""
         clean = prepare_speech_text(text)
         if not clean:
             return
+        if not self._legacy_ollama_voice():
+            try:
+                from .tts_runtime import synthesize_clone_wav
+
+                wav = synthesize_clone_wav(clean, self.config.data, ack=False)
+                if wav:
+                    raw_pcm = self._wav_to_raw_pcm(wav)
+                    for off in range(0, len(raw_pcm), 4096):
+                        yield raw_pcm[off : off + 4096]
+                    return
+            except Exception:
+                pass
         # 1. Native vLLM-Omni MiniCPM-o-4_5 (`modalities: ["text", "audio"]` + `use_tts_template: true`)
         omni_tts = self._pick_vllm_omni_tts_target()
         if omni_tts is not None:
@@ -1659,8 +1745,11 @@ class TchikoVoiceEngine:
 
         for base_url, model_name, api_key in targets:
             host, port = self._ollama_host_port(base_url)
+            tts_model = model_name if base_url != self._ollama_url() else "lfm3-audio:2b"
+            if not self._legacy_ollama_voice() and base_url == self._ollama_url():
+                continue
             payload_dict: dict = {
-                "model": model_name,
+                "model": tts_model,
                 "input": clean,
                 "voice": self.voice_name,
                 "response_format": "pcm",
@@ -1707,6 +1796,15 @@ class TchikoVoiceEngine:
         clean = prepare_speech_text(text)
         if not clean:
             return None
+        if not self._legacy_ollama_voice():
+            try:
+                from .tts_runtime import synthesize_clone_wav
+
+                cloned = synthesize_clone_wav(clean, self.config.data, ack=False)
+                if cloned:
+                    return cloned
+            except Exception:
+                pass
         omni_tts = self._pick_vllm_omni_tts_target()
         if omni_tts is not None:
             o_url, o_model = omni_tts
@@ -1715,9 +1813,11 @@ class TchikoVoiceEngine:
             )
             if omni_wav:
                 return omni_wav
+        if not self._legacy_ollama_voice() and self._voice_backend() == "vllm":
+            return None
         url = f"{self._ollama_url()}/v1/audio/speech"
         payload = {
-            "model": self.model_name,
+            "model": "lfm3-audio:2b" if not self._legacy_ollama_voice() else self.model_name,
             "input": clean,
             "voice": self.voice_name,
             "response_format": "wav",
@@ -2069,9 +2169,11 @@ class TchikoVoiceEngine:
                     return None
 
         # 2. Ollama fallback (or explicit 'ollama' backend)
+        if not self._legacy_ollama_voice() and self._voice_backend() == "vllm":
+            return None
         url = f"{self._ollama_url()}/api/chat"
         payload = {
-            "model": self.model_name,
+            "model": "lfm3-audio:2b" if not self._legacy_ollama_voice() else self.model_name,
             "stream": True,
             "keep_alive": "15m",
             "options": {"num_predict": 48, "temperature": 0.75},
@@ -2146,9 +2248,11 @@ class TchikoVoiceEngine:
                 if self._voice_backend() == "vllm":
                     return None
 
+        if not self._legacy_ollama_voice() and self._voice_backend() == "vllm":
+            return None
         url = f"{self._ollama_url()}/api/chat"
         payload = {
-            "model": self.model_name,
+            "model": "lfm3-audio:2b" if not self._legacy_ollama_voice() else self.model_name,
             "stream": False,
             "keep_alive": "15m",
             "options": {"num_predict": max_tokens, "temperature": temperature},
@@ -2215,7 +2319,24 @@ class TchikoVoiceEngine:
             }.get(verb, f"{verb}ing")
             tmpl = _ACK_TEMPLATES[self._last_ack_idx]
             return tmpl.format(ing=ing, ing_cap=ing.capitalize(), obj=obj)
-        return _GENERIC_ACKS[self._last_ack_idx % len(_GENERIC_ACKS)]
+        ack = _GENERIC_ACKS[self._last_ack_idx % len(_GENERIC_ACKS)]
+        return ack
+
+    def speak_ack(self, text: str) -> None:
+        """Speak a short acknowledgment, preferring Kokoro/phonon when those servers are up."""
+        clean = prepare_speech_text(text)
+        if not clean:
+            return
+        try:
+            from .tts_runtime import synthesize_clone_wav
+
+            wav = synthesize_clone_wav(clean, self.config.data, ack=True)
+            if wav:
+                self.play_wav_bytes(wav)
+                return
+        except Exception:
+            pass
+        self.speak(clean, blocking=False)
 
     def narrate_action(self, tool_name: str, tool_args: str = "", min_interval_sec: float = 4.2) -> Optional[str]:
         """Produce a short, natural spoken brief describing an in-progress action/tool call."""
