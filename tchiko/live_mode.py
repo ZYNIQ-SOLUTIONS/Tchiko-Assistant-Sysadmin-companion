@@ -106,6 +106,40 @@ class LiveModeController:
         self._vision_active = False
         self._controlling = False
         self._control_detail = ""
+        self._unified_state = "off"
+        self._unified_detail = "Live Mode off"
+        self._subscribers: list[Callable[[str, str], None]] = []
+
+    def subscribe(self, callback: Callable[[str, str], None]) -> None:
+        """Register an observer notified with `(state, detail)` on every Live Mode state update."""
+        with self._lock:
+            if callback not in self._subscribers:
+                self._subscribers.append(callback)
+
+    def unsubscribe(self, callback: Callable[[str, str], None]) -> None:
+        """Unregister a previously subscribed state observer."""
+        with self._lock:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
+    def status_snapshot(self) -> dict:
+        """Return a thread-safe snapshot of unified Live Mode runtime state."""
+        with self._lock:
+            active = self._active
+            state = self._unified_state
+            detail = self._unified_detail
+            control_detail = self._control_detail
+            vis_flag = self._vision_active
+            ctrl_flag = self._controlling
+        return {
+            "active": bool(active),
+            "state": state,
+            "detail": detail,
+            "voice_active": bool(self.is_voice_active),
+            "vision_active": bool(vis_flag or self.desktop_agent.is_live_vision_running),
+            "controlling": bool(ctrl_flag or self.desktop_agent.is_active),
+            "control_detail": control_detail,
+        }
 
     @property
     def is_active(self) -> bool:
@@ -124,8 +158,6 @@ class LiveModeController:
         return self._controlling or self.desktop_agent.is_active
 
     def _emit_unified_state(self) -> None:
-        if self.on_state_change is None:
-            return
         with self._lock:
             active = self._active
             controlling = self._controlling
@@ -151,10 +183,21 @@ class LiveModeController:
         else:
             state, detail = "off", "Live Mode off"
 
-        try:
-            self.on_state_change(state, detail)
-        except Exception:
-            pass
+        with self._lock:
+            self._unified_state = state
+            self._unified_detail = detail
+            subs = list(self._subscribers)
+
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change(state, detail)
+            except Exception:
+                pass
+        for cb in subs:
+            try:
+                cb(state, detail)
+            except Exception:
+                pass
 
     def on_voice_state_update(self, state: str, detail: str = "") -> None:
         """Bridge voice engine state updates into the unified Live Mode state."""

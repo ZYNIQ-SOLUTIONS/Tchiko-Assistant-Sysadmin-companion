@@ -3,7 +3,55 @@
 // and renders prose headings, lists, blockquotes, tables, inline code, bold, italic, and safe links.
 
 const HIDDEN_BLOCKS = /<(?:think|output)>[\s\S]*?(?:<\/(?:think|output)>|$)/gi;
+const ASK_FULL_RE = /<ask_user(?=[\s>])((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/ask_user\s*>/gi;
+const ASK_SELF_RE = /<ask_user(?=[\s/])((?:[^>"']|"[^"]*"|'[^']*')*)\/\s*>/gi;
+const ASK_UNCLOSED_RE = /<ask_user(?=[\s>/])[\s\S]*$/gi;
 const FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)(?:```|$)/g;
+
+function formatAskUserBlock(attrs, body) {
+  const qm = String(attrs || '').match(/question\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  const cm = String(attrs || '').match(/(?:context|reason)\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  let question = ((qm && (qm[1] ?? qm[2])) || '').trim();
+  const context = ((cm && (cm[1] ?? cm[2])) || '').trim();
+  const options = [];
+  const optRe = /<option>([\s\S]*?)<\/option>/gi;
+  let om;
+  while ((om = optRe.exec(String(body || ''))) !== null) {
+    const val = om[1].trim();
+    if (val) options.push(val);
+  }
+  if (!question) {
+    question = String(body || '').replace(/<option>[\s\S]*?<\/option>/gi, '').trim();
+  }
+  if (!question) return '';
+  const lines = ['### 💬 Quick Clarification', question];
+  if (context) lines.push(`*${context}*`);
+  if (options.length > 0) {
+    lines.push('');
+    options.slice(0, 5).forEach((opt, idx) => lines.push(`${idx + 1}. **${opt}**`));
+  }
+  return `\n\n${lines.join('\n')}\n\n`;
+}
+
+function cleanAskUserOutsideFences(text) {
+  if (!/<ask_user/i.test(text)) return text;
+  const fenceSplit = /```[\s\S]*?(?:```|$)/g;
+  let out = '';
+  let pos = 0;
+  let fm;
+  const transform = (seg) =>
+    seg
+      .replace(ASK_FULL_RE, (_m, a, b) => formatAskUserBlock(a, b))
+      .replace(ASK_SELF_RE, (_m, a) => formatAskUserBlock(a, ''))
+      .replace(ASK_UNCLOSED_RE, '');
+  while ((fm = fenceSplit.exec(text)) !== null) {
+    if (fm.index > pos) out += transform(text.slice(pos, fm.index));
+    out += fm[0];
+    pos = fm.index + fm[0].length;
+  }
+  if (pos < text.length) out += transform(text.slice(pos));
+  return out;
+}
 
 export function stripHiddenBlocks(text) {
   let s = String(text || '');
@@ -12,7 +60,7 @@ export function stripHiddenBlocks(text) {
     const after = s.slice(idx + '<channel|>'.length);
     s = after.trim() ? after : s.replace('<channel|>', '');
   }
-  return s.replace(HIDDEN_BLOCKS, '');
+  return cleanAskUserOutsideFences(s.replace(HIDDEN_BLOCKS, ''));
 }
 
 export function splitMarkdownBlocks(text) {

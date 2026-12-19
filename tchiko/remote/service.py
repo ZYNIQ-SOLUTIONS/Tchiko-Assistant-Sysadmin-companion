@@ -15,12 +15,16 @@ Runs the encrypted single-connection remote-control bridge on a dedicated asynci
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import io
 import json
 import os
 import secrets
 import socket
 import threading
 import time
+import wave
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,8 +38,22 @@ from ..config_manager import (
     VALID_ACCESS_POLICIES,
     VALID_TOOL_POLICIES,
 )
+from ..desktop_agent import DESKTOP_BACKENDS, VISION_MODELS, get_screen_size
+from ..live_mode import LiveModeController
 from ..svg_ghost_renderer import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
+from ..voice_engine import (
+    VOICE_CHOICES,
+    VOICE_MODELS,
+    TchikoVoiceEngine,
+    detect_instant_voice_control,
+    is_stt_hallucination,
+    normalize_transcript,
+    pcm16_to_wav_bytes,
+    prepare_speech_text,
+    split_speech_sentences,
+    trim_pcm16_silence,
+)
 from . import PROTOCOL_VERSION
 from .crypto import (
     CryptoError,
@@ -121,6 +139,8 @@ class RemoteControlService:
         tunnel_public_url: Optional[str] = None,
         tunnel_local_port: Optional[int] = None,
         tunnel_manager: Optional[CloudflareTunnelManager] = None,
+        voice_engine: Optional[TchikoVoiceEngine] = None,
+        live_mode: Optional[LiveModeController] = None,
     ) -> None:
         self.config = config
         self.toolkit = toolkit
@@ -173,10 +193,62 @@ class RemoteControlService:
         self._reply_started = 0.0
         self._reply_tools = 0
         self._telemetry_task: Optional[asyncio.Task[Any]] = None
+        self._screen_stream_task: Optional[asyncio.Task[Any]] = None
+
+        # Live Mode bridge (voice STT/TTS + live screen stream + remote desktop input)
+        self._voice_engine: Optional[TchikoVoiceEngine] = voice_engine
+        self._live_mode: Optional[LiveModeController] = None
+        self._owns_live_mode = False
+        self._screen_subscribed = False
+        self._screen_fps = 4.0
+        self._last_screen_hash = ""
+        self._live_tts_epoch = 0
+        self._last_rc_spoken_text = ""
+        if live_mode is not None:
+            self.attach_live_mode(live_mode, voice_engine)
 
         self.config.subscribe(self._on_config_changed)
         self.engine.experiences.subscribe(self._on_experiences_changed)
         self.engine.brain.subscribe(self._on_brain_changed)
+
+    def attach_live_mode(
+        self,
+        live_mode: LiveModeController,
+        voice_engine: Optional[TchikoVoiceEngine] = None,
+    ) -> None:
+        """Attach Tchiko Desktop's shared `LiveModeController` & `TchikoVoiceEngine`."""
+        with self._lock:
+            if self._live_mode is not None and self._live_mode is not live_mode:
+                try:
+                    self._live_mode.unsubscribe(self._on_live_mode_state_changed)
+                except Exception:
+                    pass
+                if self._owns_live_mode:
+                    try:
+                        self._live_mode.stop()
+                    except Exception:
+                        pass
+            self._live_mode = live_mode
+            self._voice_engine = voice_engine or live_mode.voice_engine
+            self._owns_live_mode = False
+            live_mode.subscribe(self._on_live_mode_state_changed)
+
+    def _ensure_voice_and_live(self) -> Tuple[TchikoVoiceEngine, LiveModeController]:
+        """Return `(voice_engine, live_mode)`, lazily creating headless instances if needed."""
+        with self._lock:
+            if self._voice_engine is None:
+                self._voice_engine = TchikoVoiceEngine(config=self.config)
+            if self._live_mode is None:
+                self._live_mode = LiveModeController(
+                    config=self.config,
+                    voice_engine=self._voice_engine,
+                    desktop_agent=self.engine.desktop_agent,
+                )
+                if self._voice_engine.on_voice_state is None:
+                    self._voice_engine.on_voice_state = self._live_mode.on_voice_state_update
+                self._live_mode.subscribe(self._on_live_mode_state_changed)
+                self._owns_live_mode = True
+            return self._voice_engine, self._live_mode
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> int:
@@ -198,6 +270,15 @@ class RemoteControlService:
 
     def stop(self) -> None:
         """Cleanly shut down active connection, Cloudflare Tunnel, tasks, and the asyncio loop."""
+        self._screen_subscribed = False
+        self._live_tts_epoch += 1
+        try:
+            if self._live_mode is not None:
+                self._live_mode.unsubscribe(self._on_live_mode_state_changed)
+                if self._owns_live_mode:
+                    self._live_mode.stop()
+        except Exception:
+            pass
         try:
             self.tunnel.stop(emit=False)
         except Exception:
@@ -431,6 +512,7 @@ class RemoteControlService:
                 )
                 loop.run_until_complete(self._tunnel_http_server.start())
             self._telemetry_task = loop.create_task(self._telemetry_loop())
+            self._screen_stream_task = loop.create_task(self._screen_stream_loop())
         except BaseException as exc:
             self._start_error = exc
             self._ready_event.set()
@@ -448,6 +530,9 @@ class RemoteControlService:
             loop.close()
 
     async def _shutdown_async(self) -> None:
+        if self._screen_stream_task is not None:
+            self._screen_stream_task.cancel()
+            self._screen_stream_task = None
         if self._telemetry_task is not None:
             self._telemetry_task.cancel()
             self._telemetry_task = None
@@ -581,6 +666,43 @@ class RemoteControlService:
     def notify_desktop_event(self, payload: Dict[str, Any]) -> None:
         self._schedule_send(payload)
 
+    def notify_live_narration(self, narration: str) -> None:
+        """Forward live desktop control or voice narration updates to Tchiko RC."""
+        clean = str(narration or "").strip()
+        if clean:
+            self._schedule_send({"type": "live_narration", "text": clean, "ts": _now_hm()})
+
+    def _on_live_mode_state_changed(self, _state: str, _detail: str) -> None:
+        self._schedule_send({"type": "live_state", "live": self._build_live_snapshot()})
+
+    def _build_live_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            lm = self._live_mode
+            ve = self._voice_engine
+            sub = self._screen_subscribed
+            fps = self._screen_fps
+        if lm is not None:
+            snap = lm.status_snapshot()
+        else:
+            enabled = bool(
+                self.config.data.get("live_mode", {}).get("enabled", False)
+                or self.config.data.get("voice", {}).get("enabled", False)
+            )
+            controlling = bool(self.engine.desktop_agent.is_active)
+            vis_active = bool(self.engine.desktop_agent.is_live_vision_running)
+            snap = {
+                "active": enabled,
+                "state": "controlling" if controlling else ("listening" if enabled else "off"),
+                "detail": "Controlling desktop…" if controlling else ("Live Mode ready" if enabled else "Live Mode off"),
+                "voice_active": bool(ve.is_active) if ve is not None else False,
+                "vision_active": vis_active,
+                "controlling": controlling,
+                "control_detail": "",
+            }
+        snap["screen_streaming"] = bool(sub)
+        snap["screen_fps"] = round(float(fps), 1)
+        return snap
+
     def _on_config_changed(self, data: Dict[str, Any]) -> None:
         self._schedule_send({"type": "config_updated", "config": self._public_config(data)})
         if self._server is not None and self._tunnel_enabled_override is None:
@@ -686,6 +808,9 @@ class RemoteControlService:
         with self._lock:
             previous = self._active
             self._active = client
+            self._screen_subscribed = False
+            self._last_screen_hash = ""
+            self._live_tts_epoch += 1
         if previous is not None and previous is not client:
             try:
                 await self._send_encrypted(
@@ -722,6 +847,9 @@ class RemoteControlService:
                     self._active = None
                     was_active = True
             if was_active:
+                self._screen_subscribed = False
+                self._last_screen_hash = ""
+                self._live_tts_epoch += 1
                 self._cancel_pending_approvals()
                 self._busy = False
             self._emit_status()
@@ -985,7 +1113,7 @@ class RemoteControlService:
             frame = client.channel.seal(payload)
             await client.ws.send_binary(frame)
 
-    # ── Periodic telemetry loop ──────────────────────────────────────────────
+    # ── Periodic telemetry & Live Screen streaming loops ─────────────────────
     async def _telemetry_loop(self) -> None:
         while True:
             await asyncio.sleep(3.0)
@@ -1005,6 +1133,259 @@ class RemoteControlService:
                 )
             except Exception:
                 pass
+
+    async def _send_screen_snapshot(
+        self,
+        client: ActiveClient,
+        force: bool = True,
+        allow_portal: bool = False,
+    ) -> bool:
+        """Capture and send one live desktop JPEG frame over the encrypted channel."""
+        if client.ws.closed:
+            return False
+        try:
+            jpg = await asyncio.to_thread(
+                self.engine.desktop_agent.capture_frame_jpeg,
+                960,
+                68,
+                allow_portal,
+            )
+        except Exception:
+            jpg = None
+        if not jpg:
+            if force:
+                await self._send_encrypted(
+                    client,
+                    {
+                        "type": "live_screen_unavailable",
+                        "vision_armed": bool(self.engine.desktop_agent.is_live_vision_running),
+                    },
+                )
+            return False
+        frame_hash = hashlib.sha1(jpg).hexdigest()
+        if not force and frame_hash == self._last_screen_hash:
+            return False
+        self._last_screen_hash = frame_hash
+        sw, sh = await asyncio.to_thread(get_screen_size)
+        await self._send_encrypted(
+            client,
+            {
+                "type": "live_screen_frame",
+                "jpeg_b64": base64.b64encode(jpg).decode("ascii"),
+                "width": int(sw),
+                "height": int(sh),
+                "vision_armed": bool(self.engine.desktop_agent.is_live_vision_running),
+                "ts": int(time.time() * 1000),
+            },
+        )
+        return True
+
+    async def _screen_stream_loop(self) -> None:
+        while True:
+            with self._lock:
+                client = self._active
+                subscribed = self._screen_subscribed
+                fps = max(1.0, min(8.0, float(self._screen_fps or 4.0)))
+            if not subscribed or client is None or client.ws.closed:
+                await asyncio.sleep(0.25)
+                continue
+            t0 = time.monotonic()
+            try:
+                await self._send_screen_snapshot(client, force=False, allow_portal=False)
+            except Exception:
+                pass
+            elapsed = time.monotonic() - t0
+            await asyncio.sleep(max(0.10, (1.0 / fps) - elapsed))
+
+    def _transcribe_rc_wav_sync(self, wav_bytes: bytes) -> str:
+        """Trim leading/trailing silence (if 16kHz PCM16 WAV) and transcribe via TchikoVoiceEngine."""
+        ve, _lm = self._ensure_voice_and_live()
+        payload = wav_bytes
+        if wav_bytes[:4] == b"RIFF" and len(wav_bytes) > 44:
+            try:
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    ch = wf.getnchannels()
+                    sw = wf.getsampwidth()
+                    sr = wf.getframerate()
+                    pcm = wf.readframes(wf.getnframes())
+                if ch == 1 and sw == 2 and sr in (16000, 24000) and len(pcm) > 1600:
+                    trimmed = trim_pcm16_silence(pcm, sample_rate=sr, threshold=200.0, pad_ms=130)
+                    if len(trimmed) >= 1200:
+                        payload = pcm16_to_wav_bytes(trimmed, sample_rate=sr, channels=1)
+            except Exception:
+                payload = wav_bytes
+        return (ve.transcribe_wav(payload, timeout=22) or "").strip()
+
+    async def _stream_rc_tts_async(
+        self,
+        client: ActiveClient,
+        text: str,
+        utterance_id: str,
+        epoch: int,
+        speak_on_host: bool = False,
+    ) -> None:
+        """Synthesize natural neural WAV speech sentence-by-sentence and stream to Tchiko RC."""
+        clean = prepare_speech_text(text, max_chars=420)
+        if not clean or client.ws.closed or epoch != self._live_tts_epoch:
+            return
+        ve, _lm = self._ensure_voice_and_live()
+        self._last_rc_spoken_text = clean
+        if speak_on_host:
+            ve.speak(clean, blocking=False, interrupt=True)
+
+        sentences = split_speech_sentences(clean)
+        if not sentences:
+            return
+
+        await self._send_encrypted(
+            client,
+            {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "speaking", "detail": "Speaking…"},
+        )
+        for idx, sent in enumerate(sentences):
+            if client.ws.closed or epoch != self._live_tts_epoch:
+                return
+            try:
+                wav_bytes = await asyncio.to_thread(ve.synthesize_wav, sent, 18)
+            except Exception:
+                wav_bytes = None
+            if client.ws.closed or epoch != self._live_tts_epoch:
+                return
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "live_tts_chunk",
+                    "utterance_id": utterance_id,
+                    "index": idx,
+                    "total": len(sentences),
+                    "text": sent,
+                    "wav_b64": base64.b64encode(wav_bytes).decode("ascii") if wav_bytes else "",
+                },
+            )
+        if not client.ws.closed and epoch == self._live_tts_epoch:
+            await self._send_encrypted(
+                client,
+                {"type": "live_tts_done", "utterance_id": utterance_id, "text": clean},
+            )
+
+    async def _process_live_voice_utterance(self, client: ActiveClient, msg: Dict[str, Any]) -> None:
+        """Process a push-to-talk voice utterance sent from Tchiko RC Live Mode."""
+        uid = str(msg.get("utterance_id") or secrets.token_hex(4))
+        wav_b64 = str(msg.get("wav_b64") or "").strip()
+        client_transcript = str(msg.get("client_transcript") or "").strip()
+        speak_on_host = bool(msg.get("speak_on_host", False))
+
+        self._live_tts_epoch += 1
+        my_epoch = self._live_tts_epoch
+        ve, _lm = self._ensure_voice_and_live()
+
+        await self._send_encrypted(
+            client,
+            {"type": "live_voice_stage", "utterance_id": uid, "stage": "transcribing", "detail": "Transcribing…"},
+        )
+
+        raw_text = ""
+        if wav_b64 and len(wav_b64) <= 6_000_000:
+            try:
+                wav_bytes = base64.b64decode(wav_b64)
+            except Exception:
+                wav_bytes = b""
+            if len(wav_bytes) > 44:
+                raw_text = await asyncio.to_thread(self._transcribe_rc_wav_sync, wav_bytes)
+
+        if not raw_text and client_transcript:
+            raw_text = client_transcript
+
+        text = normalize_transcript(raw_text)
+        if not text or len(text) < 2 or is_stt_hallucination(text):
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "live_voice_stage",
+                    "utterance_id": uid,
+                    "stage": "empty",
+                    "detail": "Didn't catch that — hold center while talking",
+                },
+            )
+            return
+
+        await self._send_encrypted(
+            client,
+            {"type": "live_voice_transcript", "utterance_id": uid, "text": text, "ts": _now_hm()},
+        )
+
+        # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
+        ctrl = detect_instant_voice_control(text)
+        if ctrl == "mute_speech":
+            self._live_tts_epoch += 1
+            ve.stop_speaking()
+            await self._send_encrypted(client, {"type": "live_tts_stop"})
+            await self._send_encrypted(
+                client,
+                {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Speech stopped"},
+            )
+            return
+        if ctrl == "stop_desktop":
+            self.engine.stop_desktop_control()
+            ve.stop_speaking()
+            await self._stream_rc_tts_async(client, "Stopped desktop control.", uid, my_epoch, speak_on_host=speak_on_host)
+            return
+        if ctrl == "repeat_last":
+            last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
+            await self._stream_rc_tts_async(client, last, uid, my_epoch, speak_on_host=speak_on_host)
+            return
+
+        # 2. Classify casual talk vs actionable task
+        history = list(self.engine.memory.get("history", []))
+        intent = await asyncio.to_thread(ve.classify_voice_turn, text, history)
+        if intent == "talk":
+            await self._send_encrypted(
+                client,
+                {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Replying…"},
+            )
+            reply = await asyncio.to_thread(ve.stream_casual_reply, text, lambda _tok: None, history, 3.0)
+            if reply:
+                self.engine.record_turn("user", text)
+                self.engine.record_turn("assistant", reply)
+                await self._send_encrypted(client, {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()})
+                await self._send_encrypted(
+                    client,
+                    {
+                        "type": "reply_complete",
+                        "text": reply,
+                        "tools": 0,
+                        "elapsed_sec": 0.1,
+                        "cwd": self._display_cwd(),
+                        "ts": _now_hm(),
+                    },
+                )
+                await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
+                return
+
+        # 3. Actionable task (or fallback if local casual model is offline) -> full agent pipeline
+        if self._busy:
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "live_voice_stage",
+                    "utterance_id": uid,
+                    "stage": "busy",
+                    "detail": "Still finishing previous task…",
+                },
+            )
+            return
+
+        await self._send_encrypted(
+            client,
+            {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Working on it…"},
+        )
+        await self._handle_remote_prompt(
+            client,
+            text,
+            from_live_voice=True,
+            utterance_id=uid,
+            tts_epoch=my_epoch,
+            speak_on_host=speak_on_host,
+        )
 
     # ── Client command handlers ──────────────────────────────────────────────
     async def _dispatch_client_message(self, client: ActiveClient, msg: Dict[str, Any]) -> None:
@@ -1278,11 +1659,130 @@ class RemoteControlService:
             await self._send_encrypted(client, {"type": "brain_sync", "brain": self.engine.brain.export_payload()})
             return
 
+        if mtype == "live_mode_toggle":
+            _ve, lm = self._ensure_voice_and_live()
+            if "enabled" in msg:
+                want = bool(msg.get("enabled"))
+                if want and not lm.is_active:
+                    await asyncio.to_thread(lm.start)
+                elif not want and lm.is_active:
+                    await asyncio.to_thread(lm.stop)
+            else:
+                await asyncio.to_thread(lm.toggle)
+            await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
+            await self._send_encrypted(client, {"type": "config_updated", "config": self._public_config(self.config.data)})
+            return
+
+        if mtype == "live_vision_arm":
+            want = bool(msg.get("enabled", True))
+            if want:
+                ok_v, msg_v = await asyncio.to_thread(self.engine.desktop_agent.arm_live_vision)
+            else:
+                await asyncio.to_thread(self.engine.desktop_agent.disarm_live_vision)
+                ok_v, msg_v = False, "Live ScreenCast stopped"
+            await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
+            await self._send_encrypted(client, {"type": "live_vision_result", "ok": ok_v, "message": msg_v})
+            if want:
+                asyncio.create_task(self._send_screen_snapshot(client, force=True, allow_portal=False))
+            return
+
+        if mtype == "live_stop_control":
+            self._live_tts_epoch += 1
+            self.engine.stop_desktop_control()
+            if self._voice_engine is not None:
+                self._voice_engine.stop_speaking()
+            await self._send_encrypted(client, {"type": "live_tts_stop"})
+            await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
+            return
+
+        if mtype == "live_tts_interrupt":
+            self._live_tts_epoch += 1
+            if self._voice_engine is not None:
+                self._voice_engine.stop_speaking()
+            await self._send_encrypted(client, {"type": "live_tts_stop"})
+            return
+
+        if mtype == "live_voice_utterance":
+            asyncio.create_task(self._process_live_voice_utterance(client, msg))
+            return
+
+        if mtype == "live_test_voice":
+            self._live_tts_epoch += 1
+            epoch = self._live_tts_epoch
+            asyncio.create_task(
+                self._stream_rc_tts_async(
+                    client,
+                    "Hey there! I'm Tchiko, your Linux companion. Live mode is ready on Tchiko RC!",
+                    "test_voice",
+                    epoch,
+                    speak_on_host=bool(msg.get("speak_on_host", False)),
+                )
+            )
+            return
+
+        if mtype == "live_screen_subscribe":
+            try:
+                fps = max(1.0, min(8.0, float(msg.get("fps", 4.0) or 4.0)))
+            except (ValueError, TypeError):
+                fps = 4.0
+            with self._lock:
+                self._screen_fps = fps
+                self._last_screen_hash = ""
+                self._screen_subscribed = True
+            await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
+            asyncio.create_task(self._send_screen_snapshot(client, force=True, allow_portal=False))
+            return
+
+        if mtype == "live_screen_unsubscribe":
+            with self._lock:
+                self._screen_subscribed = False
+            await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
+            return
+
+        if mtype == "live_screen_snapshot":
+            self._last_screen_hash = ""
+            asyncio.create_task(
+                self._send_screen_snapshot(client, force=True, allow_portal=bool(msg.get("allow_portal", False)))
+            )
+            return
+
+        if mtype == "live_screen_input":
+            act_payload = msg.get("input") if isinstance(msg.get("input"), dict) else msg
+            ok_in, detail_in = await asyncio.to_thread(self.engine.desktop_agent.execute_remote_input, act_payload)
+            if ok_in:
+                ts = _now_hms()
+                self._activity.append({"ts": ts, "kind": "tool", "text": f"rc_live_input  {detail_in}"})
+            await self._send_encrypted(
+                client,
+                {
+                    "type": "live_input_ack",
+                    "ok": ok_in,
+                    "action": str(act_payload.get("action") or ""),
+                    "detail": detail_in,
+                },
+            )
+            if ok_in:
+                async def _delayed_snap() -> None:
+                    await asyncio.sleep(0.09)
+                    self._last_screen_hash = ""
+                    await self._send_screen_snapshot(client, force=True, allow_portal=False)
+
+                asyncio.create_task(_delayed_snap())
+            return
+
         if mtype == "unpair":
             self.revoke_pairing()
             return
 
-    async def _handle_remote_prompt(self, client: ActiveClient, prompt: str) -> None:
+    async def _handle_remote_prompt(
+        self,
+        client: ActiveClient,
+        prompt: str,
+        from_live_voice: bool = False,
+        utterance_id: str = "",
+        tts_epoch: Optional[int] = None,
+        speak_on_host: bool = False,
+    ) -> None:
         if self._busy:
             await self._send_encrypted(
                 client,
@@ -1295,7 +1795,10 @@ class RemoteControlService:
         self._reply_tools = 0
         self._agent_status = "thinking"
 
-        await self._send_encrypted(client, {"type": "chat_user", "text": prompt, "source": "remote", "ts": _now_hm()})
+        await self._send_encrypted(
+            client,
+            {"type": "chat_user", "text": prompt, "source": "live" if from_live_voice else "remote", "ts": _now_hm()},
+        )
         await self._send_encrypted(client, {"type": "reply_start", "ts": _now_hm()})
 
         if self._on_remote_prompt_mirror is not None:
@@ -1363,8 +1866,33 @@ class RemoteControlService:
                     "elapsed_sec": elapsed,
                     "cwd": self._display_cwd(),
                     "ts": _now_hm(),
+                    "from_live_voice": from_live_voice,
                 }
             )
+            if from_live_voice and full_text.strip():
+                loop = self._loop
+                eff_epoch = self._live_tts_epoch if tts_epoch is None else tts_epoch
+                if loop is not None and loop.is_running() and eff_epoch == self._live_tts_epoch:
+                    async def _speak_summary() -> None:
+                        ve, _lm = self._ensure_voice_and_live()
+                        voice_cfg = self.config.data.get("voice", {})
+                        if not bool(voice_cfg.get("speak_completions", True)):
+                            await self._send_encrypted(
+                                client,
+                                {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                            )
+                            return
+                        summary = await asyncio.to_thread(ve.generate_done_summary, prompt, full_text)
+                        if summary and eff_epoch == self._live_tts_epoch:
+                            await self._stream_rc_tts_async(
+                                client,
+                                summary,
+                                utterance_id or "reply",
+                                eff_epoch,
+                                speak_on_host=speak_on_host,
+                            )
+
+                    asyncio.run_coroutine_threadsafe(_speak_summary(), loop)
 
         self.engine.process_prompt_async(
             prompt=prompt,
@@ -1463,7 +1991,63 @@ class RemoteControlService:
             if "show_speech_bubble" in gp:
                 gw["show_speech_bubble"] = bool(gp["show_speech_bubble"])
 
+        live_enabled_patch: Optional[bool] = None
+        if isinstance(patch.get("live_mode"), dict):
+            lmp = patch["live_mode"]
+            if "enabled" in lmp:
+                live_enabled_patch = bool(lmp["enabled"])
+                self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
+                self.config.data.setdefault("voice", {})["enabled"] = live_enabled_patch
+
+        if isinstance(patch.get("voice"), dict):
+            vp = patch["voice"]
+            vc = self.config.data.setdefault("voice", {})
+            if "enabled" in vp:
+                live_enabled_patch = bool(vp["enabled"])
+                vc["enabled"] = live_enabled_patch
+                self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
+            if vp.get("backend") in ("auto", "vllm", "ollama"):
+                vc["backend"] = vp["backend"]
+            if vp.get("model") in VOICE_MODELS:
+                vc["model"] = vp["model"]
+            valid_voices = {k for k, _lbl in VOICE_CHOICES}
+            if vp.get("voice") in valid_voices:
+                vc["voice"] = vp["voice"]
+            if "vllm_tts_url" in vp and isinstance(vp["vllm_tts_url"], str):
+                vc["vllm_tts_url"] = vp["vllm_tts_url"].strip()[:200]
+            for vk in (
+                "speak_acknowledgements",
+                "wake_word_only",
+                "barge_in",
+                "speak_progress",
+                "speak_completions",
+                "stream_tts",
+            ):
+                if vk in vp:
+                    vc[vk] = bool(vp[vk])
+
+        if isinstance(patch.get("desktop_control"), dict):
+            dp = patch["desktop_control"]
+            dc = self.config.data.setdefault("desktop_control", {})
+            if dp.get("vision_model") in VISION_MODELS:
+                dc["vision_model"] = dp["vision_model"]
+            valid_backends = {k for k, _lbl in DESKTOP_BACKENDS}
+            if dp.get("backend") in valid_backends:
+                dc["backend"] = dp["backend"]
+            if "use_atspi_invoke" in dp:
+                dc["use_atspi_invoke"] = bool(dp["use_atspi_invoke"])
+            if "max_steps" in dp:
+                try:
+                    dc["max_steps"] = max(3, min(25, int(dp["max_steps"])))
+                except (ValueError, TypeError):
+                    pass
+
         self.config.save(notify=True)
+        if live_enabled_patch is not None and self._owns_live_mode and self._live_mode is not None:
+            if live_enabled_patch and not self._live_mode.is_active:
+                threading.Thread(target=self._live_mode.start, daemon=True).start()
+            elif not live_enabled_patch and self._live_mode.is_active:
+                threading.Thread(target=self._live_mode.stop, daemon=True).start()
 
     # ── State snapshot helpers ───────────────────────────────────────────────
     def _build_experiences_payload(self) -> Dict[str, Any]:
@@ -1502,6 +2086,13 @@ class RemoteControlService:
             "cwd": self._display_cwd(),
             "telemetry": telemetry,
             "config": self._public_config(self.config.data),
+            "live": self._build_live_snapshot(),
+            "live_catalog": {
+                "voice_choices": [[k, lbl] for k, lbl in VOICE_CHOICES],
+                "voice_models": list(VOICE_MODELS),
+                "vision_models": list(VISION_MODELS),
+                "desktop_backends": [[k, lbl] for k, lbl in DESKTOP_BACKENDS],
+            },
             "history": list(self.engine.memory.get("history", []))[-24:],
             "activity": list(self._activity),
             "skills": skills,
@@ -1521,11 +2112,37 @@ class RemoteControlService:
     @staticmethod
     def _public_config(data: Dict[str, Any]) -> Dict[str, Any]:
         cf = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
+        lm = data.get("live_mode") or {}
+        vc = data.get("voice") or {}
+        dc = data.get("desktop_control") or {}
+        live_on = bool(lm.get("enabled", False) or vc.get("enabled", False))
         return {
             "permissions": data.get("permissions", {}),
             "agent": {"model": data.get("agent", {}).get("model", "gemini-2.5-pro")},
             "learning": data.get("learning", {}),
             "ghost_widget": data.get("ghost_widget", {}),
+            "live_mode": {
+                "enabled": live_on,
+            },
+            "voice": {
+                "enabled": live_on,
+                "backend": str(vc.get("backend") or "auto"),
+                "model": str(vc.get("model") or "lfm3-audio:2b"),
+                "voice": str(vc.get("voice") or "female-american-english"),
+                "vllm_tts_url": str(vc.get("vllm_tts_url") or ""),
+                "speak_acknowledgements": bool(vc.get("speak_acknowledgements", True)),
+                "wake_word_only": bool(vc.get("wake_word_only", False)),
+                "barge_in": bool(vc.get("barge_in", True)),
+                "speak_progress": bool(vc.get("speak_progress", True)),
+                "speak_completions": bool(vc.get("speak_completions", True)),
+                "stream_tts": bool(vc.get("stream_tts", True)),
+            },
+            "desktop_control": {
+                "vision_model": str(dc.get("vision_model") or "lfm3-vl:2b"),
+                "backend": str(dc.get("backend") or "auto"),
+                "use_atspi_invoke": bool(dc.get("use_atspi_invoke", False)),
+                "max_steps": int(dc.get("max_steps", 10) or 10),
+            },
             "remote": {
                 "cloudflare_tunnel": {
                     "enabled": bool(cf.get("enabled", False)),

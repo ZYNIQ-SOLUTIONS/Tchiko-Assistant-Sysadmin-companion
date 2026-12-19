@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Tchiko Experience Tool: Play (play)
+
+Learned from: Play.
+Origin: Play.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+STEPS: List[str] = [
+    "python3 - <<'EOF'\nfrom gi.repository import Gio, GLib\n\nbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)\nnames = bus.call_sync(\n    \"org.freedesktop.DBus\", \"/org/freedesktop/DBus\", \"org.freedesktop.DBus\",\n    \"ListNames\", None, None, Gio.DBusCallFlags.NONE, 3000, None\n).unpack()[0]\nmpris = [n for n in names if n.startswith(\"org.mpris.MediaPlayer2.\")]\nprint(\"MPRIS:\", mpris)\nfor m in mpris:\n    try:\n        proxy = Gio.DBusProxy.new_sync(\n            bus, Gio.DBusProxyFlags.NONE, None,\n            m, \"/org/mp\u2026",
+    "python3 - <<'EOF'\nimport os, fcntl, struct, time\n\n# Linux uinput constants\nUI_SET_EVBIT   = 0x40045564\nUI_SET_KEYBIT  = 0x40045565\nUI_SET_ABSBIT  = 0x40045567\nUI_DEV_SETUP   = 0x405c5503\nUI_ABS_SETUP   = 0x401c5504\nUI_DEV_CREATE  = 0x5501\nUI_DEV_DESTROY = 0x5502\n\nEV_SYN = 0x00\nEV_KEY = 0x01\nEV_ABS = 0x03\nSYN_REPORT = 0x00\nBTN_LEFT = 0x110\nABS_X = 0x00\nABS_Y = 0x01\n\nfd = os.open(\"/dev/uinput\", os.O_WRONLY | os.O_NONBLOCK)\ntry:\n    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)\n    fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_L\u2026",
+    "python3 - <<'EOF'\nfrom gi.repository import Gio, GLib\nbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)\nproxy = Gio.DBusProxy.new_sync(\n    bus, Gio.DBusProxyFlags.NONE, None,\n    \"org.freedesktop.portal.Desktop\",\n    \"/org/freedesktop/portal/desktop\",\n    \"org.freedesktop.portal.Screenshot\",\n    None\n)\nresult = {}\nloop = GLib.MainLoop()\ndef on_response(conn, sender, path, iface, sig, params):\n    code, res = params.unpack()\n    result[\"code\"] = code\n    result[\"uri\"] = res.get(\"uri\")\n    loop.quit()\nreq_pa\u2026"
+]
+_SHELL_META = ("|", ">", "<", "&&", "||", ";", "$", "*", "?", "~", "`")
+
+
+def _exec_step(cmd: str, cwd: str) -> subprocess.CompletedProcess[str]:
+    if not any(m in cmd for m in _SHELL_META):
+        try:
+            argv = shlex.split(cmd)
+            if argv:
+                return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=120)
+        except Exception:
+            pass
+    return subprocess.run(["/bin/bash", "-c", cmd], cwd=cwd, capture_output=True, text=True, timeout=120)
+
+
+def run(params: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    cwd = os.path.expanduser(str(params.get("cwd") or "~"))
+    if not os.path.isdir(cwd):
+        cwd = str(Path.home())
+
+    if dry_run:
+        return {
+            "ok": True,
+            "summary": f"Dry-run OK: {len(STEPS)} step(s) validated for play.",
+            "details": "\n".join(f"{i + 1}. {cmd}" for i, cmd in enumerate(STEPS)),
+        }
+
+    outputs: List[str] = []
+    for idx, cmd in enumerate(STEPS, 1):
+        proc = _exec_step(cmd, cwd)
+        snippet = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        outputs.append(f"[Step {idx}/{len(STEPS)}] $ {cmd} (exit={proc.returncode})\n{snippet[:800]}")
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "summary": f"Step {idx} failed with exit code {proc.returncode}",
+                "details": "\n\n".join(outputs),
+            }
+
+    return {
+        "ok": True,
+        "summary": f"Completed play ({len(STEPS)} step(s) verified).",
+        "details": "\n\n".join(outputs),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Play")
+    parser.add_argument("--params", default="{}", help="JSON parameters")
+    parser.add_argument("--dry-run", action="store_true", help="Validate without mutating host")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in smoke check")
+    args = parser.parse_args()
+
+    try:
+        params = json.loads(args.params) if args.params else {}
+        if not isinstance(params, dict):
+            params = {}
+    except Exception:
+        params = {}
+
+    result = run(params, dry_run=(args.dry_run or args.self_test))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

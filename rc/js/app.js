@@ -1461,7 +1461,9 @@ class TchikoRCApp {
   }
 
   _finishStreamingReply(msg) {
-    const full = (msg.text || (this._stream && this._stream.raw) || '').trim();
+    const streamedClean = (this._stream && this._stream.raw ? this._stream.raw : '').trim();
+    const hasClar = Boolean(this._pendingClarification);
+    const full = (hasClar && this._stream ? streamedClean : (msg.text || streamedClean || '')).trim();
     const parts = [];
     if (msg.tools) parts.push(`${msg.tools} tool call${msg.tools === 1 ? '' : 's'}`);
     if (msg.elapsed_sec != null) {
@@ -1476,8 +1478,12 @@ class TchikoRCApp {
     if (this._stream) {
       if (this._stream.flushTimer) clearTimeout(this._stream.flushTimer);
       this._stream.chip.remove();
-      renderMarkdownInto(this._stream.content, full || '(no reply)', copyText);
-      this._populateFooter(this._stream.footer, full, meta);
+      if (full || !hasClar) {
+        renderMarkdownInto(this._stream.content, full || '(no reply)', copyText);
+      } else {
+        this._stream.content.innerHTML = '';
+      }
+      this._populateFooter(this._stream.footer, (msg.text || full), meta);
       targetWrap = this._stream.wrap;
       targetFooter = this._stream.footer;
       this._stream = null;
@@ -1530,7 +1536,13 @@ class TchikoRCApp {
 
     const head = document.createElement('div');
     head.className = 'clarify-head';
-    head.innerHTML = `<span class="tl-badge ask">CLARIFY</span><strong style="font-size:13px;">Quick question before I proceed</strong>`;
+    const badge = document.createElement('span');
+    badge.className = 'tl-badge ask';
+    badge.textContent = 'CLARIFY';
+    const title = document.createElement('strong');
+    title.style.fontSize = '13px';
+    title.textContent = payload.question || 'Quick question before I proceed';
+    head.append(badge, title);
     card.append(head);
 
     const detail = payload.context || payload.reason;

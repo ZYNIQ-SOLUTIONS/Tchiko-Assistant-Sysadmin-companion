@@ -1,0 +1,44 @@
+{
+  "slug": "install-tchikos-missing-packages",
+  "title": "Install Tchikos Missing Packages",
+  "description": "Learned from: install Tchikos missing packages",
+  "category": "networking",
+  "triggers": [
+    "install",
+    "install-tchikos-missing-packages",
+    "missing",
+    "packages",
+    "tchikos"
+  ],
+  "parameters": {
+    "cwd": {
+      "type": "string",
+      "description": "Working directory",
+      "default": "~"
+    }
+  },
+  "maturity": "DRAFT",
+  "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+  "version": 1,
+  "enabled": false,
+  "source_prompt": "install Tchikos missing packages",
+  "created_at": 1797617408.500924,
+  "updated_at": 1797617443.3370345,
+  "stats": {
+    "runs": 1,
+    "successes": 1,
+    "failures": 0,
+    "consecutive_failures": 0,
+    "recoveries": 0,
+    "avg_duration_ms": 4938,
+    "last_run_at": 1797617443.3370345,
+    "last_error": ""
+  },
+  "evolution_notes": [
+    {
+      "version": 1,
+      "ts": 1797617408.500924,
+      "note": "Synthesized from verified multi-step episode"
+    }
+  ]
+}

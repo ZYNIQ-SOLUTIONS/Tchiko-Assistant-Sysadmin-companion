@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
+from tchiko.agent_engine import TchikoAgentEngine
+from tchiko.config_manager import ConfigManager
 from tchiko.conversation import (
+    AskUserStreamFilter,
     ConversationAnalyzer,
     PendingTask,
     extract_suggested_command,
@@ -13,6 +20,8 @@ from tchiko.conversation import (
     parse_ask_user_tag,
     strip_ask_user_tags,
 )
+from tchiko.system_tools import LinuxSystemToolkit
+from tchiko.ui_theme import strip_hidden_blocks
 
 
 class TestConversationAnalyzer(unittest.TestCase):
@@ -166,6 +175,120 @@ class TestConversationAnalyzer(unittest.TestCase):
         dec_anaph = self.analyzer.analyze("try it", memory={"last_suggested_command": "ss -tulnp"})
         self.assertEqual(dec_anaph.kind, "anaphora_command")
         self.assertEqual(dec_anaph.suggested_command, "ss -tulnp")
+
+    def test_parse_ask_user_handles_apostrophes_gt_and_ignores_code_fences(self) -> None:
+        raw = (
+            "```bash\n# Command that would install the missing apt packages\n"
+            "pkexec apt install -y python3-gi-cairo ydotool wtype grim\n```\n\n"
+            "Which requirements would you like me to install?\n\n"
+            '<ask_user question="Which of Tchiko\'s requirements (count > 0) should I install?">\n'
+            "  <option>Install Tchiko's missing apt packages (python3-gi-cairo, ydotool, wtype, grim)</option>\n"
+            "  <option>Install only python3-gi-cairo</option>\n"
+            "  <option>Sync Tchiko's full Python env (uv sync / pyproject.toml)</option>\n"
+            "  <option>Install requirements for a different project (tell me which)</option>\n"
+            "</ask_user>"
+        )
+        req = parse_ask_user_tag(raw, original_prompt="install requirements")
+        self.assertIsNotNone(req)
+        assert req is not None
+        self.assertEqual(req.question, "Which of Tchiko's requirements (count > 0) should I install?")
+        self.assertEqual(len(req.options), 4)
+        self.assertIn("Tchiko's missing apt packages", req.options[0])
+        stripped = strip_ask_user_tags(raw)
+        self.assertNotIn("<ask_user", stripped)
+        self.assertNotIn("<option>", stripped)
+        self.assertIn("Which requirements would you like me to install?", stripped)
+
+        # Code-fenced example must not be parsed as an action or stripped
+        fenced_only = 'Example:\n```xml\n<ask_user question="Demo?"><option>Yes</option></ask_user>\n```'
+        self.assertIsNone(parse_ask_user_tag(fenced_only))
+        self.assertIn("<ask_user", strip_ask_user_tags(fenced_only))
+
+    def test_stream_filter_suppresses_ask_user_char_by_char(self) -> None:
+        payload = (
+            "Checking status < 5s.\n```xml\n<ask_user question=\"Keep\" />\n```\n"
+            "Which requirements would you like me to install?\n\n"
+            '<ask_user question="Which requirements should I install?">\n'
+            "<option>Install Tchiko's missing apt packages</option>\n"
+            "<option>Install only python3-gi-cairo</option>\n"
+            "</ask_user>"
+        )
+        flt = AskUserStreamFilter()
+        emitted = "".join(flt.feed(ch) for ch in payload) + flt.flush()
+        self.assertIn("Checking status < 5s.", emitted)
+        self.assertIn('<ask_user question="Keep" />', emitted)
+        self.assertIn("Which requirements would you like me to install?", emitted)
+        self.assertNotIn("Which requirements should I install?", emitted)
+        self.assertNotIn("<option>", emitted)
+
+    def test_agy_cli_turn_converts_ask_user_into_clarification_and_pending_task(self) -> None:
+        raw_agy_reply = (
+            "Which requirements would you like me to install?\n\n"
+            '<ask_user question="Which requirements should I install?">\n'
+            "  <option>Install Tchiko's missing apt packages (python3-gi-cairo, ydotool, wtype, grim)</option>\n"
+            "  <option>Install only python3-gi-cairo</option>\n"
+            "</ask_user>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            tk = LinuxSystemToolkit(cfg)
+            engine = TchikoAgentEngine(cfg, tk, experiences_dir=Path(tmp) / "exps")
+            engine.agy_bin = "/bin/true"
+
+            streamed_tokens: list[str] = []
+            clar_payloads: list[dict] = []
+            states: list[str] = []
+            completed: list[str] = []
+            phases: list[tuple[str, str]] = []
+
+            async def fake_agy_turn(prompt, conv_id, on_thought, on_tool_call, on_token, on_state_change):
+                flt = AskUserStreamFilter()
+                for part in (raw_agy_reply[:30], raw_agy_reply[30:95], raw_agy_reply[95:]):
+                    vis = flt.feed(part)
+                    if vis:
+                        on_token(vis)
+                rem = flt.flush()
+                if rem:
+                    on_token(rem)
+                return "ok", raw_agy_reply, "", {"prompt": prompt, "steps": []}
+
+            with patch.object(engine, "_agy_turn", side_effect=fake_agy_turn):
+                ok = asyncio.run(
+                    engine._run_agy_cli_stream_json(
+                        "install requirements",
+                        on_thought=lambda _: None,
+                        on_tool_call=lambda _n, _a: None,
+                        on_token=streamed_tokens.append,
+                        on_complete=completed.append,
+                        on_state_change=states.append,
+                        on_clarification_needed=clar_payloads.append,
+                        on_phase=lambda p, t: phases.append((p, t)),
+                    )
+                )
+
+            self.assertTrue(ok)
+            joined_stream = "".join(streamed_tokens)
+            self.assertNotIn("<ask_user", joined_stream)
+            self.assertNotIn("<option>", joined_stream)
+            self.assertEqual(len(clar_payloads), 1)
+            self.assertEqual(clar_payloads[0]["question"], "Which requirements should I install?")
+            self.assertEqual(len(clar_payloads[0]["options"]), 2)
+            self.assertEqual(states[-1], "thinking")
+            self.assertTrue(any(p == "ASK_USER" for p, _ in phases))
+            self.assertIsNotNone(engine.memory.get("pending_task"))
+            self.assertNotIn("<ask_user", completed[0])
+            self.assertIn("Quick Clarification", completed[0])
+
+    def test_ui_strip_hidden_blocks_formats_legacy_ask_user_xml(self) -> None:
+        legacy = (
+            "Pick one:\n"
+            '<ask_user question="Which option?"><option>Alpha</option><option>Beta</option></ask_user>'
+        )
+        rendered = strip_hidden_blocks(legacy)
+        self.assertNotIn("<ask_user", rendered)
+        self.assertNotIn("<option>", rendered)
+        self.assertIn("Which option?", rendered)
+        self.assertIn("Alpha", rendered)
 
 
 if __name__ == "__main__":

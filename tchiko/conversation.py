@@ -9,11 +9,12 @@ Provides:
 
 from __future__ import annotations
 
+import html
 import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 PENDING_TASK_TTL_SEC = 15 * 60  # 15 minutes before a stale clarification auto-expires
@@ -185,45 +186,59 @@ def extract_suggested_command(assistant_text: str) -> str:
     return ""
 
 
-def parse_ask_user_tag(text: str, original_prompt: str = "") -> Optional[ClarificationRequest]:
-    """Parse an `<ask_user question="..." context="..."><option>...</option></ask_user>` block."""
-    if not text:
-        return None
-    # Self-closing form: <ask_user question="..." />
-    m_sc = re.search(
-        r'<ask_user\s+([^>]*?)\s*/\s*>',
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    attrs_str = ""
-    body = ""
-    if m_sc:
-        attrs_str = m_sc.group(1)
-    else:
-        m_full = re.search(
-            r'<ask_user(?:\s+([^>]*?))?>(.*?)</ask_user>',
-            text,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if not m_full:
-            return None
-        attrs_str = m_full.group(1) or ""
-        body = m_full.group(2) or ""
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+_ASK_ATTRS_PAT = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""
+_ASK_SELF_CLOSING_RE = re.compile(
+    rf"<ask_user(?=\s|/)({_ASK_ATTRS_PAT})/\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_ASK_FULL_RE = re.compile(
+    rf"<ask_user(?=\s|>)({_ASK_ATTRS_PAT})>(.*?)</ask_user\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
-    q_match = re.search(r'question=["\']([^"\']+)["\']', attrs_str, flags=re.IGNORECASE)
-    c_match = re.search(r'(?:context|reason)=["\']([^"\']+)["\']', attrs_str, flags=re.IGNORECASE)
-    question = (q_match.group(1).strip() if q_match else "").strip()
-    context = (c_match.group(1).strip() if c_match else "").strip()
+
+def _apply_outside_fences(text: str, transform: Any) -> str:
+    """Apply `transform(segment)` only to prose segments outside fenced ``` code blocks."""
+    if "```" not in text:
+        return transform(text)
+    parts: List[str] = []
+    pos = 0
+    for m in _FENCED_CODE_RE.finditer(text):
+        if m.start() > pos:
+            parts.append(transform(text[pos : m.start()]))
+        parts.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        parts.append(transform(text[pos:]))
+    return "".join(parts)
+
+
+def _parse_single_ask_user_match(
+    attrs_str: str,
+    body: str,
+    original_prompt: str = "",
+) -> Optional[ClarificationRequest]:
+    q_match = re.search(r"""question\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs_str, flags=re.IGNORECASE)
+    c_match = re.search(
+        r"""(?:context|reason)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+        attrs_str,
+        flags=re.IGNORECASE,
+    )
+    raw_q = (q_match.group(1) if q_match and q_match.group(1) is not None else (q_match.group(2) if q_match else "")) or ""
+    raw_c = (c_match.group(1) if c_match and c_match.group(1) is not None else (c_match.group(2) if c_match else "")) or ""
+    question = html.unescape(raw_q).strip()
+    context = html.unescape(raw_c).strip()
 
     options = [
-        m.group(1).strip()
-        for m in re.finditer(r'<option>(.*?)</option>', body, flags=re.IGNORECASE | re.DOTALL)
-        if m.group(1).strip()
+        html.unescape(m.group(1)).strip()
+        for m in re.finditer(r"<option>(.*?)</option>", body, flags=re.IGNORECASE | re.DOTALL)
+        if html.unescape(m.group(1)).strip()
     ]
     if not question:
         # Allow plain text inside <ask_user> when no attribute was provided
-        plain = re.sub(r'<option>.*?</option>', '', body, flags=re.IGNORECASE | re.DOTALL).strip()
-        question = plain
+        plain = re.sub(r"<option>.*?</option>", "", body, flags=re.IGNORECASE | re.DOTALL).strip()
+        question = html.unescape(plain).strip()
     if not question:
         return None
 
@@ -236,16 +251,170 @@ def parse_ask_user_tag(text: str, original_prompt: str = "") -> Optional[Clarifi
     )
 
 
+def parse_ask_user_tag(text: str, original_prompt: str = "") -> Optional[ClarificationRequest]:
+    """Parse an `<ask_user question="..." context="..."><option>...</option></ask_user>` block."""
+    if not text:
+        return None
+    prose_only = _FENCED_CODE_RE.sub("", text) if "```" in text else text
+    m_full = _ASK_FULL_RE.search(prose_only)
+    if m_full:
+        return _parse_single_ask_user_match(m_full.group(1) or "", m_full.group(2) or "", original_prompt)
+    m_sc = _ASK_SELF_CLOSING_RE.search(prose_only)
+    if m_sc:
+        return _parse_single_ask_user_match(m_sc.group(1) or "", "", original_prompt)
+    return None
+
+
 def strip_ask_user_tags(text: str) -> str:
     """Remove `<ask_user>...</ask_user>` or `<ask_user ... />` tags from visible prose."""
-    cleaned = re.sub(
-        r'<ask_user(?:\s+[^>]*)?>.*?</ask_user>',
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    cleaned = re.sub(r'<ask_user\s+[^>]*?/\s*>', "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-    return cleaned.strip()
+    if not text:
+        return ""
+
+    def _strip(seg: str) -> str:
+        s = _ASK_FULL_RE.sub("", seg)
+        return _ASK_SELF_CLOSING_RE.sub("", s)
+
+    return _apply_outside_fences(text, _strip).strip()
+
+
+def format_ask_user_tags_as_markdown(text: str) -> str:
+    """Convert any raw `<ask_user>` XML blocks outside code fences into clean readable Markdown."""
+    if not text or "<ask_user" not in text.lower():
+        return text
+
+    def _replace_full(m: "re.Match[str]") -> str:
+        clar = _parse_single_ask_user_match(m.group(1) or "", m.group(2) or "")
+        return ("\n\n" + clar.format_markdown() + "\n\n") if clar else ""
+
+    def _replace_sc(m: "re.Match[str]") -> str:
+        clar = _parse_single_ask_user_match(m.group(1) or "", "")
+        return ("\n\n" + clar.format_markdown() + "\n\n") if clar else ""
+
+    def _convert(seg: str) -> str:
+        s = _ASK_FULL_RE.sub(_replace_full, seg)
+        return _ASK_SELF_CLOSING_RE.sub(_replace_sc, s)
+
+    return _apply_outside_fences(text, _convert).strip()
+
+
+class AskUserStreamFilter:
+    """Stateful token-stream filter that suppresses `<ask_user>` XML tags in real time.
+
+    Passes normal prose and fenced ``` code blocks through immediately so streaming UI,
+    speech bubbles, and live Voice TTS never display or speak raw `<ask_user>` tags.
+    """
+
+    _TAG_PREFIX = "<ask_user"
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_fence: bool = False
+        self._in_open_tag: bool = False
+        self._in_body: bool = False
+
+    @staticmethod
+    def _find_unquoted_gt(s: str) -> int:
+        quote: Optional[str] = None
+        for idx, ch in enumerate(s):
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == ">":
+                return idx
+        return -1
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: List[str] = []
+
+        while self._buf:
+            if self._in_open_tag:
+                gt = self._find_unquoted_gt(self._buf)
+                if gt == -1:
+                    break
+                before_gt = self._buf[:gt].rstrip()
+                self_closing = before_gt.endswith("/")
+                self._buf = self._buf[gt + 1 :]
+                self._in_open_tag = False
+                if not self_closing:
+                    self._in_body = True
+                continue
+
+            if self._in_body:
+                m_close = re.search(r"</ask_user\s*>", self._buf, flags=re.IGNORECASE)
+                if m_close:
+                    self._buf = self._buf[m_close.end() :]
+                    self._in_body = False
+                    continue
+                # Retain only a short tail in case `</ask_user>` spans chunk boundaries
+                if len(self._buf) > 20:
+                    self._buf = self._buf[-20:]
+                break
+
+            fence_idx = self._buf.find("```")
+            lt_idx = -1 if self._in_fence else self._buf.find("<")
+
+            if fence_idx != -1 and (lt_idx == -1 or fence_idx < lt_idx):
+                out.append(self._buf[: fence_idx + 3])
+                self._buf = self._buf[fence_idx + 3 :]
+                self._in_fence = not self._in_fence
+                continue
+
+            if lt_idx != -1:
+                if lt_idx > 0:
+                    out.append(self._buf[:lt_idx])
+                    self._buf = self._buf[lt_idx:]
+                low = self._buf.lower()
+                plen = len(self._TAG_PREFIX)
+                if len(low) < plen:
+                    if self._TAG_PREFIX.startswith(low):
+                        break
+                    out.append("<")
+                    self._buf = self._buf[1:]
+                    continue
+                if len(low) == plen:
+                    if low == self._TAG_PREFIX:
+                        break
+                    out.append("<")
+                    self._buf = self._buf[1:]
+                    continue
+                if low.startswith(self._TAG_PREFIX) and (low[plen].isspace() or low[plen] in (">", "/")):
+                    self._in_open_tag = True
+                    self._buf = self._buf[plen:]
+                    continue
+                out.append("<")
+                self._buf = self._buf[1:]
+                continue
+
+            # Neither ``` nor unmasked `<` found; hold up to 2 trailing backticks for split ``` fences
+            hold = 0
+            if self._buf.endswith("``"):
+                hold = 2
+            elif self._buf.endswith("`"):
+                hold = 1
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                out.append(self._buf[:emit_len])
+                self._buf = self._buf[emit_len:]
+            break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_open_tag or self._in_body:
+            self._buf = ""
+            self._in_open_tag = False
+            self._in_body = False
+            return ""
+        rem = self._buf
+        self._buf = ""
+        if rem.lower().startswith(self._TAG_PREFIX):
+            return ""
+        return rem
 
 
 def is_anaphoric_run_target(cmd_candidate: str) -> bool:

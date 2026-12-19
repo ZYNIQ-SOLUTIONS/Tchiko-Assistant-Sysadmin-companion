@@ -1,6 +1,6 @@
 {
-  "updated_at": 1797546963.7719572,
-  "count": 9,
+  "updated_at": 1797681524.9645588,
+  "count": 18,
   "items": [
     {
       "slug": "now-turn-fans-light",
@@ -14,6 +14,17 @@
       "success_rate": 1.0
     },
     {
+      "slug": "open-was-land-navigate",
+      "title": "Open Was Land Navigate",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 1,
+      "success_rate": 0.0
+    },
+    {
       "slug": "disk-space-auditor",
       "title": "Disk & Directory Space Auditor",
       "category": "system",
@@ -25,9 +36,64 @@
       "success_rate": 1.0
     },
     {
+      "slug": "google-youtube-music-navigate",
+      "title": "Google Youtube Music Navigate",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
       "slug": "install-obsidian",
       "title": "Install Obsidian",
       "category": "packages",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "install-requirements-clarification-questio",
+      "title": "Install Requirements Clarification Questio",
+      "category": "packages",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "nice-then-switch-grok",
+      "title": "Nice Then Switch Grok",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "okay-hear-now-let",
+      "title": "Okay Hear Now Let",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-chrome-chrome-browser",
+      "title": "Open Chrome Chrome Browser",
+      "category": "files",
       "maturity": "VERIFIED",
       "risk_tier": "MUTATING_LOCAL",
       "version": 1,
@@ -47,8 +113,8 @@
       "success_rate": 1.0
     },
     {
-      "slug": "open-was-land-navigate",
-      "title": "Open Was Land Navigate",
+      "slug": "play",
+      "title": "Play",
       "category": "networking",
       "maturity": "VERIFIED",
       "risk_tier": "MUTATING_LOCAL",
@@ -80,15 +146,48 @@
       "success_rate": 1.0
     },
     {
+      "slug": "told",
+      "title": "Told",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "what-see-using-mouse",
+      "title": "What See Using Mouse",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
       "slug": "install-openrgb",
       "title": "Install Openrgb",
       "category": "packages",
       "maturity": "DRAFT",
       "risk_tier": "PRIVILEGED_DESTRUCTIVE",
       "version": 1,
-      "enabled": true,
+      "enabled": false,
       "runs": 3,
       "success_rate": 0.6667
+    },
+    {
+      "slug": "install-tchikos-missing-packages",
+      "title": "Install Tchikos Missing Packages",
+      "category": "networking",
+      "maturity": "DRAFT",
+      "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+      "version": 1,
+      "enabled": false,
+      "runs": 1,
+      "success_rate": 1.0
     },
     {
       "slug": "try-open-mozilla-using",
@@ -97,7 +196,7 @@
       "maturity": "DRAFT",
       "risk_tier": "PRIVILEGED_DESTRUCTIVE",
       "version": 1,
-      "enabled": true,
+      "enabled": false,
       "runs": 0,
       "success_rate": 0.0
     }

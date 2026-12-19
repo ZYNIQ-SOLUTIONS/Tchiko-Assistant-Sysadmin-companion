@@ -50,7 +50,7 @@ CSP_HEADER = (
     "img-src 'self' data: blob:; "
     "connect-src 'self' wss: ws:; "
     "font-src 'self' data:; "
-    "media-src 'self' blob:; "
+    "media-src 'self' data: blob:; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "frame-ancestors 'none'"
@@ -661,7 +661,7 @@ class RemoteHttpWsServer:
             "X-Content-Type-Options: nosniff\r\n"
             "X-Frame-Options: DENY\r\n"
             "Referrer-Policy: no-referrer\r\n"
-            "Permissions-Policy: camera=(self)\r\n"
+            "Permissions-Policy: camera=(self), microphone=(self)\r\n"
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")

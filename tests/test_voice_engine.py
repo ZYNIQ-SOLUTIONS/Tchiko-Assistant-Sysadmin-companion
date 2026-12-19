@@ -14,12 +14,16 @@ from tchiko.config_manager import ConfigManager
 from tchiko.voice_engine import (
     VOICE_CHOICES,
     TchikoVoiceEngine,
+    UtteranceTurnCoalescer,
     _PersistentPCMPlayer,
+    combine_utterance_segments,
     compute_pcm16_rms,
     compute_pcm16_zcr,
     detect_instant_voice_control,
     has_wake_word,
+    is_bare_wake_phrase,
     is_stt_hallucination,
+    is_utterance_incomplete,
     is_voice_like_frame,
     normalize_transcript,
     pcm16_to_wav_bytes,
@@ -240,6 +244,66 @@ class TestVoiceEngineUnit(unittest.TestCase):
         self.assertFalse(self.engine._is_self_echo("check my disk space", now=now))
         # Expired echo window (>2.2s) allows even matching words
         self.assertFalse(self.engine._is_self_echo("anything else", now=now + 3.0))
+
+    def test_utterance_coalescing_combines_fragmented_pauses_into_one_turn(self) -> None:
+        import time
+
+        self.assertTrue(is_bare_wake_phrase("Hey Tchiko"))
+        self.assertTrue(is_bare_wake_phrase("Hey, Chico."))
+        self.assertFalse(is_bare_wake_phrase("Hey Tchiko open firefox"))
+
+        self.assertTrue(is_utterance_incomplete("open firefox and"))
+        self.assertTrue(is_utterance_incomplete("can you check"))
+        self.assertFalse(is_utterance_incomplete("open firefox and navigate to facebook"))
+
+        self.assertEqual(
+            combine_utterance_segments(["Hey Tchiko", "Open Firefox.", "And navigate to Facebook."]),
+            "Open Firefox and navigate to Facebook.",
+        )
+
+        flushed: list[str] = []
+        coalescer = UtteranceTurnCoalescer(
+            on_flush=flushed.append,
+            get_complete_wait=lambda: 0.12,
+            get_incomplete_wait=lambda: 0.25,
+        )
+        # User says "Open Firefox." -> pauses 60ms -> resumes speaking before 120ms timer fires!
+        coalescer.add_segment("Open Firefox.")
+        time.sleep(0.06)
+        coalescer.notify_speech_started()
+        time.sleep(0.10)  # Longer than complete_wait, but paused because user is speaking!
+        self.assertEqual(flushed, [])
+        coalescer.add_segment("And navigate to Facebook.")
+        time.sleep(0.20)
+        self.assertEqual(flushed, ["Open Firefox and navigate to Facebook."])
+
+    def test_classify_voice_turn_separates_talk_from_tasks(self) -> None:
+        # Fast deterministic tasks -> must go to Gemini / Agent
+        for cmd in (
+            "open firefox and navigate to facebook",
+            "check my disk space",
+            "what's using port 8000",
+            "look at my screen",
+            "scroll down",
+            "/doctor",
+        ):
+            self.assertEqual(self.engine.classify_voice_turn(cmd), "task", f"Expected task for {cmd!r}")
+
+        # Fast deterministic casual talk -> stay local, never bother Gemini
+        for chat in ("hi", "how's it going?", "thanks so much", "tell me a joke", "cool!"):
+            self.assertEqual(self.engine.classify_voice_turn(chat), "talk", f"Expected talk for {chat!r}")
+
+        # Nuanced natural speech -> delegates to local semantic classifier
+        with patch.object(self.engine, "_quick_llm_humanize", return_value="TALK"):
+            self.assertEqual(
+                self.engine.classify_voice_turn("I have been coding all day and I feel tired"),
+                "talk",
+            )
+        with patch.object(self.engine, "_quick_llm_humanize", return_value="TASK"):
+            self.assertEqual(
+                self.engine.classify_voice_turn("my laptop fan has been spinning loudly lately"),
+                "task",
+            )
 
     @unittest.skipUnless(_ollama_has_lfm3_audio(), "Local Ollama lfm3-audio:2b not running")
     def test_live_lfm3_audio_tts_stt_and_humanized_flow(self) -> None:

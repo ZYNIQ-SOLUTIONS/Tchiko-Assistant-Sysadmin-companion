@@ -172,6 +172,214 @@ _BARE_WAKE_RE = re.compile(
 )
 
 
+_BARE_WAKE_ONLY_RE = re.compile(
+    rf"^(?:(?:hey|ok|okay|hi|yo)[,\s]+)?(?:{_TCHIKO_PHONETIC}|teacher)[\s,.:!?]*$",
+    re.IGNORECASE,
+)
+
+# Trailing words/phrases that strongly indicate the user paused mid-thought and isn't done yet
+_INCOMPLETE_TAIL_RE = re.compile(
+    r"(?:,|\.\.\.|—|-|"
+    r"\b(?:and|or|but|so|then|because|if|when|while|that|which|who|where|to|for|with|from|into|about|on|in|at|of|"
+    r"like|uh|um|erm|hmm|wait|hold on|also|actually|please|can you|could you|would you|i want to|i need to|"
+    r"let me|check|open|launch|install|remove|delete|fix|run|find|search|navigate|go))\s*$",
+    re.IGNORECASE,
+)
+
+# High-confidence system/desktop action patterns that definitely belong to the agent/Gemini
+_CLEAR_TASK_RE = re.compile(
+    r"(?:^[/\$]|"
+    r"\b(?:install|uninstall|remove|purge|upgrade|update|restart|reload|reboot|shutdown|kill|terminate|"
+    r"clean\s+up|cleanup|"
+    r"create\s+(?:a\s+)?(?:file|folder|dir|directory|project|script|ssh|key)|"
+    r"write\s+(?:a\s+)?(?:file|script|code|python|bash)|edit\s+(?:the\s+)?file|"
+    r"delete\s+(?:the\s+)?(?:file|files|folder|dir|log|logs|cache)|"
+    r"open\s+(?:firefox|chrome|chromium|brave|edge|browser|terminal|code|vscode|settings|files|obsidian|spotify|discord|slack|calculator)|"
+    r"launch\s+[a-z0-9._-]+|navigate\s+to|go\s+to\s+\S+\.\S+|"
+    r"diagnose|audit|scan|vacuum|rotate\s+logs|"
+    r"check\s+(?:my\s+)?(?:disk|ram|memory|cpu|gpu|port|ports|docker|container|containers|service|services|logs|nginx|postgres|git|network|wifi|ip|battery|temp|temps|temperature|temperatures|processes|system)|"
+    r"what(?:'s| is)\s+(?:using|on)\s+port\s+\d+|"
+    r"systemctl|docker\s+|kubectl|apt\s+|apt-get|snap\s+|flatpak|git\s+|ssh\s+|chmod|chown|grep\s+|find\s+|"
+    r"scroll\s+(?:up|down)|click\s+on|double\s+click|right\s+click|close\s+(?:this\s+)?(?:tab|window)|new\s+tab|copy\s+that|paste|screenshot)\b)",
+    re.IGNORECASE,
+)
+
+_CLEAR_TALK_RE = re.compile(
+    r"^(?:hi+|hey+|hello+|yo+|sup|what'?s\s+up|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+doing)?|how'?s\s+(?:it\s+going|everything)|"
+    r"thanks?(?:\s+you)?(?:\s+(?:so\s+much|a\s+lot|buddy|tchiko))?|"
+    r"haha+|lol|nice|cool|awesome|great|good\s+job|well\s+done|okay|ok|got\s+it|makes\s+sense|i\s+see|alright|bye|goodbye|"
+    r"who\s+are\s+you|what\s+can\s+you\s+do|tell\s+me\s+a\s+joke|are\s+you\s+(?:there|listening|awake|ready))[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+
+def is_bare_wake_phrase(text: str) -> bool:
+    """Return True if the user only said the wake word ('Hey Tchiko') and hasn't spoken the command yet."""
+    return bool(_BARE_WAKE_ONLY_RE.match((text or "").strip()))
+
+
+def is_utterance_incomplete(text: str) -> bool:
+    """Heuristic check: True if the user appears to have paused mid-sentence / mid-command."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if is_bare_wake_phrase(t):
+        return True
+    # Strip trailing single period added by STT when evaluating trailing conjunctions/prepositions
+    probe = re.sub(r"\.$", "", t).strip() if not t.endswith("...") else t
+    if _INCOMPLETE_TAIL_RE.search(probe):
+        return True
+    # Single-word filler or starter ("well", "actually", "hey", "so")
+    words = probe.split()
+    if len(words) == 1 and words[0].lower() in ("well", "so", "um", "uh", "wait", "actually", "hey", "please", "tchiko"):
+        return True
+    return False
+
+
+def combine_utterance_segments(segments: List[str]) -> str:
+    """Combine multiple pause-separated voice segments into one clean, coherent utterance."""
+    cleaned: List[str] = []
+    for seg in segments:
+        s = re.sub(r"\s+", " ", (seg or "")).strip()
+        if not s or is_bare_wake_phrase(s):
+            continue
+        if cleaned:
+            prev = cleaned[-1]
+            # If previous segment ended with a trailing period added by STT and next starts with a
+            # continuation word ("and", "or", "to", "then", "because", "with", "using"), join smoothly.
+            if prev.endswith(".") and not prev.endswith("...") and re.match(
+                r"^(?:and|or|but|so|then|to|for|with|using|via|by|because|on|in|at|into|from)\b",
+                s,
+                re.IGNORECASE,
+            ):
+                cleaned[-1] = prev[:-1].rstrip()
+                s = s[0].lower() + s[1:] if len(s) > 1 and not s[:2].isupper() else s
+        cleaned.append(s)
+    return re.sub(r"\s+", " ", " ".join(cleaned)).strip()
+
+
+class UtteranceTurnCoalescer:
+    """Waits for natural human pauses and combines fragmented speech segments into one coherent turn.
+
+    - Cancels/pauses the flush timer immediately when the user resumes speaking (`notify_speech_started`).
+    - Holds longer (~1.55s) when the buffered text looks incomplete (trailing 'and', 'to', 'open', etc.).
+    - Uses a short grace window (~0.65s) when the text looks complete so rapid follow-up clauses
+      ("open Firefox" ... "and go to Facebook") merge into a single task instead of firing two tasks.
+    """
+
+    def __init__(
+        self,
+        on_flush: Callable[[str], None],
+        get_complete_wait: Optional[Callable[[], float]] = None,
+        get_incomplete_wait: Optional[Callable[[], float]] = None,
+        on_waiting: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._on_flush = on_flush
+        self._get_complete_wait = get_complete_wait or (lambda: 0.65)
+        self._get_incomplete_wait = get_incomplete_wait or (lambda: 1.55)
+        self._on_waiting = on_waiting
+
+        self._lock = threading.Lock()
+        self._segments: List[str] = []
+        self._timer: Optional[threading.Timer] = None
+        self._user_speaking = False
+        self._gen = 0
+
+    @property
+    def is_user_speaking(self) -> bool:
+        with self._lock:
+            return self._user_speaking
+
+    @property
+    def pending_text(self) -> str:
+        with self._lock:
+            return combine_utterance_segments(self._segments)
+
+    def notify_speech_started(self) -> None:
+        """Called by VAD as soon as the user starts speaking again — pauses any pending flush."""
+        with self._lock:
+            self._user_speaking = True
+            self._cancel_timer_locked()
+
+    def notify_speech_ended_no_text(self) -> None:
+        """Called if a speech burst produced no valid transcript — resumes pending flush if buffered."""
+        with self._lock:
+            self._user_speaking = False
+            if self._segments:
+                self._schedule_timer_locked()
+
+    def add_segment(self, text: str) -> None:
+        """Add a newly transcribed segment and schedule (or extend) the turn completion timer."""
+        seg = (text or "").strip()
+        with self._lock:
+            self._user_speaking = False
+            if seg and not is_bare_wake_phrase(seg):
+                self._segments.append(seg)
+            if not self._segments:
+                return
+            combined = combine_utterance_segments(self._segments)
+            incomplete = is_utterance_incomplete(combined)
+            self._schedule_timer_locked(incomplete=incomplete)
+        if incomplete and self._on_waiting is not None:
+            try:
+                self._on_waiting(combined)
+            except Exception:
+                pass
+
+    def flush_now(self) -> Optional[str]:
+        """Immediately flush and return the combined utterance (if any)."""
+        with self._lock:
+            self._cancel_timer_locked()
+            self._gen += 1
+            if not self._segments:
+                return None
+            combined = combine_utterance_segments(self._segments)
+            self._segments.clear()
+        if combined:
+            self._on_flush(combined)
+        return combined or None
+
+    def clear(self) -> None:
+        """Discard any buffered segments and cancel pending timers."""
+        with self._lock:
+            self._cancel_timer_locked()
+            self._gen += 1
+            self._segments.clear()
+            self._user_speaking = False
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _schedule_timer_locked(self, incomplete: Optional[bool] = None) -> None:
+        self._cancel_timer_locked()
+        self._gen += 1
+        my_gen = self._gen
+        combined = combine_utterance_segments(self._segments)
+        is_inc = is_utterance_incomplete(combined) if incomplete is None else incomplete
+        delay = self._get_incomplete_wait() if is_inc else self._get_complete_wait()
+        delay = max(0.05, float(delay))
+        t = threading.Timer(delay, self._on_timer_fire, args=(my_gen,))
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def _on_timer_fire(self, expected_gen: int) -> None:
+        with self._lock:
+            if expected_gen != self._gen or self._user_speaking or not self._segments:
+                return
+            combined = combine_utterance_segments(self._segments)
+            self._segments.clear()
+            self._timer = None
+        if combined:
+            try:
+                self._on_flush(combined)
+            except Exception:
+                pass
+
+
 def is_stt_hallucination(text: str) -> bool:
     """Return True if an STT transcript is a known silence/noise hallucination."""
     t = re.sub(r"\s+", " ", (text or "")).strip()
@@ -719,6 +927,12 @@ class TchikoVoiceEngine:
         self._awake_until = 0.0
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
+        self._turn_coalescer = UtteranceTurnCoalescer(
+            on_flush=self._dispatch_combined_turn,
+            get_complete_wait=lambda: max(0.15, min(2.0, float(self._voice_cfg().get("turn_combine_ms") or 650) / 1000.0)),
+            get_incomplete_wait=lambda: max(0.5, min(3.5, float(self._voice_cfg().get("incomplete_wait_ms") or 1550) / 1000.0)),
+            on_waiting=lambda _buf: self._emit_state("listening", "Listening (finish your thought)…"),
+        )
 
     # ── Config helpers ───────────────────────────────────────────────────────
     def _voice_cfg(self) -> dict:
@@ -912,6 +1126,7 @@ class TchikoVoiceEngine:
         was_active = self._active
         self._active = False
         self._stop_event.set()
+        self._turn_coalescer.clear()
         self._terminate_recorder()
         self.stop_speaking()
         if was_active:
@@ -972,16 +1187,16 @@ class TchikoVoiceEngine:
         )
 
     def _adaptive_silence_chunks(self, speech_chunks: int) -> int:
-        """Return snappy silence cutoff tailored to utterance length (short commands finish faster)."""
-        base_ms = max(320, min(1500, int(self._voice_cfg().get("silence_cutoff_ms") or 500)))
+        """Return natural silence cutoff tailored to utterance length (allows brief breathing pauses)."""
+        base_ms = max(350, min(1800, int(self._voice_cfg().get("silence_cutoff_ms") or 620)))
         speech_ms = speech_chunks * self.CHUNK_MS
-        if speech_ms < 1800:
-            target_ms = min(base_ms, 420)
+        if speech_ms < 1600:
+            target_ms = min(base_ms, 520)
         elif speech_ms > 4500:
-            target_ms = min(1500, int(base_ms * 1.35))
+            target_ms = min(1800, int(base_ms * 1.35))
         else:
             target_ms = base_ms
-        return max(12, int(target_ms / self.CHUNK_MS))
+        return max(14, int(target_ms / self.CHUNK_MS))
 
     def _listen_loop(self) -> None:
         """Continuously stream 20ms mic PCM, run RMS+ZCR adaptive VAD, and transcribe off-thread."""
@@ -1046,6 +1261,7 @@ class TchikoVoiceEngine:
                         pre_buf.append(chunk)
                         if barge_chunks >= 6:  # 120ms clear human voice over speaker
                             self.stop_speaking()
+                            self._turn_coalescer.notify_speech_started()
                             barge_chunks = 0
                             onset_chunks = 0
                             in_speech = True
@@ -1080,6 +1296,7 @@ class TchikoVoiceEngine:
                     if is_voice_like_frame(rms, zcr, threshold):
                         onset_chunks += 1
                         if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
+                            self._turn_coalescer.notify_speech_started()
                             in_speech = True
                             onset_chunks = 0
                             speech_frames = list(pre_buf)
@@ -1145,33 +1362,117 @@ class TchikoVoiceEngine:
         tail = norm_last[-120:]
         return norm_t in tail
 
+    def _dispatch_combined_turn(self, combined_text: str) -> None:
+        """Deliver a complete, coalesced user turn to `on_transcript`."""
+        if not combined_text or not self._active:
+            return
+        if self.on_transcript is not None:
+            try:
+                self.on_transcript(combined_text)
+            except Exception:
+                pass
+
     def _handle_captured_pcm(self, pcm_bytes: bytes, trim_thresh: float = 220.0) -> None:
         self._emit_state("transcribing", "Understanding…")
         trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=self.SAMPLE_RATE, threshold=trim_thresh, pad_ms=120)
         wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=self.SAMPLE_RATE, channels=1)
         raw_text = self.transcribe_wav(wav_bytes) or ""
         if not raw_text.strip():
+            self._turn_coalescer.notify_speech_ended_no_text()
             return
 
         # Wake-word gate (if enabled): require "Hey Tchiko" / "Tchiko" unless within 20s follow-up window
         wake_only = bool(self._voice_cfg().get("wake_word_only", False))
         now = time.monotonic()
         if wake_only and not has_wake_word(raw_text) and now > self._awake_until:
+            self._turn_coalescer.notify_speech_ended_no_text()
             return
         self._awake_until = now + 20.0
 
+        # If user only said "Hey Tchiko" and paused to think, stay awake & wait for their actual command!
+        if is_bare_wake_phrase(raw_text):
+            self._turn_coalescer.notify_speech_ended_no_text()
+            self._emit_state("hearing", "Listening for your command…")
+            return
+
         text = normalize_transcript(raw_text)
         if not text or len(text) < 2 or is_stt_hallucination(text):
+            self._turn_coalescer.notify_speech_ended_no_text()
             return
         if self._is_self_echo(text, now=now):
+            self._turn_coalescer.notify_speech_ended_no_text()
             return
         if not re.search(r"[A-Za-z0-9\u0600-\u06FF]", text):
+            self._turn_coalescer.notify_speech_ended_no_text()
             return
-        if self.on_transcript is not None:
-            try:
-                self.on_transcript(text)
-            except Exception:
-                pass
+
+        # Instant voice controls ("stop talking", "stop desktop control", "repeat that") execute immediately
+        if detect_instant_voice_control(text) is not None:
+            self._turn_coalescer.clear()
+            self._dispatch_combined_turn(text)
+            return
+
+        # Buffer & coalesce fragmented pauses into one coherent user turn before dispatching
+        self._turn_coalescer.add_segment(text)
+
+    def classify_voice_turn(self, text: str, history: Optional[List[dict]] = None) -> str:
+        """Understand whether a spoken turn is casual `'talk'` (handle locally in ~90ms)
+        or an actionable `'task'` (pass to Gemini / Antigravity SDK / system tools).
+
+        Uses fast deterministic rules (<1ms) first, then a ~35ms local GPU semantic check
+        (vLLM or Ollama `lfm3-audio:2b`) for natural human sentences. Defaults safely to `'task'`
+        if uncertain so real commands are never dropped.
+        """
+        from .desktop_agent import try_instant_desktop_action, try_smart_app_or_url_launch
+        from .live_mode import detect_execution_mode
+
+        clean = (text or "").strip()
+        if not clean:
+            return "talk"
+        if detect_execution_mode(clean) != "auto":
+            return "task"
+        if try_instant_desktop_action(clean) is not None or try_smart_app_or_url_launch(clean) is not None:
+            return "task"
+        if _CLEAR_TASK_RE.search(clean):
+            return "task"
+        if _CLEAR_TALK_RE.match(clean):
+            return "talk"
+
+        # Nuanced natural speech -> ask local GPU model (~35ms) whether it needs system tools / Gemini
+        hist_hint = ""
+        if history:
+            last_turns = [
+                f"{t.get('role')}: {str(t.get('content') or '')[:100]}"
+                for t in history[-2:]
+                if t.get("role") in ("user", "assistant")
+            ]
+            if last_turns:
+                hist_hint = "Recent context:\n" + "\n".join(last_turns) + "\n"
+
+        cls_prompt = (
+            "Reply with ONLY one word: TALK or TASK.\n"
+            "TALK = casual chat, feelings, jokes, reactions, opinions, or general knowledge questions (no PC action needed).\n"
+            "TASK = user asks you to run a command, open an app/website, check files/system/screen, or fix something on their PC.\n"
+            "Examples:\n"
+            "User: I'm tired today -> TALK\n"
+            "User: What is TCP vs UDP? -> TALK\n"
+            "User: Open Firefox -> TASK\n"
+            "User: My wifi keeps dropping, fix it -> TASK"
+        )
+        verdict = self._quick_llm_humanize(
+            cls_prompt,
+            f"{hist_hint}User: {clean}",
+            timeout=2,
+            max_tokens=4,
+            temperature=0.0,
+        )
+        if verdict:
+            head = verdict.strip().upper().split()[0].strip(".,!?:;")
+            if head == "TALK":
+                return "talk"
+            if head == "TASK":
+                return "task"
+        return "task"
 
     # ── Ollama / vLLM STT & Streaming PCM TTS ────────────────────────────────
     def _post_transcription(
@@ -1722,8 +2023,9 @@ class TchikoVoiceEngine:
             v_payload = {
                 "model": v_model,
                 "stream": True,
-                "max_tokens": 48,
+                "max_tokens": 60,
                 "temperature": 0.75,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": msgs,
             }
             v_parts: List[str] = []
@@ -1788,8 +2090,15 @@ class TchikoVoiceEngine:
         except Exception:
             return None
 
-    def _quick_llm_humanize(self, system_prompt: str, user_text: str, timeout: int = 4) -> Optional[str]:
-        """Ask local vLLM or Ollama `lfm3-audio:2b` for a super-fast 1-sentence humanized spoken line."""
+    def _quick_llm_humanize(
+        self,
+        system_prompt: str,
+        user_text: str,
+        timeout: int = 4,
+        max_tokens: int = 48,
+        temperature: float = 0.6,
+    ) -> Optional[str]:
+        """Ask local vLLM or Ollama `lfm3-audio:2b` for a super-fast 1-sentence line or classifier token."""
         vllm_chat = self._pick_vllm_chat_target()
         if vllm_chat is not None:
             v_url, v_model = vllm_chat
@@ -1800,8 +2109,9 @@ class TchikoVoiceEngine:
             v_payload = {
                 "model": v_model,
                 "stream": False,
-                "max_tokens": 48,
-                "temperature": 0.6,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_text},
@@ -1830,7 +2140,7 @@ class TchikoVoiceEngine:
             "model": self.model_name,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"num_predict": 48, "temperature": 0.6},
+            "options": {"num_predict": max_tokens, "temperature": temperature},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_text},

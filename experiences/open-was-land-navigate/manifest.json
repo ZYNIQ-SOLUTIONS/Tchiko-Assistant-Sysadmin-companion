@@ -24,16 +24,16 @@
   "enabled": true,
   "source_prompt": "Open was the land. Navigate to Facebook using the mouse cursor.",
   "created_at": 1797545655.434467,
-  "updated_at": 1797545655.434467,
+  "updated_at": 1797679769.256835,
   "stats": {
-    "runs": 0,
+    "runs": 1,
     "successes": 0,
-    "failures": 0,
-    "consecutive_failures": 0,
+    "failures": 1,
+    "consecutive_failures": 1,
     "recoveries": 0,
-    "avg_duration_ms": 0,
-    "last_run_at": 0.0,
-    "last_error": ""
+    "avg_duration_ms": 3144,
+    "last_run_at": 1797679769.256835,
+    "last_error": "Step 4 failed with exit code 1\n\n[Step 1/5] $ which ydotool xdotool wtype dotool python3; pgrep -af firefox | head -n 5; ls -l /dev/uinput 2>&1 (exit=0)\n/usr/bin/ydotool\n/usr/bin/wtype\n/usr/bin/python3\n3097723 /bin/bash -c which ydotool xdotool wtype dotool python3; pgrep -af firefox | head -n 5; ls "
   },
   "evolution_notes": [
     {

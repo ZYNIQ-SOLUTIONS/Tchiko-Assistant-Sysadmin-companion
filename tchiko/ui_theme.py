@@ -912,6 +912,7 @@ class RingGauge(Gtk.Image):
 
 # ── Markdown ─────────────────────────────────────────────────────────────────
 _HIDDEN_BLOCKS = re.compile(r"<(?:think|output)>.*?(?:</(?:think|output)>|$)", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_ASK_USER_RE = re.compile(r"<ask_user(?=\s|>|/)[\s\S]*$", re.IGNORECASE)
 _FENCE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n?(.*?)(?:```|$)", re.DOTALL)
 
 
@@ -923,7 +924,14 @@ def strip_hidden_blocks(text: str) -> str:
             text = parts[1]
         else:
             text = text.replace("<channel|>", "")
-    return _HIDDEN_BLOCKS.sub("", text)
+    cleaned = _HIDDEN_BLOCKS.sub("", text)
+    if "<ask_user" in cleaned.lower():
+        from .conversation import _apply_outside_fences, format_ask_user_tags_as_markdown
+
+        cleaned = format_ask_user_tags_as_markdown(cleaned)
+        if "<ask_user" in cleaned.lower():
+            cleaned = _apply_outside_fences(cleaned, lambda seg: _UNCLOSED_ASK_USER_RE.sub("", seg))
+    return cleaned
 
 
 def split_markdown_blocks(text: str) -> List[Tuple[str, str, str]]:

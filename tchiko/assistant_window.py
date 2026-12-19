@@ -32,6 +32,7 @@ from . import ui_theme as ui
 from .agent_engine import TchikoAgentEngine
 from .brain_view import BrainView
 from .config_manager import ConfigManager
+from .conversation import parse_ask_user_tag, strip_ask_user_tags
 from .svg_ghost_renderer import SvgGhostRenderer
 from .system_tools import LinuxSystemToolkit
 
@@ -531,8 +532,13 @@ class TchikoAssistantWindow(Gtk.Window):
                 )
                 reply.pack_start(head, False, False, 0)
                 body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-                body._raw_text = content_txt
-                self._render_reply(body, content_txt)
+                saved_clar = parse_ask_user_tag(content_txt)
+                clean_txt = strip_ask_user_tags(content_txt) if saved_clar is not None else content_txt
+                body._raw_text = clean_txt or (saved_clar.format_markdown() if saved_clar is not None else content_txt)
+                if clean_txt or saved_clar is None:
+                    self._render_reply(body, clean_txt)
+                if saved_clar is not None:
+                    self._render_clarification_card(body, saved_clar.to_dict())
                 reply.pack_start(body, False, False, 0)
                 self.feed_box.pack_start(reply, False, False, 0)
                 reply.show_all()
@@ -969,7 +975,7 @@ class TchikoAssistantWindow(Gtk.Window):
             on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
             on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
             on_token=_on_tok_fast,
-            on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id),
+            on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id, _full),
             on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
             on_approval_needed=lambda cmd, yes, no: GLib.idle_add(self._prompt_inline_approval, cmd, yes, no),
             on_clarification_needed=lambda payload, _id=tid: GLib.idle_add(self._on_clarification_needed, _id, payload),
@@ -1116,7 +1122,12 @@ class TchikoAssistantWindow(Gtk.Window):
             self._dispatch_prompt(answer)
 
         for idx, opt in enumerate(options[:5], 1):
-            btn = Gtk.Button(label=f"{idx}. {opt}")
+            btn = Gtk.Button()
+            btn_lbl = Gtk.Label(label=f"{idx}. {opt}", xalign=0.0)
+            btn_lbl.set_line_wrap(True)
+            btn_lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            btn_lbl.set_max_width_chars(54)
+            btn.add(btn_lbl)
             btn.get_style_context().add_class("tchiko-option-chip")
             btn.connect("clicked", lambda _b, ans=str(opt): _pick(ans))
             btn_flow.add(btn)
@@ -1214,16 +1225,25 @@ class TchikoAssistantWindow(Gtk.Window):
         self._mirror_to_bubble(current)
         return False
 
-    def _on_response_complete(self, tid: int) -> bool:
+    def _on_response_complete(self, tid: int, final_text: str = "") -> bool:
         task = self._active_tasks.pop(tid, None)
         if task is None:
             return False
         if task.flush_id is not None:
             GLib.source_remove(task.flush_id)
             task.flush_id = None
-        full_raw = "".join(task.tokens).strip()
-        task.content._raw_text = full_raw
-        self._render_reply(task.content, full_raw or "*(no reply)*")
+        streamed_raw = "".join(task.tokens).strip()
+        if task.pending_clarification is None:
+            fallback_clar = parse_ask_user_tag(streamed_raw or final_text, original_prompt=task.prompt)
+            if fallback_clar is not None:
+                task.pending_clarification = fallback_clar.to_dict()
+        full_raw = strip_ask_user_tags(streamed_raw) if streamed_raw else strip_ask_user_tags(final_text)
+        task.content._raw_text = strip_ask_user_tags(final_text) or full_raw
+        if full_raw or task.pending_clarification is None:
+            self._render_reply(task.content, full_raw or "*(no reply)*")
+        else:
+            for child in list(task.content.get_children()):
+                task.content.remove(child)
         if task.pending_exp_events:
             for ev in task.pending_exp_events:
                 self._render_experience_banner(task.content, ev)

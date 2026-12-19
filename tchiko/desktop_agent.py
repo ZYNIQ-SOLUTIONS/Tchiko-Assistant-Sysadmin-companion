@@ -1338,24 +1338,58 @@ class DesktopVisionAgent:
             getattr(self._controller, "is_remote_mcp", False)
         )
 
-    def _capture_frame(self) -> Optional[bytes]:
-        # 0. When controlling a remote MCP / Hugging Face screenenv sandbox, capture from MCP!
+    def capture_frame_jpeg(
+        self,
+        max_width: int = 960,
+        quality: int = 68,
+        allow_portal_fallback: bool = False,
+    ) -> Optional[bytes]:
+        """Capture a silent desktop JPEG frame for Live Vision or Tchiko RC streaming."""
         if self._is_remote_mcp_active():
-            remote_jpg = self._controller.capture_remote_jpeg(max_width=960, quality=72)
+            remote_jpg = self._controller.capture_remote_jpeg(max_width=max_width, quality=quality)
             if remote_jpg:
                 return remote_jpg
-        # 1. Instant (<1ms) live PipeWire video frame from RAM if Live Vision is armed (zero popups!)
         if self.screen_stream.is_running:
-            live = self.screen_stream.get_latest_jpeg(wait_sec=0.5)
+            live = self.screen_stream.get_latest_jpeg(wait_sec=0.25)
             if live:
                 return live
-        # 2. Silent in-memory JPEG capture (~120ms, zero popups)
-        jpg = capture_silent_jpeg(max_width=960, quality=72)
+        jpg = capture_silent_jpeg(max_width=max_width, quality=quality)
         if jpg:
             return jpg
-        # 3. Last-resort fallback: Wayland Portal Screenshot -> compact JPEG
-        png = capture_wayland_portal_png() or self.toolkit.capture_screen_png(max_width=960)
-        return resize_to_jpeg(png, max_width=960, quality=72) if png else None
+        if allow_portal_fallback:
+            png = capture_wayland_portal_png() or self.toolkit.capture_screen_png(max_width=max_width)
+            return resize_to_jpeg(png, max_width=max_width, quality=quality) if png else None
+        return None
+
+    def execute_remote_input(self, act: Dict[str, Any]) -> Tuple[bool, str]:
+        """Execute a direct pointer/keyboard action from Tchiko RC Live Mode (respects RBAC)."""
+        if not self.config.can_execute_capability("desktop_automation"):
+            return (
+                False,
+                "Enable 'Desktop Automation' or 'Full System Access' in Settings to allow remote pointer & keyboard control.",
+            )
+        kind = str(act.get("action") or "").strip().lower()
+        allowed = {"click", "double_click", "right_click", "move", "drag", "scroll", "type", "key", "hotkey"}
+        if kind not in allowed:
+            return False, f"Unsupported input action: {kind or 'empty'}"
+        ok_drv, drv_info = self._ensure_persistent_controller()
+        if not ok_drv:
+            return False, drv_info
+        try:
+            desc = self._controller.execute_action(act)
+            self.toolkit._append_audit_entry(
+                f"rc_live_{kind}",
+                desc,
+                ok=True,
+                risk_tier="MUTATING_LOCAL",
+                detail="source=tchiko_rc_live",
+            )
+            return True, desc
+        except Exception as exc:
+            return False, f"Input action failed: {exc}"
+
+    def _capture_frame(self) -> Optional[bytes]:
+        return self.capture_frame_jpeg(max_width=960, quality=72, allow_portal_fallback=True)
 
     def _query_vision_step(
         self,

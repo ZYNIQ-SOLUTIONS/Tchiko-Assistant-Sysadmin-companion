@@ -55,10 +55,14 @@ from .config_manager import (
     vllm_base_urls,
 )
 from .conversation import (
+    AskUserStreamFilter,
+    ClarificationRequest,
     ConversationAnalyzer,
     PendingTask,
     extract_suggested_command,
     is_anaphoric_run_target,
+    parse_ask_user_tag,
+    strip_ask_user_tags,
 )
 from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
 from .live_mode import detect_execution_mode, strip_execution_mode_hint
@@ -737,11 +741,18 @@ class TchikoAgentEngine:
 
                 thought_task = asyncio.create_task(_stream_thoughts())
                 tool_task = asyncio.create_task(_stream_tools())
+                ask_filter = AskUserStreamFilter()
 
                 async for token in response:
                     tok_str = str(token)
                     full_text.append(tok_str)
-                    on_token(tok_str)
+                    visible_chunk = ask_filter.feed(tok_str)
+                    if visible_chunk:
+                        on_token(visible_chunk)
+
+                rem_chunk = ask_filter.flush()
+                if rem_chunk:
+                    on_token(rem_chunk)
 
                 await asyncio.gather(thought_task, tool_task, return_exceptions=True)
 
@@ -751,6 +762,12 @@ class TchikoAgentEngine:
                 a for a in self._extract_tool_actions(sdk_reply) if a.get("tool") in ("desktop", "screen")
             ]
             if sdk_actions:
+                sdk_reply = re.sub(
+                    r"(<screen[^>]*/?>|<desktop.*?</desktop>|<desktop[^>]*/?>)",
+                    "",
+                    sdk_reply,
+                    flags=re.DOTALL | re.IGNORECASE,
+                ).strip()
                 extra_parts: list[str] = []
                 for act in sdk_actions:
                     if act.get("tool") == "screen":
@@ -779,8 +796,20 @@ class TchikoAgentEngine:
                     await self._stream_markdown(extra_md, on_token)
                     sdk_reply += extra_md
 
+            sdk_clean, sdk_clar = await self._finalize_clarification_turn(
+                raw_text=sdk_reply,
+                original_prompt=prompt,
+                on_token=on_token,
+                on_clarification_needed=on_clarification_needed,
+                on_phase=on_phase,
+            )
+            if sdk_clar is not None:
+                on_state_change("thinking")
+                on_complete(sdk_clean)
+                return
+
             on_state_change("idle")
-            on_complete(sdk_reply)
+            on_complete(sdk_clean)
             return
 
         # 4A-Fallback: Deterministic instant app/URL launcher when Antigravity SDK is unavailable
@@ -811,6 +840,7 @@ class TchikoAgentEngine:
                 on_token,
                 on_complete,
                 on_state_change,
+                on_clarification_needed=on_clarification_needed,
                 on_experience_event=on_experience_event,
                 on_phase=on_phase,
             )
@@ -1648,6 +1678,51 @@ class TchikoAgentEngine:
         )
         return True
 
+    async def _finalize_clarification_turn(
+        self,
+        raw_text: str,
+        original_prompt: str,
+        on_token: Callable[[str], None],
+        on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_phase: Optional[Callable[[str, str], None]] = None,
+    ) -> Tuple[str, Optional[ClarificationRequest]]:
+        """Detect `<ask_user>` in an agent reply, strip raw XML, persist `PendingTask`, and notify UI."""
+        clar = parse_ask_user_tag(raw_text, original_prompt=original_prompt)
+        cleaned = strip_ask_user_tags(raw_text)
+        if clar is None:
+            return cleaned, None
+
+        with self._memory_lock:
+            self.memory["pending_task"] = PendingTask(
+                id=clar.id,
+                original_prompt=original_prompt,
+                question=clar.question,
+                options=list(clar.options),
+                context=clar.context,
+                created_at=time.time(),
+            ).to_dict()
+            self._save_memory()
+
+        if on_phase is not None:
+            try:
+                on_phase("ASK_USER", clar.question[:120])
+            except Exception:
+                pass
+
+        if on_clarification_needed is not None:
+            try:
+                on_clarification_needed(clar.to_dict())
+            except Exception:
+                pass
+
+        clar_md = clar.format_markdown()
+        if on_clarification_needed is None:
+            # Headless / non-card callers still receive the formatted markdown options via on_token
+            addition = ("\n\n" + clar_md) if cleaned else clar_md
+            await self._stream_markdown(addition, on_token)
+        persisted = (f"{cleaned}\n\n{clar_md}" if cleaned else clar_md).strip()
+        return persisted, clar
+
     async def _run_agy_cli_stream_json(
         self,
         prompt: str,
@@ -1656,6 +1731,7 @@ class TchikoAgentEngine:
         on_token: Callable[[str], None],
         on_complete: Callable[[str], None],
         on_state_change: Callable[[str], None],
+        on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_experience_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
     ) -> bool:
@@ -1679,6 +1755,18 @@ class TchikoAgentEngine:
                 prompt, conv_id, on_thought, on_tool_call, on_token, on_state_change
             )
             if status == "ok":
+                clean_text, clar = await self._finalize_clarification_turn(
+                    raw_text=text,
+                    original_prompt=prompt,
+                    on_token=on_token,
+                    on_clarification_needed=on_clarification_needed,
+                    on_phase=on_phase,
+                )
+                if clar is not None:
+                    on_state_change("thinking")
+                    on_complete(clean_text)
+                    return True
+                text = clean_text
                 if episode.get("steps"):
                     self.last_episode = episode
                     learned_note = await self._maybe_auto_learn(episode, on_phase, on_experience_event)
@@ -1689,10 +1777,11 @@ class TchikoAgentEngine:
                 on_complete(text)
                 return True
             if status == "partial":
+                clean_partial = strip_ask_user_tags(text)
                 note = f"\n\n⚠️ **The agent stopped before finishing:** {error}\n"
                 on_token(note)
                 on_state_change("alert")
-                on_complete((text + note).strip())
+                on_complete((clean_partial + note).strip())
                 return True
             last_error = error
             self.memory["agy_conversation_id"] = ""
@@ -1741,6 +1830,7 @@ class TchikoAgentEngine:
 
         on_thought("Continuing with the Antigravity agent..." if conv_id else "Briefing the Antigravity agent...")
         tokens: List[str] = []
+        ask_filter = AskUserStreamFilter()
         final_response_text = ""
         tools_ran = 0
         captured_steps: List[Dict[str, Any]] = []
@@ -1825,10 +1915,14 @@ class TchikoAgentEngine:
                             step_idx = su.get("step_index")
                             if tokens and step_idx != last_text_step and not tokens[-1].endswith("\n"):
                                 tokens.append("\n\n")
-                                on_token("\n\n")
+                                vis_sep = ask_filter.feed("\n\n")
+                                if vis_sep:
+                                    on_token(vis_sep)
                             last_text_step = step_idx
                             tokens.append(delta)
-                            on_token(delta)
+                            vis_delta = ask_filter.feed(delta)
+                            if vis_delta:
+                                on_token(vis_delta)
 
                 elif ev_type == "result":
                     res_obj = ev.get("result", {})
@@ -1850,6 +1944,10 @@ class TchikoAgentEngine:
                     await proc.wait()
                 except Exception:
                     pass
+
+        rem_vis = ask_filter.flush()
+        if rem_vis:
+            on_token(rem_vis)
 
         stderr_text = ""
         if stderr_task is not None:
@@ -1878,7 +1976,9 @@ class TchikoAgentEngine:
         }
         if combined and not error:
             if not tokens:
-                await self._stream_markdown(final_response_text, on_token)
+                clean_fallback = strip_ask_user_tags(final_response_text)
+                if clean_fallback:
+                    await self._stream_markdown(clean_fallback, on_token)
             self.memory["agy_conversation_ts"] = int(time.time())
             self._save_memory()
             return "ok", combined, "", episode
