@@ -7,7 +7,7 @@
 - `ConfigManager.is_path_allowed(path_str, write=False) -> (allowed, reason)`: Prevents path traversal outside workspace when `non_workspace_file_access == "deny"`, blocks writes to protected system paths, and enforces read-only mode.
 
 ## `tchiko.system_tools`
-- `redact_secrets(text) -> str`: Redacts API keys, bearer tokens, private key PEM blocks, passwords, and basic-auth URL credentials.
+- `redact_secrets(text) -> str`: Redacts API keys, bearer tokens, standalone JWTs, private key PEM blocks, passwords, and basic-auth URL credentials.
 - `LinuxSystemToolkit(config, audit_log_path=None)`:
   - `run_shell_command(command, cwd=None, timeout=30, bypass_check=False, read_only=False, redact=True)` — Executes shell commands with optional `bwrap`/`firejail` sandboxing, Linux `PR_SET_NO_NEW_PRIVS`, secret redaction, and append-only audit logging (`config/audit_log.jsonl`).
   - `get_audit_log(limit=25)` — Returns formatted recent audit log entries.

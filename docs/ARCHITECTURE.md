@@ -178,7 +178,7 @@ Verified multi-step workflows are distilled into self-contained, reusable Python
 - **Package Layout**: `manifest.json` (metadata, triggers, risk tier, maturity, run stats), `tool.py` (pure Python 3 stdlib CLI supporting `--dry-run`, `--self-test`, and `--params-json`), `versions/` (archived snapshots for rollback), and `history.jsonl` (execution log).
 - **Hardening Pipeline (`ExperienceValidator`)**:
   1. AST static analysis rejecting syntax errors and unsafe primitives (`eval`, `exec`, `compile`, `__import__`, `ctypes`, `pickle.loads`, raw `os.system`).
-  2. Automatic secret redaction (API keys, Bearer tokens, private key blocks, `PASSWORD=` assignments).
+  2. Automatic secret redaction (API keys, Bearer tokens, standalone JWTs, private key blocks, `PASSWORD=` assignments).
   3. Risk-tier classification (`SAFE_READONLY`, `MUTATING_LOCAL`, `PRIVILEGED_DESTRUCTIVE`).
   4. Isolated `--self-test` & `--dry-run` subprocess verification.
 - **Maturity Lifecycle**: `DRAFT` → `VERIFIED` (auto-promoted for non-privileged tools that pass AST + self-test when `auto_promote_verified` is enabled; privileged tools stay `DRAFT` until explicitly approved) → `HARDENED` (after 3+ successful runs with >= 80% success rate) or `NEEDS_REPAIR` (after 2 consecutive failures).

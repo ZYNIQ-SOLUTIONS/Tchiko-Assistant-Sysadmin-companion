@@ -100,6 +100,8 @@ class TestRedactionAuditAndToolkit(unittest.TestCase):
         self.assertNotIn("supersecretvalue123", redacted)
         self.assertNotIn("sk-proj-1234567890abcdefghij", redacted)
         self.assertIn("[REDACTED", redacted)
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        self.assertNotIn(jwt, redact_secrets(f"use {jwt} now"))
 
         env_file = Path(self.tmp.name) / ".env"
         env_file.write_text("DB_PASSWORD=my_secret_pw_99\nAPP_ENV=prod\n", encoding="utf-8")

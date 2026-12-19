@@ -79,8 +79,8 @@ class LiveTelemetryStore:
             "id": rec_id,
             "timestamp": str(row.get("timestamp") or utc_now_iso()),
             "voice_intent": voice_intent,
-            "normalized_intent": str(
-                row.get("normalized_intent") or normalize_intent(voice_intent)
+            "normalized_intent": redact_secrets(
+                str(row.get("normalized_intent") or normalize_intent(voice_intent))
             ),
             "app_context": str(row.get("app_context") or "ubuntu_desktop"),
             "strategy": str(row.get("strategy") or "vlm_click"),
@@ -193,18 +193,19 @@ class LiveTelemetryStore:
             seq = json.loads(seq_raw)
         except Exception:
             seq = []
+        failure_reason = row["failure_reason"]
         return {
             "id": row["id"],
             "timestamp": row["timestamp"],
-            "voice_intent": row["voice_intent"],
-            "normalized_intent": row["normalized_intent"],
+            "voice_intent": redact_secrets(str(row["voice_intent"] or "")),
+            "normalized_intent": redact_secrets(str(row["normalized_intent"] or "")),
             "app_context": row["app_context"],
             "strategy": row["strategy"],
-            "action_sequence": seq,
+            "action_sequence": _redact_value(seq),
             "success": bool(row["success"]),
             "verification_signal": row["verification_signal"],
             "latency_ms": int(row["latency_ms"] or 0),
-            "failure_reason": row["failure_reason"],
+            "failure_reason": redact_secrets(str(failure_reason)) if failure_reason else failure_reason,
             "user_correction": bool(row["user_correction"]),
         }
 

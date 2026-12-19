@@ -136,10 +136,10 @@ class SemanticMemory:
                 emb = hashed_embedding(row["document"] or "")
             item = {
                 "id": row["id"],
-                "intent": row["intent"],
+                "intent": redact_secrets(str(row["intent"] or "")),
                 "app_context": row["app_context"],
                 "success": bool(row["success"]),
-                "document": row["document"],
+                "document": redact_secrets(str(row["document"] or "")),
             }
             scored.append((cosine(query, emb), item))
         scored.sort(key=lambda x: x[0], reverse=True)
