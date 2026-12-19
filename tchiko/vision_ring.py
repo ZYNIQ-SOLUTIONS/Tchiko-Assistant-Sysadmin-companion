@@ -7,10 +7,13 @@ diff says the desktop actually changed.
 from __future__ import annotations
 
 import collections
+import logging
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Deque, List, Optional, Tuple
+
+_log = logging.getLogger("tchiko.vision_ring")
 
 DEFAULT_FPS = 4.0
 DEFAULT_MAX_WIDTH = 1280
@@ -227,7 +230,7 @@ class DiffGatedRingBuffer:
             try:
                 self._on_frame(slot)
             except Exception:
-                pass
+                _log.debug("vision ring frame callback failed", exc_info=True)
         return slot
 
     def start(self) -> bool:

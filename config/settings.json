@@ -73,6 +73,8 @@
     "stt_model": "ibm-granite/granite-speech-5.0-470m-turboctc",
     "stt_runtime": "transcriptions",
     "stt_base_url": "http://127.0.0.1:8002",
+    "speaches_url": "",
+    "sherpa_model_dir": "",
     "vllm_stt_model": "ibm-granite/granite-speech-5.0-470m-turboctc",
     "tts_model": "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
     "ack_tts_model": "hexgrad/Kokoro-82M",

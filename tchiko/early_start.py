@@ -7,12 +7,15 @@ the sentence). Destructive work never early-starts.
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .live_guardrails import is_destructive_intent
+
+_log = logging.getLogger("tchiko.early_start")
 
 _OPEN_APP_RE = re.compile(
     r"\b(?:open|launch|start)\s+(firefox|chrome|chromium|brave|terminal|files|nautilus|"
@@ -98,7 +101,7 @@ class EarlyStartController:
             try:
                 self._on_reticle(plan.get("app") or "target")
             except Exception:
-                pass
+                _log.debug("early-start reticle callback failed", exc_info=True)
         try:
             self._launcher(argv)
         except Exception:

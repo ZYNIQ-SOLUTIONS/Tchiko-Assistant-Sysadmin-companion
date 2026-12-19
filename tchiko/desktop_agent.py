@@ -23,6 +23,7 @@ import base64
 import fcntl
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -47,6 +48,8 @@ from .screen_stream import LiveScreenStream
 from .system_tools import LinuxSystemToolkit, ToolResult
 from .live_models import VISION_MODELS as LIVE_VISION_MODELS
 from .ui_grounding import DesktopUITree
+
+_log = logging.getLogger("tchiko.desktop_agent")
 
 MACROS_PATH = PROJECT_ROOT / "config" / "desktop_macros.json"
 
@@ -1276,7 +1279,7 @@ def parse_vision_action_json(raw_text: str) -> Optional[Dict[str, Any]]:
                         obj["x"] = parsed["x"]
                         obj["y"] = parsed["y"]
             except Exception:
-                pass
+                _log.debug("action schema normalize skipped", exc_info=True)
             return obj
         return None
     except Exception:
@@ -1341,7 +1344,7 @@ class DesktopVisionAgent:
 
             enable_pyautogui_failsafe()
         except Exception:
-            pass
+            _log.debug("pyautogui failsafe unavailable", exc_info=True)
 
     def set_cursor_callback(
         self, callback: Optional[Callable[[str, float, float, str], None]]
@@ -1418,7 +1421,7 @@ class DesktopVisionAgent:
                             info = page.title() if "title" in goal.lower() else page.url
                             return ToolResult(ok=True, title="Playwright DOM", output=str(info), exit_code=0)
             except Exception:
-                pass
+                _log.debug("Playwright DOM shortcut failed", exc_info=True)
         if bool(dc_cfg.get("use_atspi_invoke", False)):
             try:
                 sw, sh = get_screen_size()
@@ -1434,7 +1437,7 @@ class DesktopVisionAgent:
                                 exit_code=0,
                             )
             except Exception:
-                pass
+                _log.debug("AT-SPI invoke shortcut failed", exc_info=True)
         return None
 
     def _find_vllm_vision(self) -> Optional[Tuple[str, str]]:
@@ -1478,7 +1481,7 @@ class DesktopVisionAgent:
             if hit is not None:
                 return f"vllm:{hit[1]}"
         except Exception:
-            pass
+            _log.debug("vLLM vision target probe failed", exc_info=True)
         cfg_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         base_url = ollama_base_urls()[0].rstrip("/")
         v_names: List[str] = []
@@ -1578,7 +1581,7 @@ class DesktopVisionAgent:
                 if hints:
                     learned_ctx = (learned_ctx + "\n" + hints).strip()
             except Exception:
-                pass
+                _log.debug("live upgrade prompt hints unavailable", exc_info=True)
         vision_hint = (
             "Live video frame: ATTACHED — use it directly and return exact normalized (x, y) coordinates; do NOT set need_vision: true.\n"
             if jpg_bytes
@@ -1773,7 +1776,7 @@ class DesktopVisionAgent:
                             duration_ms=elapsed,
                         )
             except Exception:
-                pass
+                _log.debug("Tier 1 macro replay skipped", exc_info=True)
 
         # ── Tier 1A: Smart App / Browser+URL Direct Launcher (100ms, 0 misclicks, host only) ──
         smart_launch = None if (is_remote or force_visual) else try_smart_app_or_url_launch(goal)
@@ -1992,7 +1995,7 @@ class DesktopVisionAgent:
                         latency_ms=elapsed,
                     )
                 except Exception:
-                    pass
+                    _log.debug("live upgrade outcome recording failed", exc_info=True)
             steps_md = "\n".join(f"- {h}" for h in history)
             return ToolResult(
                 ok=not self._cancel_event.is_set(),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import socket
 import ssl
@@ -26,6 +27,8 @@ from .live_models import (
     pick_first_matching,
 )
 
+_log = logging.getLogger("tchiko.streaming_stt")
+
 
 def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     """STT endpoints: dedicated live STT URL, then the shared vLLM list."""
@@ -41,10 +44,65 @@ def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     env = os.environ.get("TCHIKO_STT_URL", "").strip().rstrip("/")
     if env and env not in urls:
         urls.append(env)
+    speaches = ""
+    if isinstance(config_data, dict):
+        speaches = str((config_data.get("voice") or {}).get("speaches_url") or "").strip().rstrip("/")
+    if not speaches:
+        speaches = os.environ.get("TCHIKO_SPEACHES_URL", "").strip().rstrip("/")
+    if speaches:
+        if speaches.endswith("/v1"):
+            speaches = speaches[:-3].rstrip("/")
+        if not (speaches.startswith("http://") or speaches.startswith("https://")):
+            speaches = "http://" + speaches
+        if speaches not in urls:
+            urls.append(speaches)
     for u in vllm_base_urls(config_data):
         if u not in urls:
             urls.append(u)
     return urls
+
+
+def sherpa_model_dir(config_data: Optional[Dict[str, Any]] = None) -> str:
+    """Local Parakeet / sherpa-onnx directory. Empty when unset; never downloads weights."""
+    voice = (config_data or {}).get("voice") or {}
+    raw = str(voice.get("sherpa_model_dir") or "").strip()
+    if raw:
+        return raw
+    return os.environ.get("TCHIKO_SHERPA_MODEL_DIR", "").strip()
+
+
+def transcribe_sherpa_onnx(
+    wav_bytes: bytes,
+    config_data: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Transcribe with sherpa-onnx when a local model directory is configured.
+
+    Returns ``None`` when sherpa-onnx is not installed or the directory is missing.
+    """
+    model_dir = sherpa_model_dir(config_data)
+    if not model_dir or not os.path.isdir(model_dir):
+        return None
+    try:
+        import sherpa_onnx  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        hook = getattr(sherpa_onnx, "transcribe_wav_bytes", None)
+        if callable(hook):
+            text = hook(wav_bytes, model_dir)
+            return str(text or "").strip() or None
+        recognizer_cls = getattr(sherpa_onnx, "OfflineRecognizer", None)
+        factory = getattr(recognizer_cls, "from_transducer", None) if recognizer_cls else None
+        if factory is None:
+            return None
+        recognizer = factory(model_dir)
+        decode = getattr(recognizer, "decode_wav_bytes", None)
+        if decode is None:
+            return None
+        text = decode(wav_bytes)
+        return str(text or "").strip() or None
+    except Exception:
+        return None
 
 
 def _headers(config_data: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
@@ -203,7 +261,7 @@ class _MiniWebSocket:
                 self._send_frame(0x8, b"")
                 self._sock.close()
         except Exception:
-            pass
+            _log.debug("realtime websocket close failed", exc_info=True)
         self._sock = None
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
@@ -331,6 +389,9 @@ def transcribe_live(
     on_partial: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
     """Transcribe with the live STT runtime, preferring realtime when selected."""
+    sherpa_text = transcribe_sherpa_onnx(wav_bytes, config_data)
+    if sherpa_text:
+        return sherpa_text
     target = pick_stt_target(config_data)
     if target is None:
         return None

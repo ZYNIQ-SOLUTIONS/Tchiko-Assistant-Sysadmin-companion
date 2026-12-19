@@ -5,7 +5,8 @@ Skydive-style stack described in the upgrade specification:
 
 1. **Voice** — vLLM `/v1/audio/transcriptions` or `/v1/realtime` with prefix
    caching; `ibm-granite/granite-speech-5.0-470m-turboctc` (English) or
-   `nvidia/parakeet-tdt-0.6b-v3` (multilingual); streaming alternatives
+   `nvidia/parakeet-tdt-0.6b-v3` (multilingual, vLLM or Speaches /
+   sherpa-onnx when `voice.speaches_url` or `voice.sherpa_model_dir` is set); streaming alternatives
    `Qwen/Qwen3-ASR-1.7B` and `mistralai/Voxtral-Mini-4B-Realtime`; Silero VAD
    for turn detection and barge-in; CosyVoice3 clone TTS with OmniVoice,
    ZONOS3-Mini, and Qwen3-TTS alternatives; Kokoro / phonon for short acks;
@@ -34,6 +35,11 @@ On a machine with an NVIDIA GPU and the model weights available:
 ./scripts/serve_live_stack.sh vlm
 ./scripts/serve_live_stack.sh verify
 ```
+
+Parakeet can also be served by Speaches (`voice.speaches_url` or
+`TCHIKO_SPEACHES_URL`) or a local sherpa-onnx directory
+(`voice.sherpa_model_dir` or `TCHIKO_SHERPA_MODEL_DIR`). Those paths never
+download weights.
 
 Place a clean 10–30 s WAV of the target voice at `config/voice_sample.wav`
 (or set `TCHIKO_VOICE_SAMPLE`). Optional Silero ONNX weights can live at

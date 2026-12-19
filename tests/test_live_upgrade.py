@@ -6,8 +6,12 @@ import json
 import math
 import struct
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Dict, List
+from unittest.mock import patch
 
 from tchiko.action_schema import ActionSchemaError, map_actions_to_pixels, parse_action, parse_action_batch
 from tchiko.config_manager import DEFAULT_SETTINGS, ConfigManager
@@ -33,11 +37,11 @@ from tchiko.live_router import choose_tier
 from tchiko.live_telemetry import LiveTelemetryStore, normalize_intent
 from tchiko.live_verify import CorrectionWindow, verify_outcome
 from tchiko.semantic_memory import SemanticMemory
-from tchiko.silero_vad import BargeInDetector, SileroVAD, detect_barge_in_sequence
-from tchiko.streaming_stt import transcribe_wav_vllm
-from tchiko.tts_runtime import tts_catalog
+from tchiko.silero_vad import BargeInDetector, SileroVAD, detect_barge_in_sequence, energy_speech_prob
+from tchiko.streaming_stt import pick_stt_target, transcribe_live, transcribe_wav_vllm
+from tchiko.tts_runtime import pick_tts_target, synthesize_clone_wav, tts_catalog
 from tchiko.vision_ring import DiffGatedRingBuffer, frames_differ, perceptual_hash
-from tchiko.vlm_runtime import single_model_options
+from tchiko.vlm_runtime import ground_action, pick_vlm_target, single_model_options, verify_state
 
 
 def _tone_frame(freq: float = 440.0, amp: int = 12000, n: int = 320) -> bytes:
@@ -295,12 +299,251 @@ class TestRoutingTelemetryGuardrails(unittest.TestCase):
         self.assertIn("clusters", reflected)
 
 
+class _MockLiveHandler(BaseHTTPRequestHandler):
+    models: List[str] = []
+    last_transcription: bytes = b""
+    last_speech: Dict[str, Any] = {}
+    last_chat: Dict[str, Any] = {}
+    chat_text = '{"action":"left_click","coordinate":[0.5,0.5],"text":"","keys":[]}'
+    speech_wav = b"RIFF" + b"\x00" * 48
+
+    def log_message(self, _fmt: str, *_args: Any) -> None:
+        return
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path.startswith("/v1/models"):
+            payload = {"data": [{"id": mid} for mid in self.models]}
+            self._send(200, json.dumps(payload).encode("utf-8"), "application/json")
+            return
+        if self.path.startswith("/health"):
+            self._send(200, b'{"ok":true}', "application/json")
+            return
+        self._send(404, b"missing", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        if self.path.startswith("/v1/audio/transcriptions"):
+            type(self).last_transcription = raw
+            self._send(200, b'{"text":"open firefox"}', "application/json")
+            return
+        if self.path.startswith("/v1/audio/speech") or self.path in ("/tts", "/api/tts"):
+            try:
+                type(self).last_speech = json.loads(raw.decode("utf-8"))
+            except Exception:
+                type(self).last_speech = {}
+            self._send(200, self.speech_wav, "audio/wav")
+            return
+        if self.path.startswith("/v1/chat/completions"):
+            try:
+                type(self).last_chat = json.loads(raw.decode("utf-8"))
+            except Exception:
+                type(self).last_chat = {}
+            payload = {"choices": [{"message": {"content": self.chat_text}}]}
+            self._send(200, json.dumps(payload).encode("utf-8"), "application/json")
+            return
+        self._send(404, b"missing", "text/plain")
+
+
+class _MockLiveServer:
+    def __init__(self, models: List[str], chat_text: str = "") -> None:
+        handler = type("H", (_MockLiveHandler,), {})
+        handler.models = list(models)
+        handler.last_transcription = b""
+        handler.last_speech = {}
+        handler.last_chat = {}
+        if chat_text:
+            handler.chat_text = chat_text
+        self.handler = handler
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self.httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> "_MockLiveServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class TestStreamingSttClientShape(unittest.TestCase):
     def test_transcription_helper_is_callable_without_models(self) -> None:
         # No server is required; the helper must fail closed rather than raise.
         self.assertIsNone(
             transcribe_wav_vllm(b"RIFF", base_url="http://127.0.0.1:9", model=DEFAULT_STT_MODEL, timeout=1)
         )
+
+    def test_mock_vllm_transcriptions_send_prefix_caching(self) -> None:
+        with _MockLiveServer([DEFAULT_STT_MODEL, "nvidia/parakeet-tdt-0.6b-v3"]) as srv:
+            cfg = {
+                "voice": {
+                    "stt_base_url": srv.url,
+                    "stt_model": DEFAULT_STT_MODEL,
+                    "stt_runtime": "transcriptions",
+                }
+            }
+            picked = pick_stt_target(cfg)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked[1], DEFAULT_STT_MODEL)
+            self.assertEqual(picked[2], "transcriptions")
+            text = transcribe_live(b"RIFF" + b"\x00" * 12, cfg, timeout=3)
+            self.assertEqual(text, "open firefox")
+            self.assertIn(b"enable_prefix_caching", srv.handler.last_transcription)
+            self.assertIn(DEFAULT_STT_MODEL.encode("utf-8"), srv.handler.last_transcription)
+
+    def test_parakeet_speaches_url_is_a_stt_fallback(self) -> None:
+        with _MockLiveServer(["nvidia/parakeet-tdt-0.6b-v3"]) as srv:
+            cfg = {
+                "voice": {
+                    "stt_base_url": "http://127.0.0.1:9",
+                    "speaches_url": srv.url,
+                    "stt_model": "nvidia/parakeet-tdt-0.6b-v3",
+                }
+            }
+            picked = pick_stt_target(cfg)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked[0], srv.url)
+            self.assertIn("parakeet", picked[1])
+
+    def test_sherpa_onnx_local_dir_fallback_without_download(self) -> None:
+        class _FakeSherpa:
+            @staticmethod
+            def transcribe_wav_bytes(_wav: bytes, model_dir: str) -> str:
+                return f"sherpa:{Path(model_dir).name}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"voice": {"sherpa_model_dir": tmp, "stt_base_url": "http://127.0.0.1:9"}}
+            with patch.dict("sys.modules", {"sherpa_onnx": _FakeSherpa}):
+                text = transcribe_live(b"RIFF", cfg, timeout=1)
+            self.assertTrue(str(text).startswith("sherpa:"))
+
+    def test_voxtral_runtime_selects_realtime_mode(self) -> None:
+        with _MockLiveServer(["mistralai/Voxtral-Mini-4B-Realtime"]) as srv:
+            cfg = {
+                "voice": {
+                    "stt_base_url": srv.url,
+                    "stt_model": "mistralai/Voxtral-Mini-4B-Realtime",
+                    "stt_runtime": "realtime",
+                }
+            }
+            picked = pick_stt_target(cfg)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked[2], "realtime")
+
+
+class TestSileroFallbackAndTtsClone(unittest.TestCase):
+    def test_energy_fallback_scores_speech_above_silence(self) -> None:
+        vad = SileroVAD()
+        self.assertEqual(vad.backend, "energy")
+        self.assertGreater(energy_speech_prob(_tone_frame()), energy_speech_prob(_silence_frame()))
+        self.assertTrue(vad.is_speech(_tone_frame(amp=20000)))
+        self.assertFalse(vad.is_speech(_silence_frame()))
+
+    def test_clone_tts_posts_sample_and_falls_back_when_server_missing(self) -> None:
+        self.assertIsNone(synthesize_clone_wav("hello there", {"voice": {"tts_base_url": "http://127.0.0.1:9"}}))
+        with _MockLiveServer(["FunAudioLLM/Fun-CosyVoice3-0.5B-2512"]) as srv:
+            cfg = {
+                "voice": {
+                    "tts_base_url": srv.url,
+                    "tts_model": "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+                    "clone_sample_wav": "config/voice_sample.wav",
+                    "ack_tts_model": "hexgrad/Kokoro-82M",
+                }
+            }
+            picked = pick_tts_target(cfg)
+            self.assertIsNotNone(picked)
+            wav = synthesize_clone_wav("Got it, checking that now.", cfg)
+            self.assertIsNotNone(wav)
+            assert wav is not None
+            self.assertTrue(wav.startswith(b"RIFF"))
+            self.assertEqual(srv.handler.last_speech.get("prompt_wav"), "config/voice_sample.wav")
+        with _MockLiveServer(["hexgrad/Kokoro-82M"]) as ack_srv:
+            ack_cfg = {
+                "voice": {
+                    "tts_base_url": ack_srv.url,
+                    "ack_tts_model": "hexgrad/Kokoro-82M",
+                }
+            }
+            ack = pick_tts_target(ack_cfg, ack=True)
+            self.assertEqual(ack, (ack_srv.url, "hexgrad/Kokoro-82M"))
+
+
+class TestVlmGroundingAndVerifierClients(unittest.TestCase):
+    def test_lfm_grounding_sends_dspark_and_qwen_is_slow_fallback(self) -> None:
+        with _MockLiveServer(["LiquidAI/LFM2.5-VL-3B"]) as fast:
+            cfg = {
+                "desktop_control": {
+                    "vlm_base_url": fast.url,
+                    "vision_model": "LiquidAI/LFM2.5-VL-3B",
+                    "vlm_drafter": "LFM2.5-VL-DSpark",
+                    "vlm_fallback": "Qwen/Qwen2.5-VL-7B-Instruct",
+                }
+            }
+            picked = pick_vlm_target(cfg, role="ground")
+            self.assertEqual(picked, (fast.url, "LiquidAI/LFM2.5-VL-3B"))
+            action = ground_action("click save", b"jpeg", cfg)
+            self.assertIsNotNone(action)
+            extra = fast.handler.last_chat.get("extra_body") or {}
+            self.assertEqual(extra.get("speculative_model"), "LFM2.5-VL-DSpark")
+        with _MockLiveServer(["Qwen/Qwen2.5-VL-7B-Instruct"]) as slow:
+            cfg = {
+                "desktop_control": {
+                    "vlm_base_url": slow.url,
+                    "vision_model": "LiquidAI/LFM2.5-VL-3B",
+                    "vlm_fallback": "Qwen/Qwen2.5-VL-7B-Instruct",
+                }
+            }
+            picked = pick_vlm_target(cfg, role="slow")
+            self.assertEqual(picked, (slow.url, "Qwen/Qwen2.5-VL-7B-Instruct"))
+            action = ground_action("click save", b"jpeg", cfg, slow=True)
+            self.assertIsNotNone(action)
+
+    def test_smolvlm_verifier_client_and_hash_fallback(self) -> None:
+        verdict = verify_outcome(goal="open firefox", before=None, after=None, process_found=False)
+        self.assertFalse(verdict["success"])
+        with _MockLiveServer(
+            ["HuggingFaceTB/SmolVLM2-256M-Video-Instruct"],
+            chat_text='{"ok": true, "reason": "window open"}',
+        ) as srv:
+            cfg = {
+                "desktop_control": {
+                    "vlm_base_url": srv.url,
+                    "verifier_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+                }
+            }
+            picked = pick_vlm_target(cfg, role="verify")
+            self.assertEqual(picked, (srv.url, "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"))
+            raw = verify_state("Did the window open?", b"jpeg", cfg)
+            self.assertIsNotNone(raw)
+            checked = verify_outcome(
+                goal="open firefox",
+                before=None,
+                after=None,
+                jpeg_after=b"jpeg",
+                config_data=cfg,
+            )
+            self.assertTrue(checked["success"])
+            self.assertEqual(checked["verification_signal"], "vlm_state_ok")
+        with _MockLiveServer(["vikhyatk/moondream2"]) as moon:
+            cfg = {"desktop_control": {"vlm_base_url": moon.url, "verifier_model": "vikhyatk/moondream2"}}
+            picked = pick_vlm_target(cfg, role="verify")
+            self.assertEqual(picked, (moon.url, "vikhyatk/moondream2"))
 
 
 if __name__ == "__main__":

@@ -31,8 +31,10 @@ jobs:
             librsvg2-common \
             xclip \
             xvfb \
-            python3-pil \
-            python3-mss
+            python3-pil
+
+      - name: Install mss via pip (Ubuntu noble has no python3-mss package)
+        run: python3 -m pip install --user --break-system-packages "mss>=9.0.0" "Pillow>=10.0.0"
 
       - name: Verify Python syntax compilation
         run: python3 -m compileall -q main.py tchiko tests benchmarks

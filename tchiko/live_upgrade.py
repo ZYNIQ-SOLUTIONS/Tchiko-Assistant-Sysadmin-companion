@@ -7,9 +7,12 @@ into the existing Live Mode entry points.
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+_log = logging.getLogger("tchiko.live_upgrade")
 
 from .early_start import EarlyStartController
 from .live_guardrails import KillSwitch, VerbalConfirmGate, bind_kill_hotkey, enable_pyautogui_failsafe, guard_action
@@ -85,7 +88,7 @@ class LiveUpgradeRuntime:
             try:
                 self._on_reticle(label)
             except Exception:
-                pass
+                _log.debug("reticle callback failed", exc_info=True)
 
     def route_intent(self, intent: str, app_context: str = "ubuntu_desktop", ui_changed: bool = False):
         return self.router.route(normalize_intent(intent), app_context, ui_changed=ui_changed)

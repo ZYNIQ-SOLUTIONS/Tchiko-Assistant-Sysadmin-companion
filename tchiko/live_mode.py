@@ -13,9 +13,12 @@ while letting the Antigravity SDK choose the fastest approach otherwise.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
+
+_log = logging.getLogger("tchiko.live_mode")
 
 if TYPE_CHECKING:
     from .config_manager import ConfigManager
@@ -248,7 +251,7 @@ class LiveModeController:
                 self.upgrade.start()
                 self.desktop_agent.live_upgrade = self.upgrade
             except Exception:
-                pass
+                _log.warning("live upgrade start failed; continuing without upgrade services", exc_info=True)
 
         # Arm PipeWire Live Screen Stream + persistent /dev/uinput off-thread so startup is instant.
         def _arm_vision() -> None:
@@ -288,7 +291,7 @@ class LiveModeController:
                 self.upgrade.kill.trip("live-mode-stop")
                 self.upgrade.stop()
             except Exception:
-                pass
+                _log.warning("live upgrade stop failed", exc_info=True)
         self.desktop_agent.cancel()
         self.desktop_agent.disarm_live_vision()
         self.voice_engine.stop_live()
@@ -300,7 +303,7 @@ class LiveModeController:
         try:
             self.upgrade.on_partial_transcript(text)
         except Exception:
-            pass
+            _log.debug("partial transcript upgrade hook failed", exc_info=True)
 
     def toggle(self) -> bool:
         """Toggle unified Live Mode on or off; returns the new active state."""

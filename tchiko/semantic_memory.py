@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
+
+_log = logging.getLogger("tchiko.semantic_memory")
 
 from .config_manager import PROJECT_ROOT
 
@@ -105,7 +108,7 @@ class SemanticMemory:
                     metadatas=[{"app_context": app_context, "intent": intent, "success": int(success)}],
                 )
             except Exception:
-                pass
+                _log.debug("chromadb upsert failed; SQLite store remains authoritative", exc_info=True)
 
     def retrieve(
         self,

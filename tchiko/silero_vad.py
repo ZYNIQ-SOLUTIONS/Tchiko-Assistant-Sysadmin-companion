@@ -7,11 +7,14 @@ detector keeps live mode working and tests injectable.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import struct
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
+
+_log = logging.getLogger("tchiko.silero_vad")
 
 from .config_manager import PROJECT_ROOT
 
@@ -98,7 +101,7 @@ class SileroVAD:
             try:
                 return self._infer_onnx(pcm)
             except Exception:
-                pass
+                _log.debug("Silero ONNX inference failed; using energy fallback", exc_info=True)
         return energy_speech_prob(pcm)
 
     def _infer_onnx(self, pcm: bytes) -> float:
