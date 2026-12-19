@@ -576,6 +576,7 @@ class TchikoApplication:
                 self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
                 return
             upgrade.on_final_turn()
+            upgrade.flash_reticle(transcript[:40] or "target")
 
         # Stop any previous speech/stream
         if self._active_voice_stream is not None:

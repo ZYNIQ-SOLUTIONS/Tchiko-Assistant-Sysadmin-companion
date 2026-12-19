@@ -38,7 +38,7 @@ from tchiko.live_telemetry import LiveTelemetryStore, normalize_intent
 from tchiko.live_verify import CorrectionWindow, verify_outcome
 from tchiko.semantic_memory import SemanticMemory
 from tchiko.silero_vad import BargeInDetector, SileroVAD, detect_barge_in_sequence, energy_speech_prob
-from tchiko.streaming_stt import pick_stt_target, transcribe_live, transcribe_wav_vllm
+from tchiko.streaming_stt import pick_stt_target, should_probe_partial, transcribe_live, transcribe_wav_vllm
 from tchiko.tts_runtime import pick_tts_target, synthesize_clone_wav, tts_catalog
 from tchiko.vision_ring import DiffGatedRingBuffer, frames_differ, perceptual_hash
 from tchiko.vlm_runtime import ground_action, pick_vlm_target, single_model_options, verify_state
@@ -432,6 +432,25 @@ class TestStreamingSttClientShape(unittest.TestCase):
                 text = transcribe_live(b"RIFF", cfg, timeout=1)
             self.assertTrue(str(text).startswith("sherpa:"))
 
+    def test_single_model_path_selects_omni_for_stt(self) -> None:
+        with _MockLiveServer(["LiquidAI/LFM3-Omni-2B", DEFAULT_STT_MODEL]) as srv:
+            cfg = {
+                "voice": {"stt_base_url": srv.url, "stt_model": DEFAULT_STT_MODEL},
+                "desktop_control": {
+                    "use_single_model": True,
+                    "single_model": "LiquidAI/LFM3-Omni-2B",
+                },
+            }
+            picked = pick_stt_target(cfg)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked[1], "LiquidAI/LFM3-Omni-2B")
+
+    def test_partial_probe_runs_before_end_of_turn_silence(self) -> None:
+        self.assertFalse(should_probe_partial(200, 0, 200))
+        self.assertTrue(should_probe_partial(480, 0, 480))
+        self.assertTrue(should_probe_partial(640, 1, 40))
+
     def test_voxtral_runtime_selects_realtime_mode(self) -> None:
         with _MockLiveServer(["mistralai/Voxtral-Mini-4B-Realtime"]) as srv:
             cfg = {
@@ -544,6 +563,129 @@ class TestVlmGroundingAndVerifierClients(unittest.TestCase):
             cfg = {"desktop_control": {"vlm_base_url": moon.url, "verifier_model": "vikhyatk/moondream2"}}
             picked = pick_vlm_target(cfg, role="verify")
             self.assertEqual(picked, (moon.url, "vikhyatk/moondream2"))
+
+
+class TestLiveWiringGaps(unittest.TestCase):
+    def test_partial_stt_callback_fires_from_growing_pcm(self) -> None:
+        from tchiko.config_manager import ConfigManager
+        from tchiko.voice_engine import TchikoVoiceEngine
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[str] = []
+        done = threading.Event()
+
+        def _cb(text: str) -> None:
+            seen.append(text)
+            done.set()
+
+        engine.on_partial_transcript = _cb
+        pcm = b"\x00\x10" * 16000
+        with patch("tchiko.streaming_stt.transcribe_live", return_value="Open Firefox"):
+            engine._schedule_partial_transcript(pcm)
+            self.assertTrue(done.wait(2.0))
+        self.assertEqual(seen, ["Open Firefox"])
+
+    def test_live_vision_falls_back_to_qwen_when_fast_vlm_fails(self) -> None:
+        from tchiko.config_manager import ConfigManager
+        from tchiko.desktop_agent import DesktopVisionAgent
+        from tchiko.system_tools import LinuxSystemToolkit
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        agent = DesktopVisionAgent(cfg, LinuxSystemToolkit(cfg, audit_log_path=Path(tmp.name) / "audit.jsonl"))
+        calls: list[tuple[Any, bool]] = []
+
+        def _post(target: Any, _msg: str, _jpg: Any, *, speculative: bool) -> Any:
+            calls.append((target, speculative))
+            if target and "Qwen" in str(target[1]):
+                return {"action": "done", "done": True}
+            return None
+
+        with (
+            patch(
+                "tchiko.vlm_runtime.pick_vlm_target",
+                side_effect=[
+                    ("http://fast", "LiquidAI/LFM2.5-VL-3B"),
+                    ("http://slow", "Qwen/Qwen2.5-VL-7B-Instruct"),
+                ],
+            ),
+            patch.object(agent, "_post_vllm_vision", side_effect=_post),
+        ):
+            out = agent._query_vision_step("vllm:LiquidAI/LFM2.5-VL-3B", "click save", b"jpeg", "", [], 1, 3)
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(out.get("action"), "done")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1])
+        self.assertFalse(calls[1][1])
+
+    def test_tier3_live_loop_attaches_screenshot_and_records_outcome(self) -> None:
+        from tchiko.config_manager import ConfigManager
+        from tchiko.desktop_agent import DesktopActionRecorder, DesktopVisionAgent
+        from tchiko.live_guardrails import KillSwitch, VerbalConfirmGate
+        from tchiko.system_tools import LinuxSystemToolkit
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        cfg.set_all_permissions(True)
+        agent = DesktopVisionAgent(cfg, LinuxSystemToolkit(cfg, audit_log_path=Path(tmp.name) / "audit.jsonl"))
+        agent.recorder = DesktopActionRecorder(path=Path(tmp.name) / "macros.json")
+        fake_ctrl = type("C", (), {})()
+        fake_ctrl.backend = "xdotool"
+        fake_ctrl.ensure_ready = lambda: (True, "mock")
+        fake_ctrl.execute_action = lambda _a: "Clicked"
+        fake_ctrl._emit_cursor = lambda *_a, **_k: None
+        agent._controller = fake_ctrl
+        agent._controller_ready = True
+
+        recorded: list[dict[str, Any]] = []
+        reticles: list[str] = []
+
+        class _Upgrade:
+            kill = KillSwitch()
+            confirm = VerbalConfirmGate()
+            ring = type("R", (), {"latest": staticmethod(lambda: None)})()
+
+            def flash_reticle(self, label: str = "target") -> None:
+                reticles.append(label)
+
+            def check_guard(self, _intent: str, confirmed: bool = False) -> str:
+                return "allow"
+
+            def route_intent(self, _intent: str, app_context: str = "ubuntu_desktop", ui_changed: bool = False):
+                return type("D", (), {"tier": 3})()
+
+            def prompt_hints(self, _intent: str, app_context: str = "ubuntu_desktop") -> str:
+                return "Past success: click dock"
+
+            def record_outcome(self, **kwargs: Any) -> str:
+                recorded.append(kwargs)
+                return "rec-1"
+
+        agent.live_upgrade = _Upgrade()
+        els = []
+        with (
+            patch.object(agent.ui_tree, "snapshot_active_window", return_value=("Firefox", els)),
+            patch.object(agent, "_capture_frame", return_value=b"jpeg-frame") as cap,
+            patch.object(
+                agent,
+                "_query_vision_step",
+                return_value={"action": "done", "done": True, "summary": "Opened."},
+            ) as query,
+            patch("tchiko.desktop_agent.time.sleep", return_value=None),
+        ):
+            res = agent.run_goal("click the mystery widget")
+        self.assertTrue(res.ok)
+        self.assertTrue(reticles)
+        self.assertTrue(cap.called)
+        self.assertEqual(query.call_args[0][2], b"jpeg-frame")
+        self.assertTrue(recorded)
+        self.assertEqual(recorded[0]["voice_intent"], "click the mystery widget")
 
 
 if __name__ == "__main__":

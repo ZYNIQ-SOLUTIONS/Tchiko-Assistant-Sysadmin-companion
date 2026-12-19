@@ -84,6 +84,10 @@ def pick_tts_target(
     ack: bool = False,
 ) -> Optional[Tuple[str, str]]:
     voice = (config_data or {}).get("voice") or {}
+    dc = (config_data or {}).get("desktop_control") or {}
+    single = ""
+    if dc.get("use_single_model") or voice.get("use_single_model"):
+        single = str(dc.get("single_model") or voice.get("single_model") or "").strip()
     if ack:
         override = str(voice.get("ack_tts_model") or DEFAULT_ACK_TTS_MODEL).strip()
         hints = tuple(m.split("/")[-1].lower() for m in TTS_ACK_MODELS) + ("kokoro", "phonon")
@@ -93,6 +97,8 @@ def pick_tts_target(
     for base in tts_base_urls(config_data):
         ids = probe_tts_models(base)
         if ids:
+            if single and single in ids and not ack:
+                return base, single
             if override and override in ids:
                 return base, override
             hit = pick_first_matching(ids, hints)

@@ -933,6 +933,7 @@ class TchikoVoiceEngine:
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
         self.on_partial_transcript: Optional[Callable[[str], None]] = None
+        self._partial_stt_lock = threading.Lock()
         self._silero = None
         self._barge_detector = None
         self._turn_coalescer = UtteranceTurnCoalescer(
@@ -1253,6 +1254,7 @@ class TchikoVoiceEngine:
         barge_chunks = 0
         onset_chunks = 0
         restarts = 0
+        partial_ms = 0
 
         try:
             while not self._stop_event.is_set() and self._active:
@@ -1269,6 +1271,7 @@ class TchikoVoiceEngine:
                                 in_speech = False
                                 speech_frames = []
                                 pre_buf.clear()
+                                partial_ms = 0
                                 continue
                         self._emit_state("error", "Microphone recorder exited unexpectedly")
                         break
@@ -1308,6 +1311,7 @@ class TchikoVoiceEngine:
                             speech_frames = list(pre_buf)
                             speech_chunks = len(speech_frames)
                             silence_chunks = 0
+                            partial_ms = 0
                             self._emit_state("hearing", "Listening (interrupted)…")
                             continue
                     else:
@@ -1347,6 +1351,7 @@ class TchikoVoiceEngine:
                             speech_frames = list(pre_buf)
                             speech_chunks = 3
                             silence_chunks = 0
+                            partial_ms = 0
                             self._emit_state("hearing", "Hearing you…")
                     else:
                         onset_chunks = 0
@@ -1363,6 +1368,17 @@ class TchikoVoiceEngine:
                     else:
                         silence_chunks = 0
 
+                    partial_ms += self.CHUNK_MS
+                    speech_ms = max(0, (speech_chunks - silence_chunks) * self.CHUNK_MS)
+                    try:
+                        from .streaming_stt import should_probe_partial
+
+                        if should_probe_partial(speech_ms, silence_chunks, partial_ms):
+                            partial_ms = 0
+                            self._schedule_partial_transcript(b"".join(speech_frames))
+                    except Exception:
+                        _log.debug("mid-utterance partial STT schedule failed", exc_info=True)
+
                     sil_ms = silence_chunks * self.CHUNK_MS
                     try:
                         if self._ensure_silero().end_of_turn(sil_ms) and speech_chunks >= min_speech_chunks:
@@ -1375,6 +1391,7 @@ class TchikoVoiceEngine:
                         in_speech = False
                         speech_frames = []
                         pre_buf.clear()
+                        partial_ms = 0
                         dur_chunks = speech_chunks - silence_chunks
                         speech_chunks = 0
                         silence_chunks = 0
@@ -1396,6 +1413,41 @@ class TchikoVoiceEngine:
                 self._emit_state("error", f"Mic stream error: {exc}")
         finally:
             self._terminate_recorder()
+
+    def _schedule_partial_transcript(self, pcm_bytes: bytes) -> None:
+        """Transcribe a growing utterance prefix without waiting for end-of-turn."""
+        if self.on_partial_transcript is None or self._legacy_ollama_voice():
+            return
+        if len(pcm_bytes) < self.SAMPLE_RATE:  # need ~0.5 s of audio
+            return
+        if not self._partial_stt_lock.acquire(blocking=False):
+            return
+
+        def _worker() -> None:
+            try:
+                wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self.SAMPLE_RATE, channels=1)
+                text = ""
+                try:
+                    from .streaming_stt import transcribe_live
+
+                    text = transcribe_live(
+                        wav_bytes,
+                        self.config.data,
+                        timeout=4,
+                        on_partial=self.on_partial_transcript,
+                    ) or ""
+                except Exception:
+                    _log.debug("partial STT failed", exc_info=True)
+                text = (text or "").strip()
+                if text and self.on_partial_transcript is not None:
+                    try:
+                        self.on_partial_transcript(text)
+                    except Exception:
+                        _log.debug("partial transcript callback failed", exc_info=True)
+            finally:
+                self._partial_stt_lock.release()
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-partial-stt").start()
 
     def _run_stt_worker(self, pcm_bytes: bytes, trim_thresh: float = 220.0) -> None:
         try:

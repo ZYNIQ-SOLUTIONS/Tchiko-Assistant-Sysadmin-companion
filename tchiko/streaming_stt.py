@@ -123,6 +123,37 @@ def probe_models(base_url: str, config_data: Optional[Dict[str, Any]] = None, ti
         return []
 
 
+PARTIAL_WINDOW_MS = 480
+
+
+def single_model_id(config_data: Optional[Dict[str, Any]] = None) -> str:
+    """Return the optional all-in-one model id when the user enabled that path."""
+    dc = (config_data or {}).get("desktop_control") or {}
+    voice = (config_data or {}).get("voice") or {}
+    if not (dc.get("use_single_model") or voice.get("use_single_model")):
+        return ""
+    return str(dc.get("single_model") or voice.get("single_model") or "").strip()
+
+
+def should_probe_partial(
+    speech_ms: int,
+    silence_chunks: int,
+    ms_since_partial: int,
+    *,
+    window_ms: int = PARTIAL_WINDOW_MS,
+) -> bool:
+    """True when live mode should transcribe a mid-utterance prefix.
+
+    Early-start must see text before Silero finishes its end-of-turn silence
+    timeout. Probe on the first silence frame and every ``window_ms`` of speech.
+    """
+    if int(speech_ms) < int(window_ms):
+        return False
+    if int(silence_chunks) == 1:
+        return True
+    return int(ms_since_partial) >= int(window_ms)
+
+
 def pick_stt_target(
     config_data: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str, str]]:
@@ -131,11 +162,15 @@ def pick_stt_target(
     override = str(voice.get("stt_model") or voice.get("vllm_stt_model") or voice.get("model") or "").strip()
     if override in ("lfm3-audio:2b", "lfm3-omni:2b"):
         override = ""
+    single = single_model_id(config_data)
     for base in stt_base_urls(config_data):
         ids = probe_models(base, config_data)
         if not ids:
             continue
-        chosen = override if override and override in ids else pick_first_matching(ids, STT_ID_HINTS)
+        if single and single in ids:
+            chosen = single
+        else:
+            chosen = override if override and override in ids else pick_first_matching(ids, STT_ID_HINTS)
         if not chosen:
             continue
         mode = "realtime" if any(h in chosen.lower() for h in REALTIME_ID_HINTS) else "transcriptions"

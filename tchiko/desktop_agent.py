@@ -1469,19 +1469,21 @@ class DesktopVisionAgent:
         return None
 
     def _pick_vision_model(self) -> str:
+        try:
+            from .vlm_runtime import pick_vlm_target
+
+            hit = pick_vlm_target(self.config.data, role="ground")
+            if hit is None:
+                hit = pick_vlm_target(self.config.data, role="slow")
+            if hit is not None:
+                return f"vllm:{hit[1]}"
+        except Exception:
+            _log.debug("vLLM vision target probe failed", exc_info=True)
         backend_pref = local_backend_preference(self.config.data)
         if backend_pref in ("vllm", "auto"):
             vllm_hit = self._find_vllm_vision()
             if vllm_hit is not None:
                 return f"vllm:{vllm_hit[1]}"
-        try:
-            from .vlm_runtime import pick_vlm_target
-
-            hit = pick_vlm_target(self.config.data, role="ground")
-            if hit is not None:
-                return f"vllm:{hit[1]}"
-        except Exception:
-            _log.debug("vLLM vision target probe failed", exc_info=True)
         cfg_model = str(self.config.data.get("desktop_control", {}).get("vision_model") or "").strip()
         base_url = ollama_base_urls()[0].rstrip("/")
         v_names: List[str] = []
@@ -1561,6 +1563,93 @@ class DesktopVisionAgent:
     def _capture_frame(self) -> Optional[bytes]:
         return self.capture_frame_jpeg(max_width=960, quality=72, allow_portal_fallback=True)
 
+    def _post_vllm_vision(
+        self,
+        target: Optional[Tuple[str, str]],
+        user_msg: str,
+        jpg_bytes: Optional[bytes],
+        *,
+        speculative: bool,
+    ) -> Optional[Dict[str, Any]]:
+        if target is None:
+            return None
+        v_url, v_model = target
+        api_key = vllm_api_key(self.config.data)
+        content_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_msg}]
+        if jpg_bytes:
+            b64 = base64.b64encode(jpg_bytes).decode("ascii")
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        v_payload: Dict[str, Any] = {
+            "model": v_model,
+            "stream": False,
+            "temperature": 0.0,
+            "max_tokens": 220,
+            "messages": [
+                {"role": "system", "content": _VISION_SYSTEM_PROMPT},
+                {"role": "user", "content": content_parts},
+            ],
+        }
+        drafter = str(self.config.data.get("desktop_control", {}).get("vlm_drafter") or "").strip()
+        if speculative and drafter:
+            v_payload["extra_body"] = {"speculative_model": drafter, "dspark": True}
+        v_headers = {"Content-Type": "application/json"}
+        if api_key:
+            v_headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            req = urllib.request.Request(
+                f"{v_url}/v1/chat/completions",
+                data=json.dumps(v_payload).encode("utf-8"),
+                headers=v_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                choices = data.get("choices") or []
+                raw = str(((choices[0].get("message") or {}).get("content") or "")) if choices else ""
+                return parse_vision_action_json(raw)
+        except Exception:
+            _log.debug("vLLM vision request failed for %s", v_model, exc_info=True)
+            return None
+
+    def _record_upgrade_outcome(
+        self,
+        goal: str,
+        strategy: str,
+        actions: Any,
+        start_t: float,
+        *,
+        process_found: bool = False,
+        before_slot: Any = None,
+    ) -> None:
+        upgrade = getattr(self, "live_upgrade", None)
+        if upgrade is None:
+            return
+        try:
+            from .live_telemetry import OutcomeTimer
+
+            after_slot = None
+            try:
+                after_slot = upgrade.ring.latest()
+            except Exception:
+                after_slot = None
+            jpeg_after = getattr(after_slot, "jpeg", None) if after_slot is not None else None
+            if jpeg_after is None:
+                jpeg_after = self.capture_frame_jpeg(max_width=960, quality=68)
+            upgrade.record_outcome(
+                voice_intent=goal,
+                app_context="ubuntu_desktop",
+                strategy=strategy,
+                action_sequence=actions,
+                timer=OutcomeTimer(),
+                before=before_slot,
+                after=after_slot,
+                jpeg_after=jpeg_after,
+                process_found=process_found,
+                latency_ms=int((time.monotonic() - start_t) * 1000),
+            )
+        except Exception:
+            _log.debug("live upgrade outcome recording failed", exc_info=True)
+
     def _query_vision_step(
         self,
         model: str,
@@ -1597,51 +1686,30 @@ class DesktopVisionAgent:
             f"Next JSON:"
         )
         if model.startswith("vllm:"):
-            vllm_hit = self._find_vllm_vision()
-            if vllm_hit is None:
+            try:
+                from .vlm_runtime import pick_vlm_target
+            except Exception:
+                pick_vlm_target = None  # type: ignore[assignment]
+            vllm_hit = None
+            if pick_vlm_target is not None:
                 try:
-                    from .vlm_runtime import pick_vlm_target
-
                     vllm_hit = pick_vlm_target(self.config.data, role="ground")
                 except Exception:
                     vllm_hit = None
-            if vllm_hit is not None:
-                v_url, v_model = vllm_hit
-                api_key = vllm_api_key(self.config.data)
-                content_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_msg}]
-                if jpg_bytes:
-                    b64 = base64.b64encode(jpg_bytes).decode("ascii")
-                    content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-                v_payload = {
-                    "model": v_model,
-                    "stream": False,
-                    "temperature": 0.0,
-                    "max_tokens": 220,
-                    "messages": [
-                        {"role": "system", "content": _VISION_SYSTEM_PROMPT},
-                        {"role": "user", "content": content_parts},
-                    ],
-                }
-                drafter = str(self.config.data.get("desktop_control", {}).get("vlm_drafter") or "").strip()
-                if drafter:
-                    v_payload["extra_body"] = {"speculative_model": drafter, "dspark": True}
-                v_headers = {"Content-Type": "application/json"}
-                if api_key:
-                    v_headers["Authorization"] = f"Bearer {api_key}"
+            if vllm_hit is None:
+                vllm_hit = self._find_vllm_vision()
+            parsed = self._post_vllm_vision(vllm_hit, user_msg, jpg_bytes, speculative=True)
+            if parsed is not None:
+                return parsed
+            slow_hit = None
+            if pick_vlm_target is not None:
                 try:
-                    req = urllib.request.Request(
-                        f"{v_url}/v1/chat/completions",
-                        data=json.dumps(v_payload).encode("utf-8"),
-                        headers=v_headers,
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=45) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        choices = data.get("choices") or []
-                        raw = str(((choices[0].get("message") or {}).get("content") or "")) if choices else ""
-                        return parse_vision_action_json(raw)
+                    slow_hit = pick_vlm_target(self.config.data, role="slow")
                 except Exception:
-                    return None
+                    slow_hit = None
+            if slow_hit is not None and slow_hit != vllm_hit:
+                return self._post_vllm_vision(slow_hit, user_msg, jpg_bytes, speculative=False)
+            return None
 
         msg_obj: Dict[str, Any] = {"role": "user", "content": user_msg}
         if jpg_bytes:
@@ -1751,11 +1819,22 @@ class DesktopVisionAgent:
                     exit_code=409,
                 )
         self._confirmed_destructive = False
+        route_tier = 1
+        if upgrade is not None:
+            try:
+                upgrade.flash_reticle(goal[:40] or "target")
+            except Exception:
+                _log.debug("intent-lock reticle failed", exc_info=True)
+            try:
+                route_tier = int(upgrade.route_intent(goal).tier)
+            except Exception:
+                route_tier = 3
 
         # Optional Playwright / AT-SPI shortcut for structured apps
         if not force_visual:
             hybrid = self._try_hybrid_dom_or_atspi(goal)
             if hybrid is not None:
+                self._record_upgrade_outcome(goal, "cli_shortcut", [{"action": "hybrid"}], start_t)
                 return hybrid
 
         # 3-tier router: replay a cached macro on Tier 1 when telemetry says it is reliable
@@ -1769,6 +1848,9 @@ class DesktopVisionAgent:
                             on_step(1, "replay", f"Tier 1 macro for {goal[:40]}.")
                         descs = [controller.execute_action(a) for a in saved_macro["actions"]]
                         elapsed = int((time.monotonic() - start_t) * 1000)
+                        self._record_upgrade_outcome(
+                            goal, "hotkey", saved_macro["actions"], start_t
+                        )
                         return ToolResult(
                             ok=True,
                             title=f"Tier 1 Fast Path ({elapsed}ms)",
@@ -1788,6 +1870,26 @@ class DesktopVisionAgent:
                 subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 elapsed = int((time.monotonic() - start_t) * 1000)
                 self.toolkit._append_audit_entry("desktop_launch", " ".join(argv), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
+                proc_name = Path(str(argv[0])).name
+                process_found = False
+                try:
+                    probe = subprocess.run(
+                        ["pgrep", "-x", proc_name],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1,
+                    )
+                    process_found = probe.returncode == 0
+                except Exception:
+                    process_found = False
+                self._record_upgrade_outcome(
+                    goal,
+                    "cli_shortcut",
+                    [{"action": "launch", "argv": argv}],
+                    start_t,
+                    process_found=process_found,
+                )
                 return ToolResult(
                     ok=True,
                     title=f"Direct App/URL Launch ({elapsed}ms)",
@@ -1807,6 +1909,7 @@ class DesktopVisionAgent:
             descs = [controller.execute_action(a) for a in acts]
             elapsed = int((time.monotonic() - start_t) * 1000)
             self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
+            self._record_upgrade_outcome(goal, "hotkey", acts, start_t)
             return ToolResult(
                 ok=True,
                 title=f"Instant Desktop Action ({drv_info})",
@@ -1832,6 +1935,7 @@ class DesktopVisionAgent:
                 time.sleep(0.06)
             elapsed = int((time.monotonic() - start_t) * 1000)
             self.recorder.record(goal, saved_macro["actions"])
+            self._record_upgrade_outcome(goal, "hotkey", saved_macro["actions"], start_t)
             return ToolResult(
                 ok=True,
                 title=f"Replayed Desktop Macro ({len(descs)} actions)",
@@ -1846,7 +1950,7 @@ class DesktopVisionAgent:
         history: List[str] = []
         recorded_actions: List[Dict[str, Any]] = []
         self._cancel_event.clear()
-        force_vision_next = False
+        force_vision_next = route_tier >= 3
 
         with self._lock:
             self._active = True
@@ -1882,11 +1986,12 @@ class DesktopVisionAgent:
                     win_title, ui_elements = self.ui_tree.snapshot_active_window(sw, sh)
                     atspi_text = self.ui_tree.format_tree_for_prompt(win_title, ui_elements)
 
-                # Attach live vision frame ONLY when needed (remote MCP, AT-SPI sparse, requested, or live stream active)
+                # Attach live vision frame when needed. Tier 2/3 always take a
+                # ring/screenshot frame so guided and full grounding see the UI.
                 frame: Optional[bytes] = None
-                if is_remote or force_vision_next or len(ui_elements) < 4:
+                if is_remote or force_vision_next or len(ui_elements) < 4 or route_tier >= 2:
                     frame = self._capture_frame()
-                    force_vision_next = False
+                    force_vision_next = route_tier >= 3
                 elif self.screen_stream.is_running:
                     # Live PipeWire stream is <1ms from RAM — zero popup cost
                     frame = self.screen_stream.get_latest_jpeg(wait_sec=0.1)
@@ -1967,35 +2072,14 @@ class DesktopVisionAgent:
                 final_summary = f"Reached step limit ({steps_limit}) while working on: {goal}"
 
             elapsed = int((time.monotonic() - start_t) * 1000)
-            if upgrade is not None:
-                try:
-                    from .live_telemetry import OutcomeTimer
-
-                    after_slot = None
-                    try:
-                        after_slot = upgrade.ring.latest()
-                    except Exception:
-                        after_slot = None
-                    jpeg_after = None
-                    if after_slot is not None:
-                        jpeg_after = after_slot.jpeg
-                    if jpeg_after is None:
-                        jpeg_after = self.capture_frame_jpeg(max_width=960, quality=68)
-                    timer = OutcomeTimer()
-                    upgrade.record_outcome(
-                        voice_intent=goal,
-                        app_context="ubuntu_desktop",
-                        strategy="vlm_click",
-                        action_sequence=recorded_actions,
-                        timer=timer,
-                        before=before_slot,
-                        after=after_slot,
-                        jpeg_after=jpeg_after,
-                        process_found=False,
-                        latency_ms=elapsed,
-                    )
-                except Exception:
-                    _log.debug("live upgrade outcome recording failed", exc_info=True)
+            strategy = "vlm_click" if route_tier >= 2 else "hotkey"
+            self._record_upgrade_outcome(
+                goal,
+                strategy,
+                recorded_actions,
+                start_t,
+                before_slot=before_slot,
+            )
             steps_md = "\n".join(f"- {h}" for h in history)
             return ToolResult(
                 ok=not self._cancel_event.is_set(),

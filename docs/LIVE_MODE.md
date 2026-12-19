@@ -13,7 +13,8 @@ Skydive-style stack described in the upgrade specification:
    sentence-by-sentence playback; spoken acknowledgements while Antigravity
    tasks run.
 2. **Visual OS control** — 2–5 FPS `mss` ring buffer with perceptual-hash /
-   pixel-diff gating; early-start only for safe reversible launches; GTK
+   pixel-diff gating; mid-utterance partial STT so early-start can fire
+   before Silero end-of-turn; early-start only for safe reversible launches; GTK
    overlay reticle; `LiquidAI/LFM2.5-VL-3B` + `LFM2.5-VL-DSpark` grounding
    with Qwen2.5-VL fallback; SmolVLM2 / moondream verification; optional
    single-model `LFM3-Omni-2B` / WorldSeek-Omni path; xdotool / ydotool /
