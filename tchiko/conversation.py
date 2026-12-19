@@ -417,6 +417,227 @@ class AskUserStreamFilter:
         return rem
 
 
+# ── Live Mode `<tchiko_response tone="...">...</tchiko_response>` support ────
+
+VALID_VOICE_TONES = frozenset({
+    "warm", "excited", "calm", "concerned", "playful", "focused", "proud", "brief", "neutral",
+})
+
+LIVE_RESPONSE_TAG_INSTRUCTION = (
+    "[LIVE VOICE RESPONSE TAG — REQUIRED]:\n"
+    "Because Tchiko Live Mode is active, your full detailed answer stays in the chat window for reading, "
+    "while Tchiko speaks ONLY the brief summary inside `<tchiko_response>`. "
+    "At the very end of your reply, ALWAYS append exactly one tag:\n"
+    "`<tchiko_response tone=\"warm\">1-2 short, natural spoken sentences summarizing the result or key takeaway like a real human colleague.</tchiko_response>`\n"
+    "Rules for `<tchiko_response>`:\n"
+    "- Pick a fitting `tone`: `warm`, `excited`, `calm`, `concerned`, `playful`, `focused`, `proud`, or `brief`.\n"
+    "- Keep it natural and conversational (under ~30 words when possible).\n"
+    "- NEVER read code blocks, raw file paths, URLs, markdown symbols, tables, or long lists aloud.\n"
+    "- React naturally as a companion (e.g. \"All set! Nginx is back up and serving cleanly on port 80.\" "
+    "or \"Heads up, I found two errors in the config — want me to patch them?\")."
+)
+
+_TCHIKO_RESP_FULL_RE = re.compile(
+    rf"<tchiko_response(?=\s|>)({_ASK_ATTRS_PAT})>(.*?)</tchiko_response\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_TCHIKO_RESP_CLOSE_RE = re.compile(r"</tchiko_response\s*>", flags=re.IGNORECASE)
+
+
+@dataclass
+class TchikoResponse:
+    """Brief spoken Live Mode reply extracted from `<tchiko_response tone="...">...</tchiko_response>`."""
+
+    text: str
+    tone: str = "warm"
+
+
+def _normalize_tone(raw_tone: str) -> str:
+    t = (raw_tone or "").strip().lower()
+    return t if t in VALID_VOICE_TONES else "warm"
+
+
+def _parse_tchiko_response_match(attrs_str: str, body: str) -> Optional[TchikoResponse]:
+    t_match = re.search(
+        r"""(?:tone|mood|style)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+        attrs_str,
+        flags=re.IGNORECASE,
+    )
+    raw_tone = (
+        t_match.group(1)
+        if t_match and t_match.group(1) is not None
+        else (t_match.group(2) if t_match else "")
+    ) or ""
+    clean_body = html.unescape(body or "").strip()
+    clean_body = re.sub(r"\s+", " ", clean_body)
+    if not clean_body:
+        return None
+    return TchikoResponse(text=clean_body, tone=_normalize_tone(raw_tone))
+
+
+def parse_tchiko_response_tag(text: str) -> Optional[TchikoResponse]:
+    """Extract the latest `<tchiko_response tone="...">...</tchiko_response>` outside code fences."""
+    if not text or "<tchiko_response" not in text.lower():
+        return None
+    prose_only = _FENCED_CODE_RE.sub("", text) if "```" in text else text
+    matches = list(_TCHIKO_RESP_FULL_RE.finditer(prose_only))
+    if not matches:
+        return None
+    last = matches[-1]
+    return _parse_tchiko_response_match(last.group(1) or "", last.group(2) or "")
+
+
+def strip_tchiko_response_tags(text: str) -> str:
+    """Remove `<tchiko_response>...</tchiko_response>` tags outside fenced code blocks."""
+    if not text or "<tchiko_response" not in text.lower():
+        return text or ""
+
+    def _strip(seg: str) -> str:
+        s = _TCHIKO_RESP_FULL_RE.sub("", seg)
+        return re.sub(r"\n{3,}", "\n\n", s)
+
+    return _apply_outside_fences(text, _strip).strip()
+
+
+class TchikoResponseStreamFilter:
+    """Stateful token-stream filter that hides `<tchiko_response>` from chat UI while capturing it for TTS.
+
+    Fires `on_response(TchikoResponse)` as soon as `</tchiko_response>` closes so Live Voice
+    can speak the brief natural summary right away without reading the entire detailed chat reply.
+    """
+
+    _TAG_PREFIX = "<tchiko_response"
+
+    def __init__(self, on_response: Optional[Any] = None) -> None:
+        self._on_response = on_response
+        self._buf: str = ""
+        self._in_fence: bool = False
+        self._in_open_tag: bool = False
+        self._in_body: bool = False
+        self._open_attrs: str = ""
+        self._body_parts: List[str] = []
+        self.last_response: Optional[TchikoResponse] = None
+
+    def _emit_response(self, attrs: str, body: str) -> None:
+        resp = _parse_tchiko_response_match(attrs, body)
+        if resp is None:
+            return
+        self.last_response = resp
+        if self._on_response is not None:
+            try:
+                self._on_response(resp)
+            except Exception:
+                pass
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: List[str] = []
+
+        while self._buf:
+            if self._in_open_tag:
+                gt = AskUserStreamFilter._find_unquoted_gt(self._buf)
+                if gt == -1:
+                    break
+                before_gt = self._buf[:gt]
+                self._buf = self._buf[gt + 1 :]
+                self._in_open_tag = False
+                if before_gt.rstrip().endswith("/"):
+                    # Self-closing <tchiko_response ... /> carries nothing useful
+                    self._open_attrs = ""
+                    continue
+                self._open_attrs = before_gt
+                self._body_parts = []
+                self._in_body = True
+                continue
+
+            if self._in_body:
+                m_close = _TCHIKO_RESP_CLOSE_RE.search(self._buf)
+                if m_close:
+                    self._body_parts.append(self._buf[: m_close.start()])
+                    self._emit_response(self._open_attrs, "".join(self._body_parts))
+                    self._buf = self._buf[m_close.end() :]
+                    self._in_body = False
+                    self._open_attrs = ""
+                    self._body_parts = []
+                    continue
+                # Hold a small tail in case `</tchiko_response>` spans chunk boundaries
+                tail_len = 24
+                if len(self._buf) > tail_len:
+                    self._body_parts.append(self._buf[:-tail_len])
+                    self._buf = self._buf[-tail_len:]
+                break
+
+            fence_idx = self._buf.find("```")
+            lt_idx = -1 if self._in_fence else self._buf.find("<")
+
+            if fence_idx != -1 and (lt_idx == -1 or fence_idx < lt_idx):
+                out.append(self._buf[: fence_idx + 3])
+                self._buf = self._buf[fence_idx + 3 :]
+                self._in_fence = not self._in_fence
+                continue
+
+            if lt_idx != -1:
+                if lt_idx > 0:
+                    out.append(self._buf[:lt_idx])
+                    self._buf = self._buf[lt_idx:]
+                low = self._buf.lower()
+                plen = len(self._TAG_PREFIX)
+                if len(low) < plen:
+                    if self._TAG_PREFIX.startswith(low):
+                        break
+                    out.append("<")
+                    self._buf = self._buf[1:]
+                    continue
+                if len(low) == plen:
+                    if low == self._TAG_PREFIX:
+                        break
+                    out.append("<")
+                    self._buf = self._buf[1:]
+                    continue
+                if low.startswith(self._TAG_PREFIX) and (low[plen].isspace() or low[plen] in (">", "/")):
+                    self._in_open_tag = True
+                    self._buf = self._buf[plen:]
+                    continue
+                out.append("<")
+                self._buf = self._buf[1:]
+                continue
+
+            hold = 0
+            if self._buf.endswith("``"):
+                hold = 2
+            elif self._buf.endswith("`"):
+                hold = 1
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                out.append(self._buf[:emit_len])
+                self._buf = self._buf[emit_len:]
+            break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_body:
+            # Unclosed <tchiko_response> at end of stream: salvage body for TTS
+            self._body_parts.append(self._buf)
+            self._emit_response(self._open_attrs, "".join(self._body_parts))
+            self._buf = ""
+            self._in_body = False
+            self._open_attrs = ""
+            self._body_parts = []
+            return ""
+        if self._in_open_tag:
+            self._buf = ""
+            self._in_open_tag = False
+            return ""
+        rem = self._buf
+        self._buf = ""
+        if rem.lower().startswith(self._TAG_PREFIX):
+            return ""
+        return rem
+
+
 def is_anaphoric_run_target(cmd_candidate: str) -> bool:
     """Return True if a candidate after `run`/`execute` is a pronoun/reference rather than a binary."""
     norm = re.sub(r"[?!.,]+$", "", cmd_candidate.strip().lower())

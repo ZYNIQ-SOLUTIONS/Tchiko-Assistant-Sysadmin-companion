@@ -1920,13 +1920,24 @@ class TchikoVoiceEngine:
             on_first_spoken=on_first_spoken,
         )
 
-    def speak(self, text: str, blocking: bool = False, interrupt: bool = False) -> None:
-        """Speak `text` aloud using ~35ms streaming raw PCM TTS (with WAV & `spd-say` fallbacks)."""
+    def speak(
+        self,
+        text: str,
+        blocking: bool = False,
+        interrupt: bool = False,
+        tone: str = "",
+    ) -> None:
+        """Speak `text` aloud using ~35ms streaming raw PCM TTS (with WAV & `spd-say` fallbacks).
+
+        Optional `tone` (e.g. ``warm``, ``excited``, ``calm``, ``concerned``, ``brief``) adjusts
+        subtle prosody pacing hints (never spoken aloud as text).
+        """
         clean = prepare_speech_text(text)
         if not clean:
             return
         if interrupt:
             self.stop_speaking()
+        self._last_tone = (tone or "warm").strip().lower()
         my_epoch = self._speak_epoch
         sentences = split_speech_sentences(clean)
 
