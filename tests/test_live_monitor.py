@@ -496,6 +496,77 @@ class TestLiveRequirementProbe(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_screenenv_without_url_does_not_trust_default_mcp_when_package_installed(self) -> None:
+        class _ReadyMcpHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw = json.dumps(
+                    {"jsonrpc": "2.0", "id": body.get("id"), "result": {"protocolVersion": "2025-03-26"}}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ReadyMcpHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_installed", return_value=True
+            ):
+                idle_rows = probe_live_requirements(self.cfg.data, LiveRuntimeView(live_active=False))
+                live_rows = probe_live_requirements(
+                    self.cfg.data,
+                    LiveRuntimeView(live_active=True, input_ready=False),
+                )
+            self.assertEqual(_row(idle_rows, "input").state, "idle")
+            self.assertEqual(_row(live_rows, "input").state, "down")
+            self.assertNotIn(url, _row(idle_rows, "input").detail)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_screenenv_falls_back_to_default_mcp_when_package_missing(self) -> None:
+        class _ReadyMcpHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw = json.dumps(
+                    {"jsonrpc": "2.0", "id": body.get("id"), "result": {"protocolVersion": "2025-03-26"}}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ReadyMcpHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_installed", return_value=False
+            ):
+                rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "input").state, "fallback")
+            self.assertIn(url, _row(rows, "input").detail)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_live_screen_fallback_does_not_claim_active_silent_capture(self) -> None:
         with mock.patch("tchiko.live_monitor._silent_capture_ready", return_value="mss"):
             rows = probe_live_requirements(

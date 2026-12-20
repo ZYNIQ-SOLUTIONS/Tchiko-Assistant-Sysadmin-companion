@@ -788,21 +788,28 @@ def _mcp_input_status(mode: str, mcp_url: str, runtime: LiveRuntimeView) -> Requ
             return RequirementStatus("input", "Desktop input", STATE_UP, f"{mode} ({target})")
         return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} unreachable ({target})")
     if mode == "screenenv":
-        if probe_mcp_ready(DEFAULT_MCP_URL):
-            return RequirementStatus("input", "Desktop input", STATE_UP, f"screenenv ({DEFAULT_MCP_URL})")
         if _screenenv_installed():
+            # Live Mode starts the sandbox first and connects to that URL.
+            # DEFAULT_MCP_URL is used only when sandbox.start() fails.
             if runtime.live_active:
                 return RequirementStatus(
                     "input",
                     "Desktop input",
                     STATE_DOWN,
-                    "screenenv is installed, but the sandbox MCP endpoint is not running",
+                    "screenenv is installed, but the sandbox MCP endpoint is not connected",
                 )
             return RequirementStatus(
                 "input",
                 "Desktop input",
                 STATE_IDLE,
                 "screenenv is installed; Live Mode starts the sandbox when desktop control connects",
+            )
+        if probe_mcp_ready(DEFAULT_MCP_URL):
+            return RequirementStatus(
+                "input",
+                "Desktop input",
+                STATE_FALLBACK,
+                f"screenenv is not installed; using default MCP endpoint ({DEFAULT_MCP_URL})",
             )
         return RequirementStatus(
             "input",
