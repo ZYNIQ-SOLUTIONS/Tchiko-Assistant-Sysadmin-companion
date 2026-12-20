@@ -1,0 +1,25 @@
+{
+  "action": "published",
+  "release": {
+    "tag_name": "v2.0.0",
+    "name": "Tchiko Assistant v2.0.0",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/releases/tag/v2.0.0",
+    "body": "First stable open-source release."
+  },
+  "repository": {
+    "id": 1424139560,
+    "name": "Tchiko-Assistant-Sysadmin-companion",
+    "full_name": "ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion",
+    "html_url": "https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion",
+    "owner": {
+      "login": "ZYNIQ-SOLUTIONS",
+      "id": 226511988
+    }
+  },
+  "sender": {
+    "login": "github-actions[bot]",
+    "id": 41898282
+  }
+}
