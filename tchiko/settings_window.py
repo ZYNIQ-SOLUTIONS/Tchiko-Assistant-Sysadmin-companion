@@ -848,7 +848,12 @@ class TchikoSettingsWindow(Gtk.Window):
     def _capture_widget_state(self, widget: Any) -> Optional[Tuple[str, Any]]:
         """Preserve in-flight edits when merging newer settings.json from disk."""
         if isinstance(widget, Gtk.Entry):
-            return ("entry", widget, widget.get_text())
+            bounds = widget.get_selection_bounds()
+            if bounds and len(bounds) >= 2:
+                sel: Optional[Tuple[int, int]] = (int(bounds[0]), int(bounds[1]))
+            else:
+                sel = None
+            return ("entry", widget, (widget.get_text(), int(widget.get_position()), sel))
         if isinstance(widget, Gtk.Scale):
             return ("scale", widget, widget.get_value())
         if isinstance(widget, Gtk.Switch):
@@ -865,7 +870,12 @@ class TchikoSettingsWindow(Gtk.Window):
         self._updating_ui = True
         try:
             if kind == "entry":
-                widget.set_text(str(value))
+                text, pos, sel = value
+                widget.set_text(str(text))
+                if sel is not None:
+                    widget.select_region(int(sel[0]), int(sel[1]))
+                else:
+                    widget.set_position(int(pos))
             elif kind == "scale":
                 widget.set_value(float(value))
             elif kind == "switch":
