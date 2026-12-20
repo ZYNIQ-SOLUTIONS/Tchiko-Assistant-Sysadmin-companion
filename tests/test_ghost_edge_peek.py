@@ -158,6 +158,8 @@ class TestGhostWidgetEdgeStateMachine(unittest.TestCase):
         w._dock_hovered = False
         w._bubble_hovered = False
         w._voice_active = False
+        w._live_vision_active = False
+        w._anim_tick = 0
         w._agent_state = "idle"
         w._shake_energy = 0.0
         w._last_activity_ts = time.monotonic()

@@ -952,7 +952,7 @@ class FloatingGhostWidget(Gtk.Window):
             self._update_input_region(force_full=False)
 
         self.renderer.step(dt, speed=speed)
-        self._anim_tick += 1
+        self._anim_tick = int(getattr(self, "_anim_tick", 0)) + 1
         if self._should_render_anim_frame():
             self._render_frame()
         return True
@@ -961,7 +961,9 @@ class FloatingGhostWidget(Gtk.Window):
         """Skip some idle frames when Live Mode keeps the GTK loop busy."""
         if self._pet_hovered or self._dragging or self._sliding_edge:
             return True
-        if self._voice_active or self._live_vision_active or self._agent_state not in ("idle", "sleepy"):
+        if getattr(self, "_voice_active", False) or getattr(self, "_live_vision_active", False):
+            return True
+        if self._agent_state not in ("idle", "sleepy"):
             return True
         if self.renderer.state not in ("idle", "sleepy"):
             return True
@@ -970,7 +972,7 @@ class FloatingGhostWidget(Gtk.Window):
         if self.renderer.peek_progress > 0.04:
             return True
         # ~12 FPS when fully idle; enough for blinks without saturating the main thread.
-        return self._anim_tick % 3 == 0
+        return int(getattr(self, "_anim_tick", 0)) % 3 == 0
 
     # ── Pointer interactions ──────────────────────────────────────────────────
     def _on_enter_notify(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
