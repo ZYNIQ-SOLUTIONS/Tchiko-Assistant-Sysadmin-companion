@@ -942,6 +942,7 @@ class TchikoVoiceEngine:
         self.on_voice_state = on_voice_state
 
         self._active = False
+        self._live_log_session = False
         self._stop_event = threading.Event()
         self._listen_thread: Optional[threading.Thread] = None
         self._record_proc: Optional[subprocess.Popen[bytes]] = None
@@ -1002,6 +1003,13 @@ class TchikoVoiceEngine:
         self._busy_agent = bool(busy)
 
     def _emit_state(self, state: str, detail: str = "") -> None:
+        try:
+            from .live_monitor import record_live_step
+
+            if self._active or getattr(self, "_live_log_session", False):
+                record_live_step("VOICE", detail or state)
+        except Exception:
+            pass
         if self.on_voice_state is not None:
             try:
                 self.on_voice_state(state, detail)
@@ -1126,8 +1134,10 @@ class TchikoVoiceEngine:
         """Start continuous low-latency live voice listening."""
         if self._active:
             return True
+        self._live_log_session = True
         if not (shutil.which("pw-record") or shutil.which("arecord")):
             self._emit_state("error", "No microphone recorder (pw-record / arecord) found")
+            self._live_log_session = False
             return False
 
         self._active = True
@@ -1198,6 +1208,7 @@ class TchikoVoiceEngine:
                 voice_cfg["enabled"] = False
                 self.config.save(notify=True)
         self._emit_state("off", "Voice off")
+        self._live_log_session = False
 
     def toggle_live(self) -> bool:
         """Toggle live voice mode on/off and return the new active state."""

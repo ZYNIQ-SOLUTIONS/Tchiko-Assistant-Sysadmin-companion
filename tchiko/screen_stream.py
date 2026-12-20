@@ -83,6 +83,12 @@ class LiveScreenStream:
         return max(0.0, (time.monotonic() - ts) * 1000.0)
 
     def _emit_state(self, active: bool, detail: str) -> None:
+        try:
+            from .live_monitor import record_live_step
+
+            record_live_step("SCREEN", detail or ("Screen stream on" if active else "Screen stream off"))
+        except Exception:
+            pass
         if self.on_state_change is not None:
             try:
                 self.on_state_change(active, detail)
