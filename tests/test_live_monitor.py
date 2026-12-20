@@ -26,6 +26,7 @@ from tchiko.live_monitor import (
     probe_mcp_ready,
     record_live_step,
     status_display_text,
+    _read_mcp_body,
 )
 
 
@@ -465,6 +466,9 @@ class TestLiveRequirementProbe(unittest.TestCase):
             def from_transducer(cls, _model_dir: str) -> "_Recognizer":
                 return cls()
 
+            def decode_wav_bytes(self, _wav_bytes: bytes) -> str:
+                return "ok"
+
         fake.OfflineRecognizer = _Recognizer
         previous_mod = sys.modules.get("sherpa_onnx")
         sys.modules["sherpa_onnx"] = fake
@@ -503,6 +507,49 @@ class TestLiveRequirementProbe(unittest.TestCase):
                 sys.modules.pop("sherpa_onnx", None)
             else:
                 sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_sherpa_without_decode_does_not_hide_stt_outage(self) -> None:
+        model_dir = Path(self._tmp.name) / "sherpa-nodecode"
+        model_dir.mkdir()
+        (model_dir / "encoder.onnx").write_bytes(b"onnx")
+        fake = types.ModuleType("sherpa_onnx")
+
+        class _Recognizer:
+            @classmethod
+            def from_transducer(cls, _model_dir: str) -> "_Recognizer":
+                return cls()
+
+        fake.OfflineRecognizer = _Recognizer
+        previous_mod = sys.modules.get("sherpa_onnx")
+        sys.modules["sherpa_onnx"] = fake
+        try:
+            self.cfg.data["voice"]["sherpa_model_dir"] = str(model_dir)
+            rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "stt").state, "down")
+            self.assertIn("could not load", _row(rows, "stt").detail)
+        finally:
+            if previous_mod is None:
+                sys.modules.pop("sherpa_onnx", None)
+            else:
+                sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_mcp_reader_returns_complete_payload_from_open_stream(self) -> None:
+        payload = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+
+        class _OpenStream:
+            def __init__(self) -> None:
+                self._sent = False
+
+            def read(self, _n: int) -> bytes:
+                raise AssertionError("read() waits for a full buffer or EOF")
+
+            def read1(self, _n: int) -> bytes:
+                if self._sent:
+                    return b""
+                self._sent = True
+                return payload
+
+        self.assertEqual(_read_mcp_body(_OpenStream(), "text/event-stream"), payload)
 
     def test_mcp_input_requires_initialize_success(self) -> None:
         ok_handler = type("OkMcp", (_ReadyMcpHandler,), {"initialize_ok": True, "tools_ok": True, "deletes": 0})

@@ -345,7 +345,8 @@ def _read_mcp_body(resp: Any, content_type: str, limit: int = PROBE_MAX_BYTES) -
     chunks: List[bytes] = []
     total = 0
     while total <= limit:
-        piece = resp.read(min(4096, limit - total + 1))
+        reader = getattr(resp, "read1", None) or resp.read
+        piece = reader(min(4096, limit - total + 1))
         if not piece:
             break
         total += len(piece)
@@ -614,8 +615,8 @@ def _sherpa_model_ready(model_dir: str) -> bool:
             recognizer_cls = getattr(sherpa_onnx, "OfflineRecognizer", None)
             factory = getattr(recognizer_cls, "from_transducer", None) if recognizer_cls else None
             if factory is not None:
-                factory(model_dir)
-                ok = True
+                recognizer = factory(model_dir)
+                ok = callable(getattr(recognizer, "decode_wav_bytes", None))
     except Exception:
         ok = False
     _SHERPA_LOAD_CACHE[model_dir] = (fingerprint, ok)
