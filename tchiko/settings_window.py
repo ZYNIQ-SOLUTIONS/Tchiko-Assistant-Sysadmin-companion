@@ -24,6 +24,7 @@ from gi.repository import Gdk, GLib, Gtk
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager, LOCAL_AI_BACKENDS
+from .live_config import apply_voice_enabled
 from .desktop_agent import DESKTOP_BACKENDS, VISION_MODELS
 from .remote.tunnel import find_cloudflared, install_cloudflared, normalize_tunnel_token
 from .svg_ghost_renderer import SvgGhostRenderer
@@ -67,6 +68,8 @@ class TchikoSettingsWindow(Gtk.Window):
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
         self._nav_buttons: Dict[str, Gtk.RadioButton] = {}
+        self._save_timer_id: int = 0
+        self._save_debounce_ms: int = 380
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
@@ -80,8 +83,19 @@ class TchikoSettingsWindow(Gtk.Window):
         self._sync_from_config(self.config.data)
 
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
+        self._flush_config_save()
         self.hide()
         return True
+
+    def _schedule_config_save(self) -> None:
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+        self._save_timer_id = GLib.timeout_add(self._save_debounce_ms, self._flush_config_save)
+
+    def _flush_config_save(self) -> bool:
+        self._save_timer_id = 0
+        self.config.save(notify=True)
+        return False
 
     # ── Layout ───────────────────────────────────────────────────────────────
     def _build_ui(self) -> None:
@@ -719,7 +733,7 @@ class TchikoSettingsWindow(Gtk.Window):
         self._updating_ui = True
         try:
             perms = data.get("permissions", {})
-            all_ok = bool(perms.get("approve_all_system_permissions", True))
+            all_ok = bool(perms.get("approve_all_system_permissions", False))
             self.master_switch.set_active(all_ok)
             hero_ctx = self.hero.get_style_context()
             hero_ctx.remove_class("tchiko-hero-ok")
@@ -901,8 +915,8 @@ class TchikoSettingsWindow(Gtk.Window):
         ghost_cfg["auto_hide_delay"] = int(self.auto_hide_delay_scale.get_value())
         self.auto_hide_delay_scale.set_sensitive(ghost_cfg["auto_hide_edge"])
 
+        apply_voice_enabled(self.config.data, self.voice_enabled_switch.get_active())
         voice_cfg = self.config.data.setdefault("voice", {})
-        voice_cfg["enabled"] = self.voice_enabled_switch.get_active()
         voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
@@ -922,4 +936,4 @@ class TchikoSettingsWindow(Gtk.Window):
         dc_cfg["show_virtual_cursor"] = self.desktop_red_cursor_switch.get_active()
         dc_cfg["max_steps"] = int(self.vision_steps_scale.get_value())
 
-        self.config.save(notify=True)
+        self._schedule_config_save()

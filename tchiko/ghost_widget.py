@@ -889,9 +889,17 @@ class FloatingGhostWidget(Gtk.Window):
             return
         ghost_cfg = new_data.get("ghost_widget", {})
         size = int(ghost_cfg.get("size", 150))
+        theme = str(ghost_cfg.get("theme", "phantom_cyan"))
+        opacity = float(ghost_cfg.get("opacity", 0.96))
+        anim_speed = float(ghost_cfg.get("animation_speed", 1.0))
+        always_top = bool(ghost_cfg.get("always_on_top", True))
+        visual_tuple = (theme, size, opacity, anim_speed)
+        visual_changed = visual_tuple != getattr(self, "_ghost_visual_tuple", None)
+        self._ghost_visual_tuple = visual_tuple
+
         self._width = size + 36
         self._height = size + 36
-        self.set_keep_above(bool(ghost_cfg.get("always_on_top", True)))
+        self.set_keep_above(always_top)
         if ghost_cfg.get("stick_all_workspaces", True):
             self.stick()
         else:
@@ -909,7 +917,8 @@ class FloatingGhostWidget(Gtk.Window):
         if not bool(ghost_cfg.get("auto_hide_edge", True)) and self._edge_hidden:
             self._unhide_from_edge()
 
-        self._render_frame()
+        if visual_changed:
+            self._render_frame()
 
     def _on_tick(self) -> bool:
         dt = 0.036

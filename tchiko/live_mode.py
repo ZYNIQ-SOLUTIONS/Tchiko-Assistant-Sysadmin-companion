@@ -270,6 +270,11 @@ class LiveModeController:
             if not self._active:
                 return
             ok, _msg = self.desktop_agent.arm_live_vision()
+            if ok and self.upgrade is not None:
+                try:
+                    self.upgrade.prefer_screen_stream(self.desktop_agent.screen_stream)
+                except Exception:
+                    _log.debug("vision ring stream handoff failed", exc_info=True)
             with self._lock:
                 self._vision_active = bool(ok or (self.upgrade is not None and self.upgrade.ring.is_running))
             self._emit_unified_state()
