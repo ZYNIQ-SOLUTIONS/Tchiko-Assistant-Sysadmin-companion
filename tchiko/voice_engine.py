@@ -1843,7 +1843,7 @@ class TchikoVoiceEngine:
                 self._clone_tts_warned = True
                 _log.warning(
                     "CosyVoice clone TTS unavailable (see logs/live-tts.log, :8003, and config/voice_sample.wav); "
-                    "using preset streaming voice instead of your clone sample"
+                    "trying alternate TTS backends (vLLM-Omni, vLLM speech API, Ollama)"
                 )
         # 1. Native vLLM-Omni MiniCPM-o-4_5 (`modalities: ["text", "audio"]` + `use_tts_template: true`)
         omni_tts = self._pick_vllm_omni_tts_target()

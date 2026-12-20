@@ -338,6 +338,7 @@ class ConfigManager:
             if not isinstance(loaded, dict):
                 return False
             self._deep_merge(self.data, loaded)
+            self._note_config_mtime()
             return True
 
     def migrate_config(self) -> bool:
