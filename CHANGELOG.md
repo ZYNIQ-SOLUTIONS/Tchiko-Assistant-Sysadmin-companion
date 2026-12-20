@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-20
+
+Live Mode upgrade since v2.0.0. Spec latency figures remain unmeasured targets until a local machine run.
+
 ### Changed
 - **Live Mode speech-to-action path**: Matched live voice commands call `run_goal` without waiting for an Antigravity plan. Complete actionable transcripts skip coalescer grace. STT and vision `/v1/models` probes are cached for the live session. Early-start uses the same matchers as `run_goal`, waits for two agreeing partials, and can cancel a tracked launch. Vision steps skip the settle wait when the ring hash already changed. Spec latency figures remain unmeasured targets until a local machine run.
 - **Live Mode default stack**: Replaced the Ollama `lfm3-audio:2b` live-mode default with vLLM streaming STT (`granite-speech` / `parakeet`), Silero VAD, CosyVoice3 clone TTS, a diff-gated vision ring, LFM2.5-VL grounding, telemetry routing, and destructive-action confirmation. See `docs/LIVE_MODE.md`. Spec latency targets are not claimed as measured on this tree.
 - **Live Mode review fixes**: Early-start now requires an active Live Mode session, the desktop-automation capability, and a clear kill-switch. Outcome telemetry honors `live_mode.telemetry` and redacts secrets in stored intents. Vision prompts treat on-screen text as untrusted UI data. Docs note voice-clone consent and the DSpark LFM Open License v1.0 revenue threshold.
 - **Live Mode follow-up**: Early-start refuses launches unless the upgrade runtime is started, and stop serializes with the final launch check. Outcome verification uses the original intent; secrets, including JWTs, are redacted only when storing or reading telemetry and semantic memory. Barge-in corrections still stop desktop control when telemetry is off.
+- **Live Mode load path (`tchiko/vision_ring.py`, `run_tchiko.sh`)**: The vision ring skips unchanged frames to cut capture CPU. `run_tchiko.sh` starts already-cached live services instead of leaving them for a later manual start.
 
 ### Added
 - **Live Voice Interaction (`tchiko/voice_engine.py`)**: Hands-free continuous voice mode with optional **"Hey Tchiko" wake-word gating**, **instant barge-in interruption**, echo suppression, warm start acknowledgements, live spoken progress briefs during actions, and spoken completion summaries. Toggleable directly from Tchiko's floating companion hover dock, clickable listening pill, right-click menu, chat composer, Settings, and system tray.
@@ -22,10 +27,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **P0 Security Hardening (`tchiko/config_manager.py`, `tchiko/system_tools.py`)**: Hardcoded catastrophic command regex guard, `re:` regex & normalized denylist, non-wildcard allowlist enforcement, workspace path-traversal & read-only protection, automatic secret redaction across tool outputs & sensitive files (`.env`, `~/.ssh/config`), append-only security audit log (`config/audit_log.jsonl`, `/audit-log`), optional `bwrap`/`firejail` sandboxing with `PR_SET_NO_NEW_PRIVS`, and safe supervised fallback + `--validate-config` schema validation.
 - **P1 Sysadmin Toolkit & Real-Time Watchdog (`tchiko/system_tools.py`, `tchiko/watchdog.py`, `tchiko/agent_engine.py`)**: Added Kubernetes diagnostics (`/k8s`, `<k8s>`), log/journald audit/vacuum/rotate (`/logs`, `<logs>`), unified cross-distro `PackageManager` (`apt`/`dnf`/`pacman`/`apk`, `/pkg`, `<pkg>`), native structured tool calling for Gemini `streamGenerateContent` & Ollama `/api/chat`, real-time `journalctl -f` OOM/crash streaming, inode/zombie/TLS monitoring, and 1-click **⚡ Auto-Diagnose & Fix** from watchdog alerts.
 - **P2/P3 Desktop, RC & Ops (`main.py`, `tchiko/remote/`, `tchiko.service`, `docs/`)**: Global summon hotkey (`Super+Shift+T`), `AyatanaAppIndicator3`/`AppIndicator3` system tray, custom/Let's Encrypt TLS cert flags (`--rc-tls-cert`, `--rc-tls-key`), per-IP pairing rate limiting, `revoke_pairing_session()`, systemd user service (`tchiko.service`), and `docs/API.md`, `docs/DEPLOYMENT.md`, `docs/TROUBLESHOOTING.md`.
+- **Live Mode docs and stack scripts (`docs/LIVE_MODE.md`, `scripts/serve_live_stack.sh`)**: Document the default live stack, local server start commands, clone-voice consent, telemetry redaction, and the speech-to-action timer. Spec latency figures are listed as targets, not measurements.
 
 ### Fixed
 - Eliminated `TypeError: Couldn't find foreign struct converter for 'cairo.Context'` on systems without `python3-gi-cairo` by routing Cairo widgets (`_BubbleTail`, `LearningCurveChart`, `RingGauge`, `SvgGhostRenderer`) through `ui_theme.surface_to_pixbuf()`.
 - Fixed `SystemWatchdog` telemetry key lookup (`ram_percent` / `disk_percent`).
+- Headless Live Mode imports no longer require Cairo. Swallowed live-voice errors are logged.
 
 ---
 
@@ -107,5 +114,6 @@ First stable open-source release.
 - **GTK3 Desktop Companion (`tchiko/ghost_widget.py`, `tchiko/assistant_window.py`, `tchiko/settings_window.py`)**: Frameless RGBA overlay, middle-click Quick Input Pill, live Pango speech bubble, Chat & System Studio, and RBAC permission settings.
 - **Interactive Web Showcase (`landing/index.html`)**: 1:1 HTML5 Canvas + SVG port and Netlify deployment configuration (`netlify.toml`).
 
-[Unreleased]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/releases/tag/v2.0.0

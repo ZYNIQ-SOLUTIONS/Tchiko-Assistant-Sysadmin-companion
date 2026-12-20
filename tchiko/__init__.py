@@ -13,7 +13,7 @@ from .agent_engine import TchikoAgentEngine
 from .config_manager import ConfigManager, PROJECT_ROOT
 from .system_tools import LinuxSystemToolkit, ToolResult
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __app_name__ = "Tchiko Assistant"
 
 __all__ = [
