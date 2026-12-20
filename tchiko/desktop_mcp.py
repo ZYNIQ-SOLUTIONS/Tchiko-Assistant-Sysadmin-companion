@@ -183,12 +183,14 @@ class MCPDesktopClient:
         if not self.server_url:
             return False, "MCP server URL is not configured (set desktop_control.mcp_server_url)."
         try:
+            from . import __version__ as package_version
+
             self._rpc(
                 "initialize",
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "tchiko-desktop-agent", "version": "2.0.0"},
+                    "clientInfo": {"name": "tchiko-desktop-agent", "version": package_version},
                 },
             )
             try:

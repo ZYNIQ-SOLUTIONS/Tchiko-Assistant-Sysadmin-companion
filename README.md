@@ -350,7 +350,7 @@ docker run -d --name tchiko -p 8765:8765 \
   -v tchiko-config:/app/config \
   -v tchiko-experiences:/app/experiences \
   -v tchiko-tls:/home/tchiko/.config/tchiko \
-  ghcr.io/zyniq-solutions/tchiko-assistant:2.0.0
+  ghcr.io/zyniq-solutions/tchiko-assistant:2.1.0
 
 docker logs -f tchiko   # copy the "One-Step Link" into your browser
 ```

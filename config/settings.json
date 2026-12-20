@@ -2,12 +2,12 @@
   "app_name": "Tchiko Assistant",
   "version": "2.0.0",
   "permissions": {
-    "approve_all_system_permissions": true,
-    "tool_execution_policy": "always-proceed",
-    "terminal_sandbox": false,
-    "non_workspace_file_access": "allow",
-    "internet_access_policy": "allow",
-    "artifact_review_mode": "always-proceed",
+    "approve_all_system_permissions": false,
+    "tool_execution_policy": "request-review",
+    "terminal_sandbox": true,
+    "non_workspace_file_access": "ask",
+    "internet_access_policy": "ask",
+    "artifact_review_mode": "request-review",
     "capabilities": {
       "bash_execution": true,
       "filesystem_read_write": true,
