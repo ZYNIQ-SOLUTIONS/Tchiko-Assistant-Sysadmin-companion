@@ -870,6 +870,8 @@ class TchikoSettingsWindow(Gtk.Window):
     def _on_field_changed(self, widget: Any, *_args: Any) -> None:
         if self._updating_ui:
             return
+        if self.config.merge_disk_if_externally_modified():
+            self._sync_from_config(self.config.data)
         self._update_value_labels()
         perms = self.config.data.setdefault("permissions", {})
         perms["tool_execution_policy"] = self.policy_combo.get_active_id() or "always-proceed"

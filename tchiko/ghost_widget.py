@@ -961,8 +961,14 @@ class FloatingGhostWidget(Gtk.Window):
         """Skip some idle frames when Live Mode keeps the GTK loop busy."""
         if self._pet_hovered or self._dragging or self._sliding_edge:
             return True
-        if getattr(self, "_voice_active", False) or getattr(self, "_live_vision_active", False):
-            return True
+        live_on = getattr(self, "_voice_active", False) or getattr(self, "_live_vision_active", False)
+        if live_on:
+            if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
+                return True
+            if self._agent_state not in ("idle", "sleepy"):
+                return True
+            # Live Mode on but visually idle: ~14 FPS to leave headroom for mic/vision work.
+            return int(getattr(self, "_anim_tick", 0)) % 2 == 0
         if self._agent_state not in ("idle", "sleepy"):
             return True
         if self.renderer.state not in ("idle", "sleepy"):
@@ -971,7 +977,7 @@ class FloatingGhostWidget(Gtk.Window):
             return True
         if self.renderer.peek_progress > 0.04:
             return True
-        # ~12 FPS when fully idle; enough for blinks without saturating the main thread.
+        # ~9 FPS when fully idle (36 ms tick, every 3rd frame).
         return int(getattr(self, "_anim_tick", 0)) % 3 == 0
 
     # ── Pointer interactions ──────────────────────────────────────────────────

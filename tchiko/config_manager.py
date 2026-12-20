@@ -286,7 +286,9 @@ class ConfigManager:
         self._lock = threading.RLock()
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
+        self._last_save_mtime: float = 0.0
         self.load()
+        self._note_config_mtime()
 
     def load(self) -> Dict[str, Any]:
         """Load configuration from disk, merging missing keys with defaults and migrating versions."""
@@ -311,6 +313,32 @@ class ConfigManager:
             else:
                 self.save(notify=False)
             return self.data
+
+    def _note_config_mtime(self) -> None:
+        try:
+            self._last_save_mtime = float(self.config_path.stat().st_mtime)
+        except OSError:
+            self._last_save_mtime = 0.0
+
+    def merge_disk_if_externally_modified(self) -> bool:
+        """Merge newer on-disk settings into memory (e.g. Tchiko RC) before a local save."""
+        with self._lock:
+            try:
+                mtime = float(self.config_path.stat().st_mtime)
+            except OSError:
+                return False
+            if mtime <= self._last_save_mtime + 1e-3:
+                return False
+            if not self.config_path.exists():
+                return False
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                return False
+            if not isinstance(loaded, dict):
+                return False
+            self._deep_merge(self.data, loaded)
+            return True
 
     def migrate_config(self) -> bool:
         """Upgrade older config schemas to CURRENT_CONFIG_VERSION. Returns True if modified."""
@@ -417,6 +445,7 @@ class ConfigManager:
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.config_path)
+            self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
             data_ref = self.data
