@@ -845,6 +845,39 @@ class TchikoSettingsWindow(Gtk.Window):
         finally:
             self._updating_ui = False
 
+    def _capture_widget_state(self, widget: Any) -> Optional[Tuple[str, Any]]:
+        """Preserve in-flight edits when merging newer settings.json from disk."""
+        if isinstance(widget, Gtk.Entry):
+            return ("entry", widget, widget.get_text())
+        if isinstance(widget, Gtk.Scale):
+            return ("scale", widget, widget.get_value())
+        if isinstance(widget, Gtk.Switch):
+            return ("switch", widget, widget.get_active())
+        if isinstance(widget, Gtk.ComboBoxText):
+            return ("combo", widget, widget.get_active_id())
+        if isinstance(widget, Gtk.RadioButton) and widget in self._coat_buttons.values():
+            active_coat = next((key for key, btn in self._coat_buttons.items() if btn.get_active()), None)
+            return ("coat", widget, active_coat)
+        return None
+
+    def _restore_widget_state(self, captured: Tuple[str, Any]) -> None:
+        kind, widget, value = captured
+        self._updating_ui = True
+        try:
+            if kind == "entry":
+                widget.set_text(str(value))
+            elif kind == "scale":
+                widget.set_value(float(value))
+            elif kind == "switch":
+                widget.set_active(bool(value))
+            elif kind == "combo":
+                if value is not None:
+                    widget.set_active_id(str(value))
+            elif kind == "coat" and value in self._coat_buttons:
+                self._coat_buttons[str(value)].set_active(True)
+        finally:
+            self._updating_ui = False
+
     def _update_value_labels(self) -> None:
         self.size_value_lbl.set_text(f"{int(self.size_scale.get_value())} px")
         self.opacity_value_lbl.set_text(f"{int(round(self.opacity_scale.get_value() * 100))}%")
@@ -870,8 +903,14 @@ class TchikoSettingsWindow(Gtk.Window):
     def _on_field_changed(self, widget: Any, *_args: Any) -> None:
         if self._updating_ui:
             return
+        if isinstance(widget, Gtk.RadioButton) and not widget.get_active():
+            return
+        preserved: Optional[Tuple[str, Any]] = None
         if self.config.merge_disk_if_externally_modified():
+            preserved = self._capture_widget_state(widget)
             self._sync_from_config(self.config.data)
+            if preserved is not None:
+                self._restore_widget_state(preserved)
         self._update_value_labels()
         perms = self.config.data.setdefault("permissions", {})
         perms["tool_execution_policy"] = self.policy_combo.get_active_id() or "always-proceed"

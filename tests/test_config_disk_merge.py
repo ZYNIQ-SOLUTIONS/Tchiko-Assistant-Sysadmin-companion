@@ -25,6 +25,7 @@ class TestConfigDiskMerge(unittest.TestCase):
             cfg.data.setdefault("voice", {})["enabled"] = False
             self.assertTrue(cfg.merge_disk_if_externally_modified())
             self.assertTrue(cfg.data["voice"]["enabled"])
+            self.assertFalse(cfg.merge_disk_if_externally_modified())
 
 
 if __name__ == "__main__":

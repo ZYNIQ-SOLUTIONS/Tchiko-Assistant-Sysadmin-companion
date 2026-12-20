@@ -233,6 +233,17 @@ class TestGhostWidgetEdgeStateMachine(unittest.TestCase):
         w.config.data["ghost_widget"]["auto_hide_edge"] = False
         self.assertFalse(w._should_auto_hide())
 
+    def test_settled_edge_peek_allows_idle_frame_skip(self) -> None:
+        w = self._make_stub_widget(anchor_x=1500)
+        w._edge_hidden = True
+        w.renderer.peek_side = 1
+        w.renderer.peek_progress = 1.0
+        w.renderer.target_peek = 1.0
+        w._anim_tick = 1
+        self.assertFalse(w._should_render_anim_frame())
+        w._anim_tick = 0
+        self.assertTrue(w._should_render_anim_frame())
+
 
 if __name__ == "__main__":
     unittest.main()
