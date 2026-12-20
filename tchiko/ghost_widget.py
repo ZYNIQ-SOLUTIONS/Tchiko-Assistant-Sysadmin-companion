@@ -975,7 +975,7 @@ class FloatingGhostWidget(Gtk.Window):
             return True
         if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
             return True
-        if self.renderer.peek_progress > 0.04:
+        if abs(self.renderer.peek_progress - self.renderer.target_peek) > 0.02:
             return True
         # ~9 FPS when fully idle (36 ms tick, every 3rd frame).
         return int(getattr(self, "_anim_tick", 0)) % 3 == 0
