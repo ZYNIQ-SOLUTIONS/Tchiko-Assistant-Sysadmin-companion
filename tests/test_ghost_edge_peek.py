@@ -138,6 +138,7 @@ class TestGhostWidgetEdgeStateMachine(unittest.TestCase):
             "_update_input_region",
             "_hide_hover_dock",
             "_on_tick",
+            "_should_render_anim_frame",
         ):
             setattr(w, name, types.MethodType(getattr(FloatingGhostWidget, name), w))
         w.config = MagicMock()
