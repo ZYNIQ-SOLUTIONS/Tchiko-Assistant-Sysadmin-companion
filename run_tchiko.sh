@@ -138,15 +138,16 @@ PY
 hf_model_cached() {
     local repo="$1"
     local slug="models--${repo/\//--}"
-    local root
+    local root snap
     for root in "${HF_HOME:-}" "${HUGGINGFACE_HUB_CACHE:-}" "$HOME/.cache/huggingface/hub" "$HOME/.cache/huggingface"; do
         [ -n "$root" ] || continue
-        if [ -d "$root/$slug/snapshots" ] && [ -n "$(find -L "$root/$slug/snapshots" -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ]; then
-            return 0
-        fi
-        if [ -d "$root/hub/$slug/snapshots" ] && [ -n "$(find -L "$root/hub/$slug/snapshots" -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ]; then
-            return 0
-        fi
+        for snap in "$root/$slug/snapshots"/* "$root/hub/$slug/snapshots"/*; do
+            [ -d "$snap" ] || continue
+            if [ -n "$(find -L "$snap" -maxdepth 3 -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ] \
+                && { [ -f "$snap/config.json" ] || [ -f "$snap/config.yaml" ] || [ -f "$snap/params.json" ]; }; then
+                return 0
+            fi
+        done
     done
     return 1
 }

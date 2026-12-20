@@ -92,9 +92,15 @@ class TchikoSettingsWindow(Gtk.Window):
             GLib.source_remove(self._save_timer_id)
         self._save_timer_id = GLib.timeout_add(self._save_debounce_ms, self._flush_config_save)
 
+    def _persist_config_now(self) -> None:
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+            self._save_timer_id = 0
+        self.config.save(notify=True)
+
     def _flush_config_save(self) -> bool:
         self._save_timer_id = 0
-        self.config.save(notify=True)
+        self._persist_config_now()
         return False
 
     # ── Layout ───────────────────────────────────────────────────────────────
@@ -861,9 +867,11 @@ class TchikoSettingsWindow(Gtk.Window):
             return
         self.config.set_all_permissions(switch.get_active())
 
-    def _on_field_changed(self, *_args: Any) -> None:
+    def _on_field_changed(self, widget: Any, *_args: Any) -> None:
         if self._updating_ui:
             return
+        if self.config.merge_disk_if_externally_modified():
+            self._sync_from_config(self.config.data)
         self._update_value_labels()
         perms = self.config.data.setdefault("permissions", {})
         perms["tool_execution_policy"] = self.policy_combo.get_active_id() or "always-proceed"
@@ -936,4 +944,7 @@ class TchikoSettingsWindow(Gtk.Window):
         dc_cfg["show_virtual_cursor"] = self.desktop_red_cursor_switch.get_active()
         dc_cfg["max_steps"] = int(self.vision_steps_scale.get_value())
 
-        self._schedule_config_save()
+        if isinstance(widget, Gtk.Scale) or isinstance(widget, Gtk.Entry):
+            self._schedule_config_save()
+        else:
+            self._persist_config_now()

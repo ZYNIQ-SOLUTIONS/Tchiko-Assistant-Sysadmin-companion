@@ -148,6 +148,7 @@ class FloatingGhostWidget(Gtk.Window):
         self._edge_slide_progress: float = 1.0
         self._edge_slide_duration: float = 0.30
         self._input_region_clipped: bool = False
+        self._anim_tick: int = 0
 
         self._apply_transparent_css()
         self._setup_window_properties()
@@ -951,8 +952,33 @@ class FloatingGhostWidget(Gtk.Window):
             self._update_input_region(force_full=False)
 
         self.renderer.step(dt, speed=speed)
-        self._render_frame()
+        self._anim_tick = int(getattr(self, "_anim_tick", 0)) + 1
+        if self._should_render_anim_frame():
+            self._render_frame()
         return True
+
+    def _should_render_anim_frame(self) -> bool:
+        """Skip some idle frames when Live Mode keeps the GTK loop busy."""
+        if self._pet_hovered or self._dragging or self._sliding_edge:
+            return True
+        live_on = getattr(self, "_voice_active", False) or getattr(self, "_live_vision_active", False)
+        if live_on:
+            if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
+                return True
+            if self._agent_state not in ("idle", "sleepy"):
+                return True
+            # Live Mode on but visually idle: ~14 FPS to leave headroom for mic/vision work.
+            return int(getattr(self, "_anim_tick", 0)) % 2 == 0
+        if self._agent_state not in ("idle", "sleepy"):
+            return True
+        if self.renderer.state not in ("idle", "sleepy"):
+            return True
+        if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
+            return True
+        if self.renderer.peek_progress > 0.04:
+            return True
+        # ~9 FPS when fully idle (36 ms tick, every 3rd frame).
+        return int(getattr(self, "_anim_tick", 0)) % 3 == 0
 
     # ── Pointer interactions ──────────────────────────────────────────────────
     def _on_enter_notify(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
