@@ -409,6 +409,29 @@ list.tchiko-timeline row:hover {{ background-color: alpha(@t_text, 0.025); }}
 .tchiko-badge.learn {{ background-color: alpha(#c084fc, 0.16); color: #d8b4fe; }}
 .tchiko-badge.ask {{ background-color: alpha(@t_accent, 0.18); color: {ACCENT_TEXT}; }}
 .tchiko-badge.draft {{ background-color: @t_hover; color: @t_text2; }}
+.tchiko-badge.voice, .tchiko-badge.live {{ background-color: alpha(@t_success, 0.16); color: @t_success; }}
+.tchiko-badge.screen, .tchiko-badge.desktop {{ background-color: alpha(#60a5fa, 0.16); color: #93c5fd; }}
+.tchiko-badge.stt, .tchiko-badge.tts {{ background-color: alpha(@t_warning, 0.16); color: @t_warning; }}
+
+/* ── Live Mode monitor ────────────────────────────────────────────────── */
+.tchiko-live-monitor {{
+    background-color: @t_surface;
+    border: 1px solid @t_border;
+    border-radius: 10px;
+    padding: 10px 12px;
+}}
+.tchiko-live-chip {{
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 8.2pt;
+    font-weight: 600;
+    background-color: @t_hover;
+    color: @t_text2;
+}}
+.tchiko-live-chip.up {{ background-color: alpha(@t_success, 0.16); color: @t_success; }}
+.tchiko-live-chip.down {{ background-color: alpha(@t_accent, 0.16); color: {ACCENT_TEXT}; }}
+.tchiko-live-chip.fallback {{ background-color: alpha(@t_warning, 0.16); color: @t_warning; }}
+.tchiko-live-chip.idle {{ background-color: @t_hover; color: @t_muted; }}
 
 /* ── Experiences & Learning ───────────────────────────────────────────── */
 list.tchiko-exp-list {{ background-color: transparent; }}

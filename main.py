@@ -246,6 +246,7 @@ class TchikoApplication:
             on_tool_progress=self._on_agent_tool_progress,
             on_response_token=self._on_agent_response_token,
         )
+        self.assistant_win.attach_live_mode(self.live_mode)
         self._active_voice_stream = None
         self._tchiko_response_spoken = False
         self.virtual_cursor = VirtualRedCursor(
@@ -508,11 +509,15 @@ class TchikoApplication:
 
     def _on_desktop_control_state(self, active: bool, label: str) -> None:
         self.live_mode.on_desktop_control_update(active, label)
+        if hasattr(self, "assistant_win"):
+            self.assistant_win.record_live_log("DESKTOP", label or ("Controlling desktop" if active else "Desktop control idle"))
         if hasattr(self, "ghost_win"):
             self.ghost_win.set_desktop_control_active(active, label)
 
     def _on_desktop_step_narrate(self, narration: str) -> None:
         """Show and speak each live visual desktop control step."""
+        if hasattr(self, "assistant_win"):
+            self.assistant_win.record_live_log("DESKTOP", narration)
         self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
         if hasattr(self, "remote_service"):
             self.remote_service.notify_live_narration(narration)
@@ -538,6 +543,9 @@ class TchikoApplication:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         import threading
         from tchiko.voice_engine import detect_instant_voice_control
+
+        if hasattr(self, "assistant_win"):
+            self.assistant_win.record_live_log("STT", transcript)
 
         # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
         ctrl = detect_instant_voice_control(transcript)

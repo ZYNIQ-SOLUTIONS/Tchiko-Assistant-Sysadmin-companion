@@ -202,6 +202,13 @@ class LiveModeController:
             self._unified_detail = detail
             subs = list(self._subscribers)
 
+        try:
+            from .live_monitor import record_live_step
+
+            if state not in ("hearing", "transcribing", "speaking"):
+                record_live_step("LIVE", detail or state)
+        except Exception:
+            pass
         if self.on_state_change is not None:
             try:
                 self.on_state_change(state, detail)
@@ -322,6 +329,14 @@ class LiveModeController:
         self._emit_unified_state()
 
     def _on_partial_transcript(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if cleaned:
+            try:
+                from .live_monitor import record_live_step
+
+                record_live_step("STT", f"Partial: {cleaned}")
+            except Exception:
+                pass
         if self.upgrade is None or not self._active:
             return
         try:

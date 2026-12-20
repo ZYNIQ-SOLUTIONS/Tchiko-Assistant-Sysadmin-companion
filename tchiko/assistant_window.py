@@ -5,6 +5,8 @@ Three views behind a segmented switcher in the header bar:
 - **Chat** — a centred conversation column. Your messages sit right in soft bubbles; Tchiko's
   replies are unboxed, with a live activity chip while it works, rendered Markdown, code cards
   with one-click copy, and a footer showing how many tools ran and how long it took.
+  A Live Mode monitor under the feed shows whether speech, voice, vision and the other
+  Live Mode services are actually up, plus the step-by-step Live Mode log.
 - **System** — host summary, live CPU / memory / disk ring gauges, the full-access switch and
   one-click sysadmin actions.
 - **Activity** — a timeline of every thought and tool call the agent made.
@@ -33,6 +35,14 @@ from .agent_engine import TchikoAgentEngine
 from .brain_view import BrainView
 from .config_manager import ConfigManager
 from .conversation import parse_ask_user_tag, strip_ask_user_tags
+from .live_monitor import (
+    LIVE_LOG,
+    LiveLogEntry,
+    RequirementStatus,
+    probe_live_requirements,
+    runtime_view_from_controller,
+    status_display_text,
+)
 from .svg_ghost_renderer import SvgGhostRenderer
 from .system_tools import LinuxSystemToolkit
 
@@ -136,6 +146,11 @@ class TchikoAssistantWindow(Gtk.Window):
         self._welcome: Optional[Gtk.Widget] = None
         self._welcome_avatar: Optional[Gtk.Image] = None
         self._side_margin = -1
+        self._live_mode: Any = None
+        self._live_probe_busy = False
+        self._live_status_rows: List[RequirementStatus] = []
+        self._live_log_seq = 0
+        self._live_monitor_expanded = True
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
@@ -154,6 +169,11 @@ class TchikoAssistantWindow(Gtk.Window):
         GLib.timeout_add(80, self._tick_avatars)
         GLib.timeout_add_seconds(3, self._refresh_telemetry)
         self._refresh_telemetry()
+        LIVE_LOG.attach_logging()
+        LIVE_LOG.subscribe(self._on_live_log_entry)
+        self.connect("destroy", self._on_live_monitor_destroy)
+        GLib.timeout_add_seconds(2, self._tick_live_monitor)
+        self._refresh_live_monitor()
 
     # ── Window chrome ────────────────────────────────────────────────────────
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
@@ -274,7 +294,10 @@ class TchikoAssistantWindow(Gtk.Window):
         self._side_margin = margin
 
         def _apply() -> bool:
-            for widget in (self.feed_box, self.composer_wrap, self.approval_bar):
+            widgets = [self.feed_box, self.composer_wrap, self.approval_bar]
+            if hasattr(self, "live_monitor_wrap"):
+                widgets.append(self.live_monitor_wrap)
+            for widget in widgets:
                 widget.set_margin_start(margin)
                 widget.set_margin_end(margin)
             return False
@@ -346,6 +369,8 @@ class TchikoAssistantWindow(Gtk.Window):
         self.chat_scroll.add(self.feed_box)
         page.pack_start(self.chat_scroll, True, True, 0)
         self._show_welcome()
+
+        page.pack_start(self._build_live_monitor(), False, False, 0)
 
         # Approval banner (review mode only).
         self.approval_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -435,6 +460,216 @@ class TchikoAssistantWindow(Gtk.Window):
         outer.pack_start(page, True, True, 0)
         self._refresh_sessions_sidebar()
         return outer
+
+    def _build_live_monitor(self) -> Gtk.Widget:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        wrap.set_margin_bottom(8)
+        self.live_monitor_wrap = wrap
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("tchiko-live-monitor")
+        card.get_style_context().add_class("tchiko-card-pad")
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        titles.pack_start(ui.label("LIVE MODE", "caption"), False, False, 0)
+        self.live_monitor_summary = ui.label("Checking Live Mode services…", "dim")
+        self.live_monitor_summary.set_ellipsize(Pango.EllipsizeMode.END)
+        titles.pack_start(self.live_monitor_summary, False, False, 0)
+        head.pack_start(titles, True, True, 0)
+        self.live_monitor_toggle = Gtk.Button(label="Hide")
+        self.live_monitor_toggle.set_valign(Gtk.Align.CENTER)
+        self.live_monitor_toggle.get_style_context().add_class("tchiko-btn")
+        self.live_monitor_toggle.connect("clicked", lambda *_: self._toggle_live_monitor())
+        head.pack_end(self.live_monitor_toggle, False, False, 0)
+        card.pack_start(head, False, False, 0)
+
+        self.live_monitor_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.live_status_box = Gtk.FlowBox()
+        self.live_status_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.live_status_box.set_max_children_per_line(6)
+        self.live_status_box.set_min_children_per_line(2)
+        self.live_status_box.set_column_spacing(6)
+        self.live_status_box.set_row_spacing(6)
+        self.live_monitor_body.pack_start(self.live_status_box, False, False, 0)
+
+        log_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        log_head.pack_start(ui.label("LIVE MODE LOG", "caption"), True, True, 0)
+        clear_btn = Gtk.Button(label="Clear")
+        clear_btn.get_style_context().add_class("tchiko-btn")
+        clear_btn.connect("clicked", lambda *_: self._clear_live_log())
+        log_head.pack_end(clear_btn, False, False, 0)
+        self.live_monitor_body.pack_start(log_head, False, False, 0)
+
+        self.live_log_scroll = Gtk.ScrolledWindow()
+        self.live_log_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.live_log_scroll.get_style_context().add_class("tchiko-scroll")
+        self.live_log_scroll.set_min_content_height(84)
+        self.live_log_scroll.set_max_content_height(112)
+        self.live_log_scroll.set_propagate_natural_height(True)
+        self.live_log_list = Gtk.ListBox()
+        self.live_log_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.live_log_list.get_style_context().add_class("tchiko-timeline")
+        empty = ui.label("Live Mode steps will show here as they happen.", "muted", xalign=0.5)
+        empty.set_margin_top(18)
+        empty.set_margin_bottom(18)
+        empty.show()
+        self.live_log_list.set_placeholder(empty)
+        self.live_log_scroll.add(self.live_log_list)
+        self.live_monitor_body.pack_start(self.live_log_scroll, True, True, 0)
+        card.pack_start(self.live_monitor_body, False, False, 0)
+        wrap.pack_start(card, False, False, 0)
+        for entry in LIVE_LOG.snapshot():
+            self._append_live_log_row(entry)
+        return wrap
+
+    def attach_live_mode(self, live_mode: Any) -> None:
+        """Bind the Live Mode controller so the monitor can read real runtime state."""
+        self._live_mode = live_mode
+        if live_mode is not None:
+            live_mode.subscribe(self._on_live_mode_monitor_state)
+        self._refresh_live_monitor()
+
+    def record_live_log(self, kind: str, text: str) -> None:
+        """Record a Live Mode step from the application (transcripts, desktop narration)."""
+        LIVE_LOG.append(kind, text)
+
+    def live_status_snapshot(self) -> List[RequirementStatus]:
+        """Return the last probed Live Mode requirement rows."""
+        return list(self._live_status_rows)
+
+    def live_log_texts(self) -> List[str]:
+        """Return the currently displayed Live Mode log lines."""
+        texts: List[str] = []
+        for row in self.live_log_list.get_children():
+            child = row.get_child() if isinstance(row, Gtk.ListBoxRow) else row
+            label = getattr(child, "_live_text", None)
+            if label:
+                texts.append(str(label))
+        return texts
+
+    def _toggle_live_monitor(self) -> None:
+        self._live_monitor_expanded = not self._live_monitor_expanded
+        self.live_monitor_body.set_visible(self._live_monitor_expanded)
+        self.live_monitor_toggle.set_label("Hide" if self._live_monitor_expanded else "Show")
+
+    def _on_live_mode_monitor_state(self, state: str, _detail: str) -> None:
+        def _apply() -> bool:
+            if state not in ("off", "") and not self._live_monitor_expanded:
+                self._toggle_live_monitor()
+            self._refresh_live_monitor()
+            return False
+
+        GLib.idle_add(_apply)
+
+    def _on_live_monitor_destroy(self, *_args: Any) -> None:
+        try:
+            LIVE_LOG.unsubscribe(self._on_live_log_entry)
+        except Exception:
+            pass
+        if self._live_mode is not None:
+            try:
+                self._live_mode.unsubscribe(self._on_live_mode_monitor_state)
+            except Exception:
+                pass
+
+    def _tick_live_monitor(self) -> bool:
+        if self.get_visible() or self._live_mode is not None:
+            self._refresh_live_monitor()
+        return True
+
+    def _refresh_live_monitor(self) -> None:
+        if self._live_probe_busy:
+            return
+        self._live_probe_busy = True
+        config_data = dict(self.config.data)
+        runtime = runtime_view_from_controller(self._live_mode)
+
+        def _worker() -> None:
+            try:
+                rows = probe_live_requirements(config_data, runtime)
+            except Exception as exc:
+                rows = [
+                    RequirementStatus("probe", "Live Mode probe", "down", f"Probe failed: {exc}"),
+                ]
+            GLib.idle_add(self._apply_live_status, rows)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-live-monitor").start()
+
+    def _apply_live_status(self, rows: List[RequirementStatus]) -> bool:
+        self._live_probe_busy = False
+        previous = {(row.key, row.state, row.detail) for row in self._live_status_rows}
+        self._live_status_rows = list(rows)
+        for child in list(self.live_status_box.get_children()):
+            self.live_status_box.remove(child)
+        down = 0
+        for row in rows:
+            chip = Gtk.Label(label=status_display_text(row))
+            chip.set_tooltip_text(row.detail)
+            chip.get_style_context().add_class("tchiko-live-chip")
+            chip.get_style_context().add_class(row.state)
+            self.live_status_box.add(chip)
+            if row.state == "down":
+                down += 1
+            key = (row.key, row.state, row.detail)
+            if previous and key not in previous:
+                LIVE_LOG.append("STATUS", f"{status_display_text(row)} — {row.detail}")
+        self.live_status_box.show_all()
+        live_on = bool(self._live_mode is not None and getattr(self._live_mode, "is_active", False))
+        if live_on:
+            summary = "Live Mode on"
+        else:
+            summary = "Live Mode off"
+        if down:
+            summary += f" · {down} service{'s' if down != 1 else ''} down"
+        else:
+            summary += " · required services reachable"
+        self.live_monitor_summary.set_text(summary)
+        return False
+
+    def _on_live_log_entry(self, entry: LiveLogEntry) -> None:
+        GLib.idle_add(self._append_live_log_row, entry)
+
+    def _append_live_log_row(self, entry: LiveLogEntry) -> bool:
+        if entry.seq and entry.seq <= self._live_log_seq:
+            return False
+        if entry.seq:
+            self._live_log_seq = entry.seq
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row._live_text = f"{entry.kind}  {entry.text}"
+        ts = Gtk.Label(xalign=0.0)
+        ts.set_valign(Gtk.Align.START)
+        ts.set_markup(
+            f"<span font_family='{ui.PANGO_MONO}' size='small' foreground='{ui.TEXT_MUTED}'>"
+            f"{html.escape(entry.ts)}</span>"
+        )
+        badge = Gtk.Label(label=entry.kind)
+        badge.set_valign(Gtk.Align.START)
+        badge.set_size_request(64, -1)
+        badge.get_style_context().add_class("tchiko-badge")
+        badge.get_style_context().add_class(entry.kind.lower())
+        body = ui.label(entry.text, "dim", wrap=True, selectable=True)
+        row.pack_start(ts, False, False, 0)
+        row.pack_start(badge, False, False, 0)
+        row.pack_start(body, True, True, 0)
+        self.live_log_list.add(row)
+        row.show_all()
+        rows = self.live_log_list.get_children()
+        if len(rows) > 400:
+            self.live_log_list.remove(rows[0])
+
+        def _scroll() -> bool:
+            adj = self.live_log_scroll.get_vadjustment()
+            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+            return False
+
+        GLib.idle_add(_scroll)
+        return False
+
+    def _clear_live_log(self) -> None:
+        LIVE_LOG.clear()
+        for child in list(self.live_log_list.get_children()):
+            self.live_log_list.remove(child)
 
     # ── Chat history sidebar helpers ─────────────────────────────────────────
     def _refresh_sessions_sidebar(self) -> None:
@@ -898,6 +1133,10 @@ class TchikoAssistantWindow(Gtk.Window):
         else:
             ctx.remove_class("voice-active")
             self.voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen + Desktop Control)")
+        if active and hasattr(self, "live_monitor_body") and not self._live_monitor_expanded:
+            self._toggle_live_monitor()
+        if hasattr(self, "live_monitor_summary"):
+            self._refresh_live_monitor()
 
     def submit_inline_prompt(self, prompt: str, from_voice: bool = False) -> None:
         """Run a prompt typed into the companion's quick-input bar or spoken via live voice."""

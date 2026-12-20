@@ -1,0 +1,658 @@
+"""Live Mode requirement probes and step log (`tchiko/live_monitor.py`).
+
+The chat window uses this module to show whether the services Live Mode
+actually calls are reachable, and to collect the real runtime steps those
+services emit. Probes reuse the same URL lists and local checks as the
+voice, TTS, STT, VLM, screen, and desktop-control code. A requirement is
+marked up only when that check succeeds.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .config_manager import PROJECT_ROOT, ollama_base_urls, vllm_api_key
+from .live_models import (
+    DEFAULT_TTS_MODEL,
+    DEFAULT_VERIFIER,
+    DEFAULT_VLM_MODEL,
+    STT_ID_HINTS,
+    TTS_ID_HINTS,
+    VLM_ID_HINTS,
+    VLM_VERIFIERS,
+    pick_first_matching,
+)
+from .streaming_stt import sherpa_model_dir, stt_base_urls
+from .tts_runtime import default_voice_sample_path, tts_base_urls
+from .vlm_runtime import vlm_base_urls
+
+_log = logging.getLogger("tchiko.live_monitor")
+
+MAX_LIVE_LOG_ROWS = 400
+PROBE_TIMEOUT_SEC = 0.7
+
+LIVE_LOGGER_NAMES: Tuple[str, ...] = (
+    "tchiko.live_mode",
+    "tchiko.live_upgrade",
+    "tchiko.live_monitor",
+    "tchiko.voice_engine",
+    "tchiko.streaming_stt",
+    "tchiko.tts_runtime",
+    "tchiko.vlm_runtime",
+    "tchiko.screen_stream",
+    "tchiko.silero_vad",
+    "tchiko.desktop_agent",
+    "tchiko.early_start",
+    "tchiko.live_verify",
+    "tchiko.vision_ring",
+)
+
+STATE_UP = "up"
+STATE_DOWN = "down"
+STATE_IDLE = "idle"
+STATE_FALLBACK = "fallback"
+
+_STATE_LABELS = {
+    STATE_UP: "Up",
+    STATE_DOWN: "Down",
+    STATE_IDLE: "Idle",
+    STATE_FALLBACK: "Fallback",
+}
+
+
+@dataclass(frozen=True)
+class RequirementStatus:
+    """One Live Mode dependency and whether it is actually available."""
+
+    key: str
+    label: str
+    state: str
+    detail: str
+
+    @property
+    def state_label(self) -> str:
+        return _STATE_LABELS.get(self.state, self.state.capitalize())
+
+
+@dataclass(frozen=True)
+class LiveLogEntry:
+    """One Live Mode step recorded from the running app."""
+
+    ts: str
+    kind: str
+    text: str
+    seq: int = 0
+
+
+@dataclass
+class LiveRuntimeView:
+    """In-process Live Mode runtime flags used by the requirement probe."""
+
+    live_active: bool = False
+    voice_active: bool = False
+    screen_running: bool = False
+    ring_running: bool = False
+    vision_active: bool = False
+    controlling: bool = False
+    silero_backend: str = ""
+
+
+class LiveModeLog:
+    """Thread-safe ring of Live Mode steps with UI subscribers."""
+
+    def __init__(self, maxlen: int = MAX_LIVE_LOG_ROWS) -> None:
+        self._maxlen = max(1, int(maxlen))
+        self._lock = threading.Lock()
+        self._entries: List[LiveLogEntry] = []
+        self._seq = 0
+        self._subscribers: List[Callable[[LiveLogEntry], None]] = []
+        self._handler: Optional[logging.Handler] = None
+
+    def append(self, kind: str, text: str) -> Optional[LiveLogEntry]:
+        """Record one step. Duplicate consecutive lines are ignored."""
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return None
+        kind_label = (kind or "LIVE").strip().upper()[:10] or "LIVE"
+        with self._lock:
+            if self._entries and self._entries[-1].kind == kind_label and self._entries[-1].text == clean:
+                return None
+            self._seq += 1
+            entry = LiveLogEntry(
+                ts=datetime.now().strftime("%H:%M:%S"),
+                kind=kind_label,
+                text=clean,
+                seq=self._seq,
+            )
+            self._entries.append(entry)
+            if len(self._entries) > self._maxlen:
+                self._entries = self._entries[-self._maxlen :]
+            subs = list(self._subscribers)
+        for cb in subs:
+            try:
+                cb(entry)
+            except Exception:
+                _log.debug("live log subscriber failed", exc_info=True)
+        return entry
+
+    def snapshot(self) -> List[LiveLogEntry]:
+        with self._lock:
+            return list(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def subscribe(self, callback: Callable[[LiveLogEntry], None]) -> None:
+        with self._lock:
+            if callback not in self._subscribers:
+                self._subscribers.append(callback)
+
+    def unsubscribe(self, callback: Callable[[LiveLogEntry], None]) -> None:
+        with self._lock:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
+    def attach_logging(self) -> None:
+        """Forward INFO+ records from Live Mode loggers into this log."""
+        if self._handler is not None:
+            return
+        handler = _LiveLogHandler(self)
+        handler.setLevel(logging.INFO)
+        self._handler = handler
+        for name in LIVE_LOGGER_NAMES:
+            logger = logging.getLogger(name)
+            if logger.level == logging.NOTSET or logger.level > logging.INFO:
+                logger.setLevel(logging.INFO)
+            if handler not in logger.handlers:
+                logger.addHandler(handler)
+
+    def detach_logging(self) -> None:
+        handler = self._handler
+        if handler is None:
+            return
+        for name in LIVE_LOGGER_NAMES:
+            logger = logging.getLogger(name)
+            if handler in logger.handlers:
+                logger.removeHandler(handler)
+        self._handler = None
+
+
+class _LiveLogHandler(logging.Handler):
+    def __init__(self, log: LiveModeLog) -> None:
+        super().__init__()
+        self._log = log
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            kind = record.name.rsplit(".", 1)[-1].replace("_", " ").upper()
+            self._log.append(kind[:10], record.getMessage())
+        except Exception:
+            self.handleError(record)
+
+
+LIVE_LOG = LiveModeLog()
+
+
+def record_live_step(kind: str, text: str) -> Optional[LiveLogEntry]:
+    """Append a Live Mode step to the process-wide log."""
+    return LIVE_LOG.append(kind, text)
+
+
+def status_display_text(status: RequirementStatus) -> str:
+    """Human-readable chip text used by the chat monitor and tests."""
+    return f"{status.label}: {status.state_label}"
+
+
+def _voice_cfg(config_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return (config_data or {}).get("voice") or {}
+
+
+def _desktop_cfg(config_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return (config_data or {}).get("desktop_control") or {}
+
+
+def _voice_backend(config_data: Optional[Dict[str, Any]]) -> str:
+    voice = _voice_cfg(config_data)
+    backend = str(voice.get("backend") or "auto").strip().lower()
+    model = str(voice.get("model") or "").strip()
+    if backend in ("ollama", "legacy", "lfm3") or model in ("lfm3-audio:2b", "lfm3-omni:2b"):
+        return "ollama"
+    if backend == "vllm":
+        return "vllm"
+    return backend or "auto"
+
+
+def _auth_headers(config_data: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    key = vllm_api_key(config_data)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _http_get(url: str, config_data: Optional[Dict[str, Any]] = None, timeout: float = PROBE_TIMEOUT_SEC) -> Tuple[Optional[int], bytes]:
+    req = urllib.request.Request(url, headers=_auth_headers(config_data), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        return int(exc.code), body
+    except Exception:
+        return None, b""
+
+
+def probe_openai_models(base_url: str, config_data: Optional[Dict[str, Any]] = None) -> Optional[List[str]]:
+    """Return served model ids from ``/v1/models``, or ``None`` when the host is unreachable."""
+    status, body = _http_get(f"{base_url.rstrip('/')}/v1/models", config_data)
+    if status is None:
+        return None
+    if status >= 400:
+        return []
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        return [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+    except Exception:
+        return []
+
+
+def probe_http_health(base_url: str, timeout: float = 0.4) -> bool:
+    """True when ``/health`` answers, matching CosyVoice's cheap TTS probe."""
+    status, _body = _http_get(f"{base_url.rstrip('/')}/health", timeout=timeout)
+    return status is not None and 200 <= status < 500
+
+
+def _first_reachable_models(
+    urls: Sequence[str],
+    config_data: Optional[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    last_url = None
+    for url in urls:
+        last_url = url
+        ids = probe_openai_models(url, config_data)
+        if ids is not None:
+            return url, ids
+    return last_url, None
+
+
+def _resolve_sample_path(config_data: Optional[Dict[str, Any]]) -> Path:
+    raw = default_voice_sample_path(config_data)
+    path = Path(raw)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path
+
+
+def _silero_status(runtime: LiveRuntimeView) -> RequirementStatus:
+    backend = (runtime.silero_backend or "").strip()
+    if not backend:
+        try:
+            from .silero_vad import SileroVAD
+
+            backend = SileroVAD().backend
+        except Exception as exc:
+            return RequirementStatus("vad", "VAD", STATE_DOWN, f"Silero VAD failed to start: {exc}")
+    if backend == "silero-onnx":
+        return RequirementStatus("vad", "VAD", STATE_UP, "Silero ONNX")
+    if backend == "energy":
+        return RequirementStatus("vad", "VAD", STATE_FALLBACK, "Energy fallback (Silero ONNX unavailable)")
+    return RequirementStatus("vad", "VAD", STATE_DOWN, f"Unknown VAD backend: {backend}")
+
+
+def _mic_status(runtime: LiveRuntimeView) -> RequirementStatus:
+    recorder = "pw-record" if shutil.which("pw-record") else ("arecord" if shutil.which("arecord") else "")
+    if not recorder:
+        return RequirementStatus("mic", "Microphone", STATE_DOWN, "No pw-record or arecord on PATH")
+    if runtime.live_active and not runtime.voice_active:
+        return RequirementStatus("mic", "Microphone", STATE_DOWN, f"{recorder} present, but live listening is not running")
+    if runtime.voice_active:
+        return RequirementStatus("mic", "Microphone", STATE_UP, f"Listening with {recorder}")
+    return RequirementStatus("mic", "Microphone", STATE_IDLE, f"{recorder} available")
+
+
+def _playback_status() -> RequirementStatus:
+    player = ""
+    if shutil.which("pw-cat"):
+        player = "pw-cat"
+    elif shutil.which("aplay"):
+        player = "aplay"
+    wav_player = "pw-play" if shutil.which("pw-play") else ("aplay" if shutil.which("aplay") else "")
+    if player or wav_player:
+        detail = player or wav_player
+        if player and wav_player and wav_player != player:
+            detail = f"{player} / {wav_player}"
+        return RequirementStatus("playback", "Playback", STATE_UP, detail)
+    if shutil.which("spd-say"):
+        return RequirementStatus("playback", "Playback", STATE_FALLBACK, "spd-say only (no pw-cat / pw-play / aplay)")
+    return RequirementStatus("playback", "Playback", STATE_DOWN, "No pw-cat, pw-play, aplay, or spd-say")
+
+
+def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
+    backend = _voice_backend(config_data)
+    sherpa_dir = sherpa_model_dir(config_data)
+    if sherpa_dir and os.path.isdir(sherpa_dir):
+        try:
+            import sherpa_onnx  # type: ignore[import-not-found]  # noqa: F401
+
+            sherpa_ok = True
+        except Exception:
+            sherpa_ok = False
+        if sherpa_ok:
+            return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"sherpa-onnx · {sherpa_dir}")
+        sherpa_detail = f"sherpa-onnx missing for {sherpa_dir}"
+    else:
+        sherpa_detail = ""
+
+    if backend == "ollama":
+        return _ollama_status(config_data, key="stt", label="Speech-to-text")
+
+    urls = stt_base_urls(config_data)
+    voice = _voice_cfg(config_data)
+    override = str(voice.get("stt_model") or voice.get("vllm_stt_model") or voice.get("model") or "").strip()
+    if override in ("lfm3-audio:2b", "lfm3-omni:2b"):
+        override = ""
+    saw_server = False
+    last_url = urls[0] if urls else ""
+    for url in urls:
+        ids = probe_openai_models(url, config_data)
+        if ids is None:
+            continue
+        saw_server = True
+        last_url = url
+        if not ids:
+            continue
+        chosen = override if override and override in ids else pick_first_matching(ids, STT_ID_HINTS)
+        if chosen:
+            return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"{chosen} @ {url}")
+    if saw_server:
+        detail = f"Server at {last_url} has no STT model"
+    else:
+        probed = ", ".join(urls[:4]) if urls else "no STT URL configured"
+        detail = f"Unreachable ({probed})"
+    if sherpa_detail:
+        detail = f"{detail}; {sherpa_detail}"
+    if backend != "vllm":
+        ollama = _ollama_status(config_data, key="stt", label="Speech-to-text")
+        if ollama.state == STATE_UP:
+            return ollama
+        detail = f"{detail}; {ollama.detail}"
+    return RequirementStatus("stt", "Speech-to-text", STATE_DOWN, detail)
+
+
+def _tts_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
+    backend = _voice_backend(config_data)
+    if backend == "ollama":
+        return _ollama_status(config_data, key="tts", label="Voice TTS")
+
+    urls = tts_base_urls(config_data)
+    voice = _voice_cfg(config_data)
+    override = str(voice.get("tts_model") or DEFAULT_TTS_MODEL).strip()
+    saw_server = False
+    last_url = urls[0] if urls else ""
+    for url in urls:
+        ids = probe_openai_models(url, config_data)
+        if ids:
+            saw_server = True
+            last_url = url
+            chosen = override if override and override in ids else pick_first_matching(ids, TTS_ID_HINTS)
+            if chosen:
+                return RequirementStatus("tts", "Voice TTS", STATE_UP, f"{chosen} @ {url}")
+            continue
+        if ids is not None:
+            saw_server = True
+            last_url = url
+        if probe_http_health(url):
+            return RequirementStatus(
+                "tts",
+                "Voice TTS",
+                STATE_UP,
+                f"{override or DEFAULT_TTS_MODEL} @ {url} (/health)",
+            )
+    if saw_server:
+        detail = f"Server at {last_url} has no TTS model"
+    else:
+        probed = ", ".join(urls[:4]) if urls else "no TTS URL configured"
+        detail = f"Unreachable ({probed})"
+    if backend != "vllm":
+        ollama = _ollama_status(config_data, key="tts", label="Voice TTS")
+        if ollama.state == STATE_UP:
+            return RequirementStatus("tts", "Voice TTS", STATE_FALLBACK, f"Clone TTS down; {ollama.detail}")
+        detail = f"{detail}; {ollama.detail}"
+    return RequirementStatus("tts", "Voice TTS", STATE_DOWN, detail)
+
+
+def _clone_sample_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
+    path = _resolve_sample_path(config_data)
+    if path.is_file() and path.stat().st_size > 44:
+        return RequirementStatus("clone", "Clone sample", STATE_UP, str(path))
+    return RequirementStatus("clone", "Clone sample", STATE_DOWN, f"Missing or empty WAV at {path}")
+
+
+def _ollama_status(
+    config_data: Optional[Dict[str, Any]],
+    *,
+    key: str = "ollama",
+    label: str = "Ollama voice",
+) -> RequirementStatus:
+    urls = ollama_base_urls()
+    for url in urls:
+        status, body = _http_get(f"{url.rstrip('/')}/api/tags", config_data)
+        if status is None:
+            continue
+        if status >= 400:
+            return RequirementStatus(key, label, STATE_DOWN, f"Ollama at {url} returned HTTP {status}")
+        names: List[str] = []
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            names = [str(m.get("name") or m.get("model") or "") for m in (data.get("models") or [])]
+        except Exception:
+            names = []
+        wanted = str(_voice_cfg(config_data).get("model") or "lfm3-audio:2b")
+        if any(wanted in name or "lfm3-audio" in name or "lfm3-omni" in name for name in names if name):
+            return RequirementStatus(key, label, STATE_UP, f"{wanted} @ {url}")
+        if names:
+            return RequirementStatus(key, label, STATE_DOWN, f"Ollama at {url} has no {wanted}")
+        return RequirementStatus(key, label, STATE_UP, f"Ollama reachable @ {url}")
+    return RequirementStatus(key, label, STATE_DOWN, f"Ollama unreachable ({', '.join(urls)})")
+
+
+def _screen_status(config_data: Optional[Dict[str, Any]], runtime: LiveRuntimeView) -> RequirementStatus:
+    pipewire_ok, pipewire_detail = _pipewire_capture_ready()
+    fallback = _silent_capture_ready()
+    if runtime.live_active:
+        if runtime.screen_running:
+            return RequirementStatus("screen", "Screen stream", STATE_UP, "PipeWire ScreenCast running")
+        if fallback:
+            return RequirementStatus(
+                "screen",
+                "Screen stream",
+                STATE_FALLBACK,
+                f"PipeWire stream not running; silent capture available ({fallback})",
+            )
+        reason = pipewire_detail or "PipeWire ScreenCast is not running"
+        return RequirementStatus("screen", "Screen stream", STATE_DOWN, reason)
+    if pipewire_ok:
+        return RequirementStatus("screen", "Screen stream", STATE_IDLE, pipewire_detail)
+    if fallback:
+        return RequirementStatus("screen", "Screen stream", STATE_FALLBACK, f"PipeWire unavailable; {fallback} capture ready")
+    return RequirementStatus("screen", "Screen stream", STATE_DOWN, pipewire_detail or "No screen capture backend")
+
+
+def _pipewire_capture_ready() -> Tuple[bool, str]:
+    try:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        Gst.init(None)
+        if Gst.ElementFactory.find("pipewiresrc") is None:
+            return False, "GStreamer pipewiresrc plugin not installed"
+        return True, "GStreamer pipewiresrc available"
+    except Exception as exc:
+        return False, f"GStreamer/Gio unavailable: {exc}"
+
+
+def _silent_capture_ready() -> str:
+    try:
+        import mss  # type: ignore[import-not-found]  # noqa: F401
+
+        return "mss"
+    except Exception:
+        pass
+    for binary in ("grim", "ffmpeg", "scrot"):
+        if shutil.which(binary):
+            return binary
+    return ""
+
+
+def _vision_ring_status(runtime: LiveRuntimeView) -> RequirementStatus:
+    if runtime.ring_running:
+        return RequirementStatus("ring", "Vision ring", STATE_UP, "Diff-gated capture ring running")
+    if runtime.live_active:
+        return RequirementStatus("ring", "Vision ring", STATE_DOWN, "Live Mode is on, but the vision ring is not running")
+    return RequirementStatus("ring", "Vision ring", STATE_IDLE, "Starts with Live Mode")
+
+
+def _vlm_status(config_data: Optional[Dict[str, Any]], *, role: str) -> RequirementStatus:
+    urls = vlm_base_urls(config_data)
+    dc = _desktop_cfg(config_data)
+    if role == "verify":
+        key, label = "verifier", "Verifier"
+        override = str(dc.get("verifier_model") or DEFAULT_VERIFIER).strip()
+        hints = tuple(v.split("/")[-1].lower() for v in VLM_VERIFIERS) + ("smolvlm", "moondream")
+    else:
+        key, label = "vlm", "Vision model"
+        override = str(dc.get("vision_model") or DEFAULT_VLM_MODEL).strip()
+        if override in ("lfm3-vl:2b", "lfm3-omni:2b"):
+            override = DEFAULT_VLM_MODEL
+        hints = VLM_ID_HINTS
+    saw_server = False
+    last_url = urls[0] if urls else ""
+    fallback_hit = ""
+    for url in urls:
+        ids = probe_openai_models(url, config_data)
+        if ids is None:
+            continue
+        saw_server = True
+        last_url = url
+        if not ids:
+            continue
+        if override and override in ids:
+            return RequirementStatus(key, label, STATE_UP, f"{override} @ {url}")
+        hit = pick_first_matching(ids, hints)
+        if hit:
+            return RequirementStatus(key, label, STATE_UP, f"{hit} @ {url}")
+        if role == "verify":
+            continue
+        for mid in ids:
+            low = mid.lower()
+            if any(token in low for token in ("vl", "vision", "omni", "gemma")):
+                fallback_hit = f"{mid} @ {url}"
+                break
+        if not fallback_hit:
+            fallback_hit = f"{ids[0]} @ {url}"
+    if role != "verify" and fallback_hit:
+        return RequirementStatus(key, label, STATE_FALLBACK, f"No preferred VLM; serving {fallback_hit}")
+    if saw_server:
+        detail = f"No {label.lower()} on {last_url}"
+    else:
+        probed = ", ".join(urls[:4]) if urls else "no VLM URL configured"
+        detail = f"Unreachable ({probed})"
+    return RequirementStatus(key, label, STATE_DOWN, detail)
+
+
+def _desktop_input_status() -> RequirementStatus:
+    from .desktop_agent import detect_display_session
+
+    session = detect_display_session()
+    uinput_ok = os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+    if uinput_ok:
+        return RequirementStatus("input", "Desktop input", STATE_UP, f"/dev/uinput ({session})")
+    if session == "wayland":
+        for binary, note in (("ydotool", "ydotool"), ("wtype", "wtype"), ("xdotool", "xdotool (XWayland fallback)")):
+            if shutil.which(binary):
+                state = STATE_FALLBACK if binary == "xdotool" else STATE_UP
+                return RequirementStatus("input", "Desktop input", state, note)
+        return RequirementStatus(
+            "input",
+            "Desktop input",
+            STATE_DOWN,
+            "No /dev/uinput write access and no ydotool/wtype/xdotool",
+        )
+    if shutil.which("xdotool"):
+        return RequirementStatus("input", "Desktop input", STATE_UP, "xdotool (X11)")
+    if shutil.which("ydotool"):
+        return RequirementStatus("input", "Desktop input", STATE_UP, "ydotool")
+    return RequirementStatus("input", "Desktop input", STATE_DOWN, "No /dev/uinput write access and no xdotool/ydotool")
+
+
+def probe_live_requirements(
+    config_data: Optional[Dict[str, Any]] = None,
+    runtime: Optional[LiveRuntimeView] = None,
+) -> List[RequirementStatus]:
+    """Probe every service Live Mode actually depends on.
+
+    HTTP checks use the same URL helpers as STT, TTS, and VLM. Local checks
+    look for the recorder, playback, capture, and input backends the engines
+    already call. Unreachable servers are reported as down.
+    """
+    view = runtime or LiveRuntimeView()
+    rows = [
+        _mic_status(view),
+        _playback_status(),
+        _silero_status(view),
+        _stt_status(config_data),
+        _tts_status(config_data),
+        _clone_sample_status(config_data),
+        _screen_status(config_data, view),
+        _vision_ring_status(view),
+        _vlm_status(config_data, role="ground"),
+        _vlm_status(config_data, role="verify"),
+        _desktop_input_status(),
+    ]
+    if _voice_backend(config_data) == "ollama":
+        rows.insert(3, _ollama_status(config_data))
+    return rows
+
+
+def runtime_view_from_controller(live_mode: Any) -> LiveRuntimeView:
+    """Build a runtime view from the live controller, voice engine, and desktop agent."""
+    view = LiveRuntimeView()
+    if live_mode is None:
+        return view
+    view.live_active = bool(getattr(live_mode, "is_active", False))
+    voice = getattr(live_mode, "voice_engine", None)
+    desktop = getattr(live_mode, "desktop_agent", None)
+    upgrade = getattr(live_mode, "upgrade", None)
+    if voice is not None:
+        view.voice_active = bool(getattr(voice, "is_active", False))
+        silero = getattr(voice, "_silero", None)
+        if silero is not None:
+            view.silero_backend = str(getattr(silero, "backend", "") or "")
+    if desktop is not None:
+        stream = getattr(desktop, "screen_stream", None)
+        view.screen_running = bool(getattr(stream, "is_running", False))
+        view.controlling = bool(getattr(desktop, "is_active", False))
+        view.vision_active = bool(getattr(desktop, "is_live_vision_running", False) or view.screen_running)
+    if upgrade is not None:
+        ring = getattr(upgrade, "ring", None)
+        view.ring_running = bool(getattr(ring, "is_running", False))
+        vad = getattr(upgrade, "vad", None)
+        if vad is not None and not view.silero_backend:
+            view.silero_backend = str(getattr(vad, "backend", "") or "")
+    return view

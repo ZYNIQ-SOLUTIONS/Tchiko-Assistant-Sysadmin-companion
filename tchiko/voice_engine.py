@@ -1002,6 +1002,12 @@ class TchikoVoiceEngine:
         self._busy_agent = bool(busy)
 
     def _emit_state(self, state: str, detail: str = "") -> None:
+        try:
+            from .live_monitor import record_live_step
+
+            record_live_step("VOICE", detail or state)
+        except Exception:
+            pass
         if self.on_voice_state is not None:
             try:
                 self.on_voice_state(state, detail)
