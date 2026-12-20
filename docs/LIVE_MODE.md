@@ -33,10 +33,11 @@ The Chat page includes a **Live Mode** monitor under the conversation. It
 lists each requirement Live Mode actually uses — microphone recorder,
 playback, VAD, speech-to-text, TTS, clone sample, screen stream, vision
 ring, vision model, verifier, and desktop input — and marks a row **Down**
-when that check fails. The log under the chips is the real step stream
-from Live Mode (voice state, partial and final transcripts, screen stream,
-desktop narration, and Live Mode logger messages), updated as the steps
-happen.
+when that check fails. A row stays **Down** when the matching server,
+recorder, or configured input backend is not actually available. The log
+under the chips is the real step stream from Live Mode (voice state,
+partial and final transcripts, screen stream, desktop narration, and Live
+Mode logger messages), updated as the steps happen.
 
 ## Start the local servers
 

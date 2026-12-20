@@ -21,18 +21,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .config_manager import PROJECT_ROOT, ollama_base_urls, vllm_api_key
+from .config_manager import PROJECT_ROOT, local_backend_preference, ollama_base_urls, vllm_api_key
 from .live_models import (
     DEFAULT_TTS_MODEL,
     DEFAULT_VERIFIER,
     DEFAULT_VLM_MODEL,
+    LEGACY_VISION_MODELS,
     STT_ID_HINTS,
     TTS_ID_HINTS,
     VLM_ID_HINTS,
     VLM_VERIFIERS,
     pick_first_matching,
 )
-from .streaming_stt import sherpa_model_dir, stt_base_urls
+from .streaming_stt import sherpa_model_dir, single_model_id, stt_base_urls
 from .tts_runtime import default_voice_sample_path, tts_base_urls
 from .vlm_runtime import vlm_base_urls
 
@@ -40,6 +41,8 @@ _log = logging.getLogger("tchiko.live_monitor")
 
 MAX_LIVE_LOG_ROWS = 400
 PROBE_TIMEOUT_SEC = 0.7
+PROBE_MAX_BYTES = 512_000
+_SILERO_BACKEND_CACHE = ""
 
 LIVE_LOGGER_NAMES: Tuple[str, ...] = (
     "tchiko.live_mode",
@@ -105,6 +108,8 @@ class LiveRuntimeView:
     vision_active: bool = False
     controlling: bool = False
     silero_backend: str = ""
+    input_backend: str = ""
+    input_ready: bool = False
 
 
 class LiveModeLog:
@@ -223,6 +228,7 @@ def _desktop_cfg(config_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _voice_backend(config_data: Optional[Dict[str, Any]]) -> str:
+    """Match ``TchikoVoiceEngine._voice_backend`` / ``_legacy_ollama_voice``."""
     voice = _voice_cfg(config_data)
     backend = str(voice.get("backend") or "auto").strip().lower()
     model = str(voice.get("model") or "").strip()
@@ -230,7 +236,12 @@ def _voice_backend(config_data: Optional[Dict[str, Any]]) -> str:
         return "ollama"
     if backend == "vllm":
         return "vllm"
-    return backend or "auto"
+    pref = local_backend_preference(config_data)
+    if pref == "ollama":
+        return "ollama"
+    if pref == "vllm":
+        return "vllm"
+    return "auto"
 
 
 def _auth_headers(config_data: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -241,14 +252,35 @@ def _auth_headers(config_data: Optional[Dict[str, Any]]) -> Dict[str, str]:
     return headers
 
 
-def _http_get(url: str, config_data: Optional[Dict[str, Any]] = None, timeout: float = PROBE_TIMEOUT_SEC) -> Tuple[Optional[int], bytes]:
-    req = urllib.request.Request(url, headers=_auth_headers(config_data), method="GET")
+def _read_limited(resp: Any, limit: int = PROBE_MAX_BYTES) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        piece = resp.read(min(65536, limit - total + 1))
+        if not piece:
+            break
+        total += len(piece)
+        if total > limit:
+            raise OSError("probe response exceeded size limit")
+        chunks.append(piece)
+    return b"".join(chunks)
+
+
+def _http_get(
+    url: str,
+    config_data: Optional[Dict[str, Any]] = None,
+    timeout: float = PROBE_TIMEOUT_SEC,
+    *,
+    auth: bool = True,
+) -> Tuple[Optional[int], bytes]:
+    headers = _auth_headers(config_data) if auth else {}
+    req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+            return int(resp.status), _read_limited(resp)
     except urllib.error.HTTPError as exc:
         try:
-            body = exc.read()
+            body = _read_limited(exc)
         except Exception:
             body = b""
         return int(exc.code), body
@@ -271,9 +303,9 @@ def probe_openai_models(base_url: str, config_data: Optional[Dict[str, Any]] = N
 
 
 def probe_http_health(base_url: str, timeout: float = 0.4) -> bool:
-    """True when ``/health`` answers, matching CosyVoice's cheap TTS probe."""
+    """True when ``/health`` succeeds. ``urlopen`` raises on HTTP 4xx, so only 2xx counts."""
     status, _body = _http_get(f"{base_url.rstrip('/')}/health", timeout=timeout)
-    return status is not None and 200 <= status < 500
+    return status is not None and 200 <= status < 300
 
 
 def _first_reachable_models(
@@ -297,13 +329,21 @@ def _resolve_sample_path(config_data: Optional[Dict[str, Any]]) -> Path:
     return path
 
 
+def _cached_silero_backend() -> str:
+    global _SILERO_BACKEND_CACHE
+    if _SILERO_BACKEND_CACHE:
+        return _SILERO_BACKEND_CACHE
+    from .silero_vad import SileroVAD
+
+    _SILERO_BACKEND_CACHE = str(SileroVAD().backend or "")
+    return _SILERO_BACKEND_CACHE
+
+
 def _silero_status(runtime: LiveRuntimeView) -> RequirementStatus:
     backend = (runtime.silero_backend or "").strip()
     if not backend:
         try:
-            from .silero_vad import SileroVAD
-
-            backend = SileroVAD().backend
+            backend = _cached_silero_backend()
         except Exception as exc:
             return RequirementStatus("vad", "VAD", STATE_DOWN, f"Silero VAD failed to start: {exc}")
     if backend == "silero-onnx":
@@ -341,21 +381,34 @@ def _playback_status() -> RequirementStatus:
     return RequirementStatus("playback", "Playback", STATE_DOWN, "No pw-cat, pw-play, aplay, or spd-say")
 
 
+def _sherpa_dir_has_files(model_dir: str) -> bool:
+    root = Path(model_dir)
+    if not root.is_dir():
+        return False
+    try:
+        return any(child.is_file() and child.stat().st_size > 0 for child in root.rglob("*"))
+    except Exception:
+        return False
+
+
 def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
     backend = _voice_backend(config_data)
-    sherpa_dir = sherpa_model_dir(config_data)
-    if sherpa_dir and os.path.isdir(sherpa_dir):
-        try:
-            import sherpa_onnx  # type: ignore[import-not-found]  # noqa: F401
+    sherpa_detail = ""
+    if backend != "ollama":
+        sherpa_dir = sherpa_model_dir(config_data)
+        if sherpa_dir and os.path.isdir(sherpa_dir):
+            try:
+                import sherpa_onnx  # type: ignore[import-not-found]  # noqa: F401
 
-            sherpa_ok = True
-        except Exception:
-            sherpa_ok = False
-        if sherpa_ok:
-            return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"sherpa-onnx · {sherpa_dir}")
-        sherpa_detail = f"sherpa-onnx missing for {sherpa_dir}"
-    else:
-        sherpa_detail = ""
+                sherpa_ok = True
+            except Exception:
+                sherpa_ok = False
+            if sherpa_ok and _sherpa_dir_has_files(sherpa_dir):
+                return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"sherpa-onnx · {sherpa_dir}")
+            if sherpa_ok:
+                sherpa_detail = f"sherpa model directory is empty ({sherpa_dir})"
+            else:
+                sherpa_detail = f"sherpa-onnx missing for {sherpa_dir}"
 
     if backend == "ollama":
         return _ollama_status(config_data, key="stt", label="Speech-to-text")
@@ -365,6 +418,7 @@ def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
     override = str(voice.get("stt_model") or voice.get("vllm_stt_model") or voice.get("model") or "").strip()
     if override in ("lfm3-audio:2b", "lfm3-omni:2b"):
         override = ""
+    single = single_model_id(config_data)
     saw_server = False
     last_url = urls[0] if urls else ""
     for url in urls:
@@ -375,7 +429,10 @@ def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
         last_url = url
         if not ids:
             continue
-        chosen = override if override and override in ids else pick_first_matching(ids, STT_ID_HINTS)
+        if single and single in ids:
+            chosen = single
+        else:
+            chosen = override if override and override in ids else pick_first_matching(ids, STT_ID_HINTS)
         if chosen:
             return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"{chosen} @ {url}")
     if saw_server:
@@ -401,6 +458,7 @@ def _tts_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
     urls = tts_base_urls(config_data)
     voice = _voice_cfg(config_data)
     override = str(voice.get("tts_model") or DEFAULT_TTS_MODEL).strip()
+    single = single_model_id(config_data)
     saw_server = False
     last_url = urls[0] if urls else ""
     for url in urls:
@@ -408,7 +466,10 @@ def _tts_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
         if ids:
             saw_server = True
             last_url = url
-            chosen = override if override and override in ids else pick_first_matching(ids, TTS_ID_HINTS)
+            if single and single in ids:
+                chosen = single
+            else:
+                chosen = override if override and override in ids else pick_first_matching(ids, TTS_ID_HINTS)
             if chosen:
                 return RequirementStatus("tts", "Voice TTS", STATE_UP, f"{chosen} @ {url}")
             continue
@@ -450,7 +511,7 @@ def _ollama_status(
 ) -> RequirementStatus:
     urls = ollama_base_urls()
     for url in urls:
-        status, body = _http_get(f"{url.rstrip('/')}/api/tags", config_data)
+        status, body = _http_get(f"{url.rstrip('/')}/api/tags", config_data, auth=False)
         if status is None:
             continue
         if status >= 400:
@@ -466,7 +527,7 @@ def _ollama_status(
             return RequirementStatus(key, label, STATE_UP, f"{wanted} @ {url}")
         if names:
             return RequirementStatus(key, label, STATE_DOWN, f"Ollama at {url} has no {wanted}")
-        return RequirementStatus(key, label, STATE_UP, f"Ollama reachable @ {url}")
+        return RequirementStatus(key, label, STATE_DOWN, f"Ollama at {url} has no models")
     return RequirementStatus(key, label, STATE_DOWN, f"Ollama unreachable ({', '.join(urls)})")
 
 
@@ -481,7 +542,7 @@ def _screen_status(config_data: Optional[Dict[str, Any]], runtime: LiveRuntimeVi
                 "screen",
                 "Screen stream",
                 STATE_FALLBACK,
-                f"PipeWire stream not running; silent capture available ({fallback})",
+                f"PipeWire stream not running; Live Mode is using silent capture ({fallback})",
             )
         reason = pipewire_detail or "PipeWire ScreenCast is not running"
         return RequirementStatus("screen", "Screen stream", STATE_DOWN, reason)
@@ -531,6 +592,10 @@ def _vision_ring_status(runtime: LiveRuntimeView) -> RequirementStatus:
 def _vlm_status(config_data: Optional[Dict[str, Any]], *, role: str) -> RequirementStatus:
     urls = vlm_base_urls(config_data)
     dc = _desktop_cfg(config_data)
+    voice = _voice_cfg(config_data)
+    single = ""
+    if dc.get("use_single_model"):
+        single = str(dc.get("single_model") or voice.get("single_model") or "").strip()
     if role == "verify":
         key, label = "verifier", "Verifier"
         override = str(dc.get("verifier_model") or DEFAULT_VERIFIER).strip()
@@ -551,7 +616,11 @@ def _vlm_status(config_data: Optional[Dict[str, Any]], *, role: str) -> Requirem
         saw_server = True
         last_url = url
         if not ids:
+            if single:
+                return RequirementStatus(key, label, STATE_UP, f"{single} @ {url}")
             continue
+        if single and single in ids:
+            return RequirementStatus(key, label, STATE_UP, f"{single} @ {url}")
         if override and override in ids:
             return RequirementStatus(key, label, STATE_UP, f"{override} @ {url}")
         hit = pick_first_matching(ids, hints)
@@ -573,14 +642,101 @@ def _vlm_status(config_data: Optional[Dict[str, Any]], *, role: str) -> Requirem
     else:
         probed = ", ".join(urls[:4]) if urls else "no VLM URL configured"
         detail = f"Unreachable ({probed})"
+    if role != "verify":
+        ollama = _ollama_vision_status(config_data)
+        if ollama is not None:
+            return ollama
     return RequirementStatus(key, label, STATE_DOWN, detail)
 
 
-def _desktop_input_status() -> RequirementStatus:
+def _ollama_vision_status(config_data: Optional[Dict[str, Any]]) -> Optional[RequirementStatus]:
+    """Desktop vision falls back to an Ollama vision model after vLLM misses."""
+    cfg_model = str(_desktop_cfg(config_data).get("vision_model") or "").strip()
+    for url in ollama_base_urls():
+        status, body = _http_get(f"{url.rstrip('/')}/api/tags", auth=False)
+        if status is None or status >= 400:
+            continue
+        names: List[str] = []
+        vision_names: List[str] = []
+        try:
+            models = json.loads(body.decode("utf-8", errors="replace")).get("models") or []
+            for item in models:
+                name = str(item.get("name") or item.get("model") or "").strip()
+                if not name:
+                    continue
+                names.append(name)
+                caps = item.get("capabilities") or []
+                if "vision" in caps or name in LEGACY_VISION_MODELS:
+                    vision_names.append(name)
+        except Exception:
+            continue
+        pool = vision_names or names
+        if cfg_model and cfg_model in pool:
+            return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {cfg_model} @ {url}")
+        for pref_name in LEGACY_VISION_MODELS:
+            if pref_name in pool:
+                return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {pref_name} @ {url}")
+        if vision_names:
+            return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {vision_names[0]} @ {url}")
+    return None
+
+
+def _desktop_input_status(
+    config_data: Optional[Dict[str, Any]] = None,
+    runtime: Optional[LiveRuntimeView] = None,
+) -> RequirementStatus:
     from .desktop_agent import detect_display_session
 
+    view = runtime or LiveRuntimeView()
+    if view.input_ready and view.input_backend:
+        return RequirementStatus("input", "Desktop input", STATE_UP, view.input_backend)
+
+    dc = _desktop_cfg(config_data)
+    mode = str(dc.get("backend") or "auto").strip().lower() or "auto"
+    mcp_url = str(dc.get("mcp_server_url") or "").strip()
     session = detect_display_session()
     uinput_ok = os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+
+    if mode in ("mcp", "screenenv"):
+        target = mcp_url
+        if not target:
+            try:
+                from .desktop_mcp import DEFAULT_MCP_URL
+
+                target = DEFAULT_MCP_URL
+            except Exception:
+                target = ""
+        if target:
+            status, _body = _http_get(target, timeout=0.6, auth=False)
+            if status is not None and status < 500:
+                return RequirementStatus("input", "Desktop input", STATE_UP, f"{mode} ({target})")
+            return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} unreachable ({target})")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} URL is not configured")
+
+    if mode == "uinput":
+        if uinput_ok:
+            return RequirementStatus("input", "Desktop input", STATE_UP, f"/dev/uinput ({session})")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, "Cannot open /dev/uinput")
+    if mode == "ydotool":
+        if shutil.which("ydotool"):
+            return RequirementStatus("input", "Desktop input", STATE_UP, "ydotool")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, "ydotool is not installed")
+    if mode == "wtype":
+        if shutil.which("wtype"):
+            return RequirementStatus("input", "Desktop input", STATE_UP, "wtype")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, "wtype is not installed")
+    if mode == "xdotool":
+        if shutil.which("xdotool"):
+            return RequirementStatus("input", "Desktop input", STATE_UP, "xdotool")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, "xdotool is not installed")
+    if mode == "pyautogui":
+        try:
+            import pyautogui  # type: ignore[import-not-found]  # noqa: F401
+
+            return RequirementStatus("input", "Desktop input", STATE_UP, "pyautogui")
+        except Exception:
+            return RequirementStatus("input", "Desktop input", STATE_DOWN, "pyautogui is not installed")
+
     if uinput_ok:
         return RequirementStatus("input", "Desktop input", STATE_UP, f"/dev/uinput ({session})")
     if session == "wayland":
@@ -598,6 +754,12 @@ def _desktop_input_status() -> RequirementStatus:
         return RequirementStatus("input", "Desktop input", STATE_UP, "xdotool (X11)")
     if shutil.which("ydotool"):
         return RequirementStatus("input", "Desktop input", STATE_UP, "ydotool")
+    try:
+        import pyautogui  # type: ignore[import-not-found]  # noqa: F401
+
+        return RequirementStatus("input", "Desktop input", STATE_FALLBACK, "pyautogui")
+    except Exception:
+        pass
     return RequirementStatus("input", "Desktop input", STATE_DOWN, "No /dev/uinput write access and no xdotool/ydotool")
 
 
@@ -623,7 +785,7 @@ def probe_live_requirements(
         _vision_ring_status(view),
         _vlm_status(config_data, role="ground"),
         _vlm_status(config_data, role="verify"),
-        _desktop_input_status(),
+        _desktop_input_status(config_data, view),
     ]
     if _voice_backend(config_data) == "ollama":
         rows.insert(3, _ollama_status(config_data))
@@ -649,6 +811,11 @@ def runtime_view_from_controller(live_mode: Any) -> LiveRuntimeView:
         view.screen_running = bool(getattr(stream, "is_running", False))
         view.controlling = bool(getattr(desktop, "is_active", False))
         view.vision_active = bool(getattr(desktop, "is_live_vision_running", False) or view.screen_running)
+        controller = getattr(desktop, "_controller", None)
+        backend = str(getattr(controller, "backend", "") or "")
+        if backend and backend != "none":
+            view.input_backend = backend
+            view.input_ready = bool(getattr(desktop, "_controller_ready", False))
     if upgrade is not None:
         ring = getattr(upgrade, "ring", None)
         view.ring_running = bool(getattr(ring, "is_running", False))

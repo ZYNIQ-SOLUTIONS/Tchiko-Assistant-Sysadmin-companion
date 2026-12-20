@@ -148,6 +148,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self._side_margin = -1
         self._live_mode: Any = None
         self._live_probe_busy = False
+        self._live_probe_pending = False
         self._live_status_rows: List[RequirementStatus] = []
         self._live_log_seq = 0
         self._live_monitor_expanded = True
@@ -160,6 +161,8 @@ class TchikoAssistantWindow(Gtk.Window):
         self.connect("delete-event", self._on_delete_event)
         self.connect("key-press-event", self._on_window_key_press)
 
+        LIVE_LOG.attach_logging()
+        LIVE_LOG.subscribe(self._on_live_log_entry)
         self._build_body()
         self._build_headerbar()
 
@@ -169,11 +172,9 @@ class TchikoAssistantWindow(Gtk.Window):
         GLib.timeout_add(80, self._tick_avatars)
         GLib.timeout_add_seconds(3, self._refresh_telemetry)
         self._refresh_telemetry()
-        LIVE_LOG.attach_logging()
-        LIVE_LOG.subscribe(self._on_live_log_entry)
         self.connect("destroy", self._on_live_monitor_destroy)
+        self.connect("show", self._on_live_monitor_window_show)
         GLib.timeout_add_seconds(2, self._tick_live_monitor)
-        self._refresh_live_monitor()
 
     # ── Window chrome ────────────────────────────────────────────────────────
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
@@ -485,6 +486,7 @@ class TchikoAssistantWindow(Gtk.Window):
         card.pack_start(head, False, False, 0)
 
         self.live_monitor_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.live_monitor_body.set_no_show_all(True)
         self.live_status_box = Gtk.FlowBox()
         self.live_status_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.live_status_box.set_max_children_per_line(6)
@@ -519,8 +521,8 @@ class TchikoAssistantWindow(Gtk.Window):
         self.live_monitor_body.pack_start(self.live_log_scroll, True, True, 0)
         card.pack_start(self.live_monitor_body, False, False, 0)
         wrap.pack_start(card, False, False, 0)
-        for entry in LIVE_LOG.snapshot():
-            self._append_live_log_row(entry)
+        self._sync_live_monitor_visibility()
+        self._rebuild_live_log()
         return wrap
 
     def attach_live_mode(self, live_mode: Any) -> None:
@@ -548,15 +550,26 @@ class TchikoAssistantWindow(Gtk.Window):
                 texts.append(str(label))
         return texts
 
+    def _sync_live_monitor_visibility(self) -> None:
+        if not hasattr(self, "live_monitor_body"):
+            return
+        # no_show_all makes Gtk.Widget.show_all() a no-op, so lift it while applying state.
+        self.live_monitor_body.set_no_show_all(False)
+        if self._live_monitor_expanded:
+            self.live_monitor_body.show_all()
+            self.live_monitor_body.set_visible(True)
+        else:
+            self.live_monitor_body.hide()
+            self.live_monitor_body.set_visible(False)
+        self.live_monitor_body.set_no_show_all(True)
+        self.live_monitor_toggle.set_label("Hide" if self._live_monitor_expanded else "Show")
+
     def _toggle_live_monitor(self) -> None:
         self._live_monitor_expanded = not self._live_monitor_expanded
-        self.live_monitor_body.set_visible(self._live_monitor_expanded)
-        self.live_monitor_toggle.set_label("Hide" if self._live_monitor_expanded else "Show")
+        self._sync_live_monitor_visibility()
 
     def _on_live_mode_monitor_state(self, state: str, _detail: str) -> None:
         def _apply() -> bool:
-            if state not in ("off", "") and not self._live_monitor_expanded:
-                self._toggle_live_monitor()
             self._refresh_live_monitor()
             return False
 
@@ -573,15 +586,23 @@ class TchikoAssistantWindow(Gtk.Window):
             except Exception:
                 pass
 
+    def _on_live_monitor_window_show(self, *_args: Any) -> None:
+        self._sync_live_monitor_visibility()
+        self._refresh_live_monitor()
+
     def _tick_live_monitor(self) -> bool:
-        if self.get_visible() or self._live_mode is not None:
+        if self.get_visible():
             self._refresh_live_monitor()
         return True
 
     def _refresh_live_monitor(self) -> None:
+        if not self.get_visible() and hasattr(self, "live_status_box"):
+            return
         if self._live_probe_busy:
+            self._live_probe_pending = True
             return
         self._live_probe_busy = True
+        self._live_probe_pending = False
         config_data = dict(self.config.data)
         runtime = runtime_view_from_controller(self._live_mode)
 
@@ -625,16 +646,29 @@ class TchikoAssistantWindow(Gtk.Window):
         else:
             summary += " · required services reachable"
         self.live_monitor_summary.set_text(summary)
+        if self._live_probe_pending:
+            self._live_probe_pending = False
+            self._refresh_live_monitor()
         return False
 
     def _on_live_log_entry(self, entry: LiveLogEntry) -> None:
-        GLib.idle_add(self._append_live_log_row, entry)
+        GLib.idle_add(self._rebuild_live_log)
+
+    def _rebuild_live_log(self) -> bool:
+        if not hasattr(self, "live_log_list"):
+            return False
+        entries = LIVE_LOG.snapshot()
+        for child in list(self.live_log_list.get_children()):
+            self.live_log_list.remove(child)
+        for entry in entries:
+            self._append_live_log_row(entry)
+        if entries:
+            self._live_log_seq = entries[-1].seq
+        else:
+            self._live_log_seq = 0
+        return False
 
     def _append_live_log_row(self, entry: LiveLogEntry) -> bool:
-        if entry.seq and entry.seq <= self._live_log_seq:
-            return False
-        if entry.seq:
-            self._live_log_seq = entry.seq
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         row._live_text = f"{entry.kind}  {entry.text}"
         ts = Gtk.Label(xalign=0.0)
@@ -668,8 +702,7 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _clear_live_log(self) -> None:
         LIVE_LOG.clear()
-        for child in list(self.live_log_list.get_children()):
-            self.live_log_list.remove(child)
+        self._rebuild_live_log()
 
     # ── Chat history sidebar helpers ─────────────────────────────────────────
     def _refresh_sessions_sidebar(self) -> None:
@@ -1133,8 +1166,6 @@ class TchikoAssistantWindow(Gtk.Window):
         else:
             ctx.remove_class("voice-active")
             self.voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen + Desktop Control)")
-        if active and hasattr(self, "live_monitor_body") and not self._live_monitor_expanded:
-            self._toggle_live_monitor()
         if hasattr(self, "live_monitor_summary"):
             self._refresh_live_monitor()
 
@@ -1147,6 +1178,7 @@ class TchikoAssistantWindow(Gtk.Window):
     def submit_external_command(self, cmd: str) -> None:
         """Bring the chat forward and run a command."""
         self.show_all()
+        self._sync_live_monitor_visibility()
         self.present()
         self.stack.set_visible_child_name("chat")
         self._dispatch_prompt(cmd)

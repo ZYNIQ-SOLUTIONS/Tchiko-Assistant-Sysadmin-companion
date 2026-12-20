@@ -353,6 +353,7 @@ class TchikoApplication:
         else:
             self._center_window(self.assistant_win)
             self.assistant_win.show_all()
+            self.assistant_win._sync_live_monitor_visibility()
             self._center_window(self.assistant_win)
             self.assistant_win.present()
 
