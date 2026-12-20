@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.
+
 ## [2.1.0] - 2026-12-20
 
 Live Mode upgrade since v2.0.0. Spec latency figures remain unmeasured targets until a local machine run.
