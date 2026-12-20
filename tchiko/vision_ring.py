@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Deque, List, Optional, Tuple
+from typing import Any, Callable, Deque, List, Optional, Tuple
 
 _log = logging.getLogger("tchiko.vision_ring")
 
@@ -193,6 +193,30 @@ def rgb_to_jpeg(rgb: bytes, width: int, height: int, quality: int = 68) -> Optio
         return None
 
 
+def capturer_from_screen_stream(screen_stream: Any) -> Callable[[], Optional[Tuple[bytes, int, int]]]:
+    """Build a ring capturer that reuses the live PipeWire JPEG buffer (fallback: mss)."""
+
+    def _grab() -> Optional[Tuple[bytes, int, int]]:
+        jpeg = None
+        try:
+            jpeg = screen_stream.get_latest_jpeg(wait_sec=0.2, max_age_sec=2.5)
+        except Exception:
+            jpeg = None
+        if jpeg:
+            try:
+                import io
+
+                from PIL import Image  # type: ignore[import-not-found]
+
+                im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+                return downscale_rgb(im.tobytes(), im.width, im.height, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT)
+            except Exception:
+                pass
+        return capture_mss_rgb()
+
+    return _grab
+
+
 def capture_mss_rgb(max_width: int = DEFAULT_MAX_WIDTH, max_height: int = DEFAULT_MAX_HEIGHT) -> Optional[Tuple[bytes, int, int]]:
     """Grab the primary monitor via mss and return downscaled RGB bytes."""
     try:
@@ -243,6 +267,11 @@ class DiffGatedRingBuffer:
     def latest(self) -> Optional[FrameSlot]:
         with self._lock:
             return self._ring[-1] if self._ring else None
+
+    def set_capturer(self, capturer: Callable[[], Optional[Tuple[bytes, int, int]]]) -> None:
+        """Swap the capture backend (e.g. PipeWire stream instead of mss)."""
+        with self._lock:
+            self._capturer = capturer
 
     def snapshot(self) -> List[FrameSlot]:
         with self._lock:

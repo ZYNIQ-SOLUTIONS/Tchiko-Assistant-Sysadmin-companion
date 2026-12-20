@@ -520,7 +520,9 @@ class TchikoApplication:
             self.voice_engine.speak(narration, blocking=False)
 
     def _on_voice_config_sync(self, new_data: dict) -> None:
-        want = bool(new_data.get("live_mode", {}).get("enabled", False) or new_data.get("voice", {}).get("enabled", False))
+        from tchiko.live_config import want_live_runtime
+
+        want = want_live_runtime(new_data)
         if want and not self.live_mode.is_active:
             self.live_mode.start()
         elif not want and self.live_mode.is_active:

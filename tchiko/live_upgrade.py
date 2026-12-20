@@ -61,6 +61,14 @@ class LiveUpgradeRuntime:
         self._lock = threading.Lock()
         enable_pyautogui_failsafe()
 
+    def prefer_screen_stream(self, screen_stream: Any) -> None:
+        """Feed the diff-gated ring from PipeWire when Live ScreenCast is already running."""
+        if screen_stream is None or not bool(getattr(screen_stream, "is_running", False)):
+            return
+        from .vision_ring import capturer_from_screen_stream
+
+        self.ring.set_capturer(capturer_from_screen_stream(screen_stream))
+
     def start(self) -> None:
         with self._lock:
             if self._started:
