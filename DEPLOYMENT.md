@@ -2,7 +2,7 @@
 
 This file is the **operator quick reference** for LAN desktop + headless Tchiko RC. Full narrative (systemd, Cloudflare Tunnel, TLS) lives in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
-**Production go-live requires explicit owner approval** after UAT (`CLEARED_FOR_UAT` from the `/release` pipeline). Do not expose unsupervised RC to the public internet without review.
+Do not expose unsupervised Tchiko RC to the public internet without review. Live Mode GPU servers are documented in [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
 
 ## Prerequisites
 

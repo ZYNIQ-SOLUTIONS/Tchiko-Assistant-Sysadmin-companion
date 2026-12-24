@@ -1,7 +1,11 @@
-# Live Mode upgrade stack
+# Live Mode
 
-Live Mode no longer defaults to Ollama `lfm3-audio:2b`. The default path is the
-Skydive-style stack described in the upgrade specification:
+Live Mode is the hands-free path for voice, live screen capture, and desktop
+control. Enable it from Settings, the Chat microphone button, the companion
+dock, the right-click menu, or the system tray.
+
+The default path is the upgrade stack below. Ollama `lfm3-audio:2b` remains
+selectable as **Legacy Ollama** in Settings.
 
 1. **Voice** — vLLM `/v1/audio/transcriptions` or `/v1/realtime` with prefix
    caching; `ibm-granite/granite-speech-5.0-470m-turboctc` (English) or
@@ -29,31 +33,56 @@ Skydive-style stack described in the upgrade specification:
 
 ## Chat window monitor
 
-The Chat page includes a **Live Mode** monitor under the conversation. It
-lists each requirement Live Mode actually uses — microphone recorder,
-playback, VAD, speech-to-text, TTS, clone sample, screen stream, vision
-ring, vision model, verifier, and desktop input — and marks a row **Down**
-when that check fails. A row stays **Down** when the matching server,
-recorder, or configured input backend is not actually available. The log
-under the chips is the real step stream from Live Mode (voice state,
-partial and final transcripts, screen stream, desktop narration, and Live
-Mode logger messages), updated as the steps happen.
+The Chat page includes a **Live Mode** monitor under the conversation
+(`tchiko/live_monitor.py`). It lists each requirement Live Mode actually
+uses and marks a row **Up**, **Down**, **Idle**, or **Fallback**:
+
+- Microphone
+- Playback
+- VAD
+- Speech-to-text
+- Voice TTS
+- Clone sample
+- Screen stream
+- Vision ring
+- Vision model
+- Verifier
+- Desktop input
+
+When the voice backend is legacy Ollama, an Ollama row is inserted as well.
+A row stays **Down** when the matching server, recorder, or configured
+input backend is not actually available. The log under the chips is the
+real step stream from Live Mode (voice state, partial and final
+transcripts, screen stream, desktop narration, and Live Mode logger
+messages), updated as the steps happen.
 
 ## Start the local servers
 
-On a machine with an NVIDIA GPU and the model weights available:
+On a machine with an NVIDIA GPU, vLLM, and the model weights already
+available:
 
 ```bash
-./scripts/serve_live_stack.sh stt
-./scripts/serve_live_stack.sh tts
-./scripts/serve_live_stack.sh vlm
-./scripts/serve_live_stack.sh verify
+./scripts/serve_live_stack.sh stt      # granite-speech on :8002
+./scripts/serve_live_stack.sh tts      # CosyVoice3 on :8003
+./scripts/serve_live_stack.sh vlm      # LFM2.5-VL-3B on :8004
+./scripts/serve_live_stack.sh verify   # SmolVLM2 on :8005
 ```
+
+Default ports come from `tchiko/live_models.py`: STT `8002`, TTS `8003`,
+VLM `8004`, verifier `8005`. `./run_tchiko.sh` starts those four servers
+only when vLLM and an NVIDIA GPU are present and the matching Hugging Face
+weights are already cached. Neither the launcher nor these scripts
+download weights. Missing servers are reported and Tchiko still starts.
 
 Parakeet can also be served by Speaches (`voice.speaches_url` or
 `TCHIKO_SPEACHES_URL`) or a local sherpa-onnx directory
 (`voice.sherpa_model_dir` or `TCHIKO_SHERPA_MODEL_DIR`). Those paths never
 download weights.
+
+An optional MiniCPM-o path is available through
+`./scripts/serve_vllm_minicpm.sh` (`4.5` on port 8099, `4.5-duplex`, or
+`2.6` on port 8001). That script uses `vllm`, `vllm-omni`, and `python3`
+from `PATH` unless `VLLM_BIN`, `VLLM_OMNI_BIN`, or `VLLM_PY` is set.
 
 Place a clean 10–30 s WAV of the target voice at `config/voice_sample.wav`
 (or set `TCHIKO_VOICE_SAMPLE`). Use only a voice you own, or a recording whose
@@ -72,8 +101,6 @@ original voice intent. Stored and later-read intents, action text, and semantic
 memory go through secret redaction, including standalone JWTs. Screenshots are
 used for verification in memory and are not written into the telemetry table.
 The table has no automatic retention window.
-
-Ollama `lfm3-audio:2b` remains selectable as **Legacy Ollama** in Settings.
 
 ## Fast path for matched voice commands
 
@@ -103,7 +130,10 @@ local run, including cold and warm passes and whether early-start fired.
 
 ## Hardware
 
-See the upgrade specification for 8–12 GB / 24 GB / 32 GB+ VRAM tiers.
+The default stack expects an NVIDIA GPU with enough VRAM to serve the STT,
+TTS, VLM, and verifier models you actually start. This repository does not
+publish measured VRAM numbers.
+
 Non-GPU requirements: Ubuntu 22.04–25.10, `xdotool` (X11) or `ydotool` +
-`/dev/uinput` (Wayland), NVMe for model load and SQLite, and a headset mic
-with echo cancellation so speaker playback does not trip Silero barge-in.
+`/dev/uinput` (Wayland), storage for model load and SQLite, and a headset
+mic with echo cancellation so speaker playback does not trip Silero barge-in.

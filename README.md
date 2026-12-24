@@ -20,7 +20,7 @@
   [![License: MIT](https://img.shields.io/badge/License-MIT-ffffff?style=for-the-badge)](LICENSE)
   [![Open Source Helpers](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion/badges/users.svg)](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion)
 
-  **[Architecture Specification (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** • **[API Reference (`docs/API.md`)](docs/API.md)** • **[Deployment (`docs/DEPLOYMENT.md`)](docs/DEPLOYMENT.md)** • **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** • **[Security Policy (`SECURITY.md`)](SECURITY.md)**
+  **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** • **[Live Mode (`docs/LIVE_MODE.md`)](docs/LIVE_MODE.md)** • **[API Reference (`docs/API.md`)](docs/API.md)** • **[Deployment (`docs/DEPLOYMENT.md`)](docs/DEPLOYMENT.md)** • **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** • **[Security Policy (`SECURITY.md`)](SECURITY.md)**
 </div>
 
 ---
@@ -30,13 +30,14 @@
 1. [Executive Summary](#1-executive-summary)
 2. [System Architecture & Execution Pipeline](#2-system-architecture--execution-pipeline)
 3. [Tchiko RC — Encrypted Remote Control & Tchiko Sigil](#3-tchiko-rc--encrypted-remote-control--tchiko-sigil)
-4. [Repository Structure](#4-repository-structure)
-5. [Deep-Dive: Core Engineering Subsystems](#5-deep-dive-core-engineering-subsystems)
-6. [Desktop Interaction Matrix](#6-desktop-interaction-matrix)
-7. [Installation, Self-Test & Usage](#7-installation-self-test--usage)
-8. [Built-In Slash Commands & Natural-Language Sysadmin Playbook](#8-built-in-slash-commands--natural-language-sysadmin-playbook)
-9. [Security & Permission Governance (`ConfigManager`)](#9-security--permission-governance-configmanager)
-10. [Contributing, Governance & License](#10-contributing-governance--license)
+4. [Live Mode — Voice, Screen Vision & Desktop Control](#4-live-mode--voice-screen-vision--desktop-control)
+5. [Repository Structure](#5-repository-structure)
+6. [Deep-Dive: Core Engineering Subsystems](#6-deep-dive-core-engineering-subsystems)
+7. [Desktop Interaction Matrix](#7-desktop-interaction-matrix)
+8. [Installation, Self-Test & Usage](#8-installation-self-test--usage)
+9. [Built-In Slash Commands & Natural-Language Sysadmin Playbook](#9-built-in-slash-commands--natural-language-sysadmin-playbook)
+10. [Security & Permission Governance (`ConfigManager`)](#10-security--permission-governance-configmanager)
+11. [Contributing, Governance & License](#11-contributing-governance--license)
 
 ---
 
@@ -46,9 +47,9 @@
 
 1. **A 5-Tier Autonomous Agent Engine (`tchiko/agent_engine.py`)** capable of multi-step root-cause investigation, log & stack-trace analysis, X.509 certificate auditing, automated binary/source patching with `.bak` rollback safety, OpenSSH key lifecycle management, and real-time NDJSON IPC streaming with `agy`.
 2. **A Deterministic & ReAct Linux System Toolkit (`tchiko/system_tools.py`)** providing direct `/proc` telemetry, line-numbered file inspection (`view_file_lines`), minified-bundle-aware regex search (`grep_files`), atomic file patching (`patch_file_content`), and a 6-step **Autonomous Application Crash Doctor (`diagnose_and_heal_app`)**.
-3. **A 60 FPS Parametric Cairo Vector & Spring-Jelly Physics Renderer (`tchiko/svg_ghost_renderer.py`)** that renders Tchiko procedurally using closed cubic Bézier splines (32 fur puffs, 4 articulated multi-layered wings, 6 animated paws) with area-conserving Hooke's law squash-and-stretch dynamics (`squish_x`, `squish_y`), exported identically to both `GdkPixbuf` surfaces and standalone SVG assets.
+3. **A Parametric Cairo Vector & Spring-Jelly Physics Renderer (`tchiko/svg_ghost_renderer.py`)** that renders Tchiko procedurally using closed cubic Bézier splines with squash-and-stretch dynamics (`squish_x`, `squish_y`). The GTK overlay ticks about every 36 ms and draws fewer frames when idle. The same renderer exports standalone SVG assets.
 4. **Tchiko RC (`rc/`, `tchiko/remote/`)**: A pure HTML5/CSS/vanilla JS remote control web app that brings full Tchiko Desktop parity (including mobile voice dictation & spoken replies) to any browser or phone over an end-to-end encrypted channel (`ECDH P-256 + HKDF + HMAC + AES-256-GCM` with 6-digit visual Safety Code), paired in one step via the circular **Tchiko Sigil** pattern or one-step link, with custom/Let's Encrypt TLS support (`--rc-tls-cert`, `--rc-tls-key`).
-5. **Live Hands-Free Voice & Screen Vision (`tchiko/voice_engine.py`, `/screen`)**: Continuous local voice interaction on the upgrade stack — vLLM streaming STT (`granite-speech` / `parakeet`), Silero VAD barge-in, CosyVoice3 clone TTS, optional `"Hey Tchiko"` wake-word, warm start acknowledgements, and spoken completion summaries. Ollama `lfm3-audio:2b` is a legacy option only. Desktop grounding defaults to `LFM2.5-VL-3B`. See [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
+5. **Live Mode (`tchiko/live_mode.py`, `tchiko/voice_engine.py`)**: Hands-free voice, live screen capture, and desktop control on one toggle. Default servers are vLLM speech-to-text on port 8002, CosyVoice3 TTS on 8003, `LFM2.5-VL-3B` grounding on 8004, and SmolVLM2 verification on 8005. The Chat window shows a Live Mode monitor for those services. Ollama `lfm3-audio:2b` is a legacy option. See [section 4](#4-live-mode--voice-screen-vision--desktop-control) and [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
 6. **Hardened Security & Expanded Sysadmin Toolkit**: Regex denylist & catastrophic command guards, secret redaction across tool outputs & `.env`/`~/.ssh/config`, append-only audit log (`/audit-log`), optional `bwrap`/`firejail` sandboxing with `PR_SET_NO_NEW_PRIVS`, Kubernetes diagnostics (`/k8s`), log/journald management (`/logs`), unified `PackageManager` (`/pkg`), real-time `journalctl -f` watchdog with 1-click Auto-Diagnose & Fix, and `--validate-config`.
 
 ---
@@ -157,94 +158,85 @@ sequenceDiagram
 
 ---
 
-## 4. Repository Structure
+## 4. Live Mode — Voice, Screen Vision & Desktop Control
 
-```text
-Tchiko-Assistant-Sysadmin-companion/
-├── main.py                        # CLI entry point, X11/Wayland bootstrap, --remote mode & GTK lifecycle
-├── run_tchiko.sh                  # Zero-config launcher (provisions .venv with --system-site-packages)
-├── pyproject.toml                 # PEP 621 package metadata, console_scripts, ruff/mypy/pytest config
-├── Makefile                       # Developer workflow targets (run, test, doctor, export-svg, clean)
-├── antigravity.yaml               # Declarative Antigravity agent policy (auto-synced by ConfigManager)
-├── netlify.toml                   # Netlify deployment specification for the interactive web showcase
-├── requirements.txt               # Optional Python dependencies (google-antigravity SDK)
-├── Tchiko-Assistant.desktop       # Freedesktop.org XDG desktop launcher specification
-│
-├── tchiko/                        # Core Python Package
-│   ├── __init__.py                # Package version, metadata & public API exports
-│   ├── agent_engine.py            # 5-Tier Autonomous Agent Engine, agy NDJSON bridge & 8-step ReAct loop
-│   ├── system_tools.py            # Ubuntu Linux toolkit: /proc telemetry, file view/grep/patch & Crash Doctor
-│   ├── config_manager.py          # Thread-safe pub/sub config store & antigravity.yaml policy synchronizer
-│   ├── svg_ghost_renderer.py      # Parametric Cairo Bézier renderer, spring-jelly physics & SVG exporter
-│   ├── ghost_widget.py            # Frameless RGBA GTK3 overlay, middle-click quick pill & speech bubble
-│   ├── assistant_window.py        # Antigravity 2.0-styled Chat, System Studio & real-time Activity feed
-│   ├── settings_window.py         # RBAC permission control panel & visual physics customizer
-│   ├── ui_theme.py                # Unified graphite/crimson GTK3 design system, tokens & Markdown->Pango renderer
-│   ├── skills_loader.py           # Pluggable Markdown/YAML-frontmatter skills & runbooks loader
-│   ├── watchdog.py                # Proactive background anomaly detector (RAM/Disk/systemd)
-│   └── remote/                    # Tchiko RC Encrypted Remote Control Subsystem
-│       ├── __init__.py            # Protocol constants (PROTOCOL_VERSION = 1)
-│       ├── crypto.py              # ECDH P-256, HKDF-SHA256, AES-256-GCM SecureChannel (native + pure-Python fallback)
-│       ├── sigil.py               # Tchiko Sigil generator, GF(256) Reed-Solomon FEC, CRC-16 & SVG renderer
-│       ├── server.py              # Zero-dependency asyncio HTTPS + WebSocket RFC 6455 server & self-signed TLS
-│       ├── service.py             # RemoteControlService: 120s sigil sessions, single-connection manager & engine bridge
-│       └── pair_window.py         # GTK3 pairing window with live countdown, HiDPI Sigil, Safety Code & controls
-│
-├── rc/                            # Pure HTML/CSS/Vanilla JS Remote Web App
-│   ├── index.html                 # Single Page Application container
-│   ├── manifest.webmanifest       # PWA manifest
-│   ├── css/
-│   │   └── rc.css                 # Responsive stylesheet matching Tchiko Desktop design tokens
-│   ├── js/
-│   │   ├── app.js                 # SPA controller (Chat, System Studio, Activity, Settings, Security Modal)
-│   │   ├── boopface.js            # Animated SVG BoopFace mascot (all 4 coats & 9 moods)
-│   │   ├── channel.js             # WebCrypto SubtleChannel & TchikoChannel WebSocket client
-│   │   ├── markdown.js            # XSS-safe DOM markdown streaming renderer
-│   │   ├── scanner.js             # Camera scanner, drag-and-drop/paste image decoder & #pair= token consumer
-│   │   ├── sigil.js               # Circular Tchiko Sigil decoder (affine fit, rotation search, Berlekamp-Massey)
-│   │   └── ui.js                  # SVG icon registry, RingGauge, copy toast & status banners
-│   └── assets/
-│       └── tchiko-icon.svg        # App icon
-│
-├── skills/                        # Domain-specific sysadmin runbooks (auto-matched & /skills)
-│   ├── nginx-tls-audit.md         # Nginx reverse-proxy, TLS 1.3 & HSTS audit runbook
-│   ├── postgres-doctor.md         # PostgreSQL locks, connections & WAL health runbook
-│   ├── gpu-cuda-doctor.md         # NVIDIA/AMD GPU VRAM & Ollama/vLLM diagnostics
-│   └── git-recovery.md            # Detached HEAD, merge conflict & reflog recovery
-│
-├── config/
-│   ├── settings.json              # Persisted runtime settings, RBAC capabilities & window coordinates
-│   ├── rc_pair.json               # Paired client credentials (0600, single device, gitignored)
-│   └── agent_memory.json          # Auto-managed conversational memory, cwd, notes & agy_conversation_id
-│
-├── docs/
-│   └── ARCHITECTURE.md            # Deep engineering specification (physics math, IPC schema, security model)
-│
-├── tests/
-│   ├── test_engine_and_tools.py   # Unit & integration test suite (toolkit, agent, skills, watchdog)
-│   ├── test_remote_crypto.py      # Crypto unit tests (native vs pure-Python, curve validation, replay rejection)
-│   ├── test_remote_sigil.py       # Sigil encoding, SVG structure & Reed-Solomon error correction tests
-│   ├── test_remote_e2e.py         # Full-stack HTTPS/WSS + Node.js WebCrypto E2E integration test
-│   └── rc/
-│       ├── e2e_channel.test.mjs   # Real JS TchikoChannel <-> Python RemoteControlService E2E suite
-│       ├── render_sigils.py       # Sigil test image generator (warped, rotated, noisy, sheared)
-│       └── sigil_decode.test.mjs  # Visual decoder accuracy suite (14/14 warped cases)
-│
-├── assets/                        # Procedurally exported desktop SVGs & raster previews
-│   ├── tchiko-logo.svg            # Canonical idle pose vector exported directly by SvgGhostRenderer
-│   └── tchiko-*.svg               # Emotion study vectors (love, happy, roar, executing, sleepy, thinking)
-│
-└── landing/                       # Self-contained interactive HTML5 Canvas + SVG showcase for Netlify
-    ├── index.html                 # 1:1 JavaScript port of SvgGhostRenderer + interactive terminal demo
-    ├── _redirects                 # Netlify SPA routing rules
-    └── assets/                    # Mirrored vector assets for zero-dependency static hosting
+**Live Mode** is one toggle for hands-free voice, live screen capture, and desktop control. Turn it on from **Settings → Live Mode**, the chat microphone button, the companion hover dock, the right-click menu, or the system tray.
+
+### Chat window monitor
+
+The Chat page includes a **Live Mode** panel under the conversation (`tchiko/live_monitor.py`). It probes the requirements Live Mode actually uses and marks each row **Up**, **Down**, **Idle**, or **Fallback**:
+
+| Row | What the probe checks |
+| :--- | :--- |
+| Microphone | `pw-record` or `arecord`, and whether live listening is running |
+| Playback | `pw-cat`, `pw-play`, `aplay`, or `spd-say` |
+| VAD | Silero ONNX, or the energy fallback |
+| Speech-to-text | vLLM / Speaches / sherpa-onnx, or legacy Ollama |
+| Voice TTS | CosyVoice3 or another configured TTS server, or legacy Ollama |
+| Clone sample | `config/voice_sample.wav` or `TCHIKO_VOICE_SAMPLE` |
+| Screen stream | PipeWire ScreenCast, or a fallback capture backend |
+| Vision ring | Diff-gated `mss` capture ring |
+| Vision model | Grounding VLM on the configured URL |
+| Verifier | SmolVLM2 / moondream verifier |
+| Desktop input | `/dev/uinput`, `xdotool`, `ydotool`, `wtype`, pyautogui, or MCP |
+
+The log under those rows is the real Live Mode step stream: voice state, partial and final transcripts, screen stream, desktop narration, and Live Mode logger messages.
+
+### Run the local stack
+
+Live Mode servers need an NVIDIA GPU, vLLM, and model weights that are already on the machine. The launcher and the serve script do **not** download weights.
+
+```bash
+# Optional: start each default server yourself
+./scripts/serve_live_stack.sh stt      # granite-speech on :8002
+./scripts/serve_live_stack.sh tts      # CosyVoice3 on :8003
+./scripts/serve_live_stack.sh vlm      # LFM2.5-VL-3B on :8004
+./scripts/serve_live_stack.sh verify   # SmolVLM2 on :8005
 ```
+
+`./run_tchiko.sh` starts those four servers only when vLLM and an NVIDIA GPU are present **and** the matching Hugging Face weights are already cached. Missing servers are reported; Tchiko still starts.
+
+Place a clean 10–30 s WAV of a voice you own, or of a speaker who has consented to cloning, at `config/voice_sample.wav`. Optional Silero weights can live at `models/silero_vad.onnx`.
+
+Parakeet can also be served by Speaches (`voice.speaches_url` or `TCHIKO_SPEACHES_URL`) or a local sherpa-onnx directory (`voice.sherpa_model_dir` or `TCHIKO_SHERPA_MODEL_DIR`). An optional MiniCPM-o path is in [`scripts/serve_vllm_minicpm.sh`](scripts/serve_vllm_minicpm.sh). Full stack notes, consent, telemetry, and hardware are in [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
 
 ---
 
-## 5. Deep-Dive: Core Engineering Subsystems
+## 5. Repository Structure
 
-### 4.1. Antigravity CLI (`agy`) Real-Time NDJSON Stream Bridge
+```text
+Tchiko-Assistant-Sysadmin-companion/
+├── main.py                        # CLI entry: desktop UI, --self-test, --remote, tunnel flags
+├── run_tchiko.sh                  # Launcher: .venv, requirements.txt, cached Live Mode servers
+├── pyproject.toml                 # Package metadata and optional extras
+├── Makefile                       # run, test, remote, docker, lint, self-test
+├── requirements.txt               # Desktop / Live Mode Python packages installed by the launcher
+├── antigravity.yaml               # Antigravity agent policy synced by ConfigManager
+├── config/settings.json           # Runtime settings and RBAC defaults
+├── tchiko/                        # Application package, including Live Mode and Tchiko RC
+│   ├── agent_engine.py
+│   ├── live_mode.py
+│   ├── live_monitor.py
+│   ├── voice_engine.py
+│   └── remote/
+├── rc/                            # Tchiko RC web app
+├── experiences/                   # Starter Python experiences; more are learned at runtime
+├── skills/                        # Markdown sysadmin runbooks
+├── scripts/                       # serve_live_stack.sh, serve_vllm_minicpm.sh, e2e_verify.sh
+├── docs/                          # ARCHITECTURE, LIVE_MODE, API, DEPLOYMENT, TROUBLESHOOTING
+├── tests/                         # Unit, Live Mode, RC, and landing checks
+├── docker/, Dockerfile, compose.yaml
+├── assets/, landing/              # Desktop SVGs and the static marketing site
+└── tchiko-landing/                # Agent SDK project that maintains landing/
+```
+
+`config/agent_memory.json`, `config/rc_pair.json`, telemetry databases, and `config/voice_sample.wav` are local runtime files and are gitignored.
+
+---
+
+## 6. Deep-Dive: Core Engineering Subsystems
+
+### 6.1. Antigravity CLI (`agy`) Real-Time NDJSON Stream Bridge
 When `~/.local/bin/agy` (or `agy` in `PATH`) is available, [`TchikoAgentEngine._run_agy_cli_stream_json()`](tchiko/agent_engine.py) spawns a non-blocking subprocess:
 
 ```bash
@@ -256,7 +248,7 @@ It consumes the newline-delimited JSON (`NDJSON`) stream over `asyncio.subproces
 - **`{"event": "step_update", "step_update": {"step_type": "tool"}}`**: Transitions Tchiko's desktop avatar into the `"executing"` state (`Ten-Rings Overdrive`) and streams the active tool name and JSON arguments into both the **Activity log** and **Tchiko's floating desktop speech bubble**.
 - **`{"event": "step_update", "step_update": {"step_type": "agent_response"}}`**: Streams `text_delta` chunks directly into the GTK chat card and desktop bubble with sub-10ms latency.
 
-### 4.2. 8-Step Multi-Tool ReAct Loop & `<think>` Sanitizer (Offline / REST Mode)
+### 6.2. 8-Step Multi-Tool ReAct Loop & `<think>` Sanitizer (Offline / REST Mode)
 When running against **Local Ollama** (`gemma4:e4b`, `qwen2.5-coder:1.5b`, `llama3.2:latest`, `lfm2.5:8b`) or the **Gemini 2.5 Flash REST API**, [`TchikoAgentEngine._try_external_llm_with_tools()`](tchiko/agent_engine.py) executes up to **8 autonomous reasoning-and-action turns**:
 
 1. **Reasoning Isolation (`_strip_think_blocks`)**: Extracts `<think>...</think>` blocks (including truncated unclosed blocks) *before* tool parsing. Reasoning summaries are routed to `on_thought()`, preventing internal chain-of-thought examples (such as `<bash>COMMAND</bash>`) from ever leaking into command execution or chat output.
@@ -268,17 +260,17 @@ When running against **Local Ollama** (`gemma4:e4b`, `qwen2.5-coder:1.5b`, `llam
    - `<bash>...</bash>` → [`LinuxSystemToolkit.run_shell_command()`](tchiko/system_tools.py)
 3. **Closed-Loop Observation Feedback**: After each tool execution, `stdout`/`stderr`, exit codes, and file diffs are fed back into the rolling prompt until the root cause is resolved.
 
-### 4.3. Parametric Cairo Vector & Spring-Jelly Physics Engine
-Unlike sprite-based desktop pets that rely on static PNG frames, [`SvgGhostRenderer`](tchiko/svg_ghost_renderer.py) is a pure mathematical vector engine:
+### 6.3. Parametric Cairo Vector & Spring-Jelly Physics Engine
+Unlike sprite-based desktop pets that rely on static PNG frames, [`SvgGhostRenderer`](tchiko/svg_ghost_renderer.py) is a vector engine:
 - **Damped Harmonic Oscillator Squash & Stretch**:
   $$\ddot{s}_x = -k (s_x - \hat{s}_x) - c \dot{s}_x, \qquad s_y \approx \frac{1}{s_x}$$
   where $k = 18.0$ is the spring stiffness and $c = 0.72$ is the damping factor, preserving cross-sectional area during boops, drags, and hover petting.
-- **32-Puff Closed Cubic Bézier Silhouette**: Computes 32 radial anchor points modulated by polar harmonic waves ($\cos(6\theta)$, $\sin(3\theta)$) to form a seamless cloud-soft body with zero sharp vertices.
-- **Dual-Surface Pipeline**: The exact same `_draw_scene(ctx, width, height, theme_name, opacity)` method renders to `cairo.ImageSurface` (for 28 FPS GTK3 `GdkPixbuf` animation) and `cairo.SVGSurface` (for lossless `.svg` asset generation).
+- **32-Puff Closed Cubic Bézier Silhouette**: Computes 32 radial anchor points modulated by polar harmonic waves ($\cos(6\theta)$, $\sin(3\theta)$) to form a seamless body with zero sharp vertices.
+- **Dual-Surface Pipeline**: The same `_draw_scene(ctx, width, height, theme_name, opacity)` method renders to `cairo.ImageSurface` for the GTK overlay and to `cairo.SVGSurface` for `.svg` export. The overlay timer is 36 ms; idle drawing is slower than that tick.
 
 ---
 
-## 6. Desktop Interaction Matrix
+## 7. Desktop Interaction Matrix
 
 | Input / Gesture | Target Surface | System Behavior |
 | :--- | :--- | :--- |
@@ -293,50 +285,59 @@ Unlike sprite-based desktop pets that rely on static PNG frames, [`SvgGhostRende
 
 ---
 
-## 7. Installation, Self-Test & Usage
+## 8. Installation, Self-Test & Usage
 
-### 7.1. System Requirements (Ubuntu 22.04 / 24.04 / 25.10)
-Tchiko uses Ubuntu's native system `python3-gi` and `python3-cairo` bindings for zero-overhead GTK3 compositing:
+### 8.1. System Requirements (Ubuntu 22.04 / 24.04 / 25.10)
+Tchiko uses Ubuntu's native `python3-gi` and Cairo bindings. The launcher also installs the Python packages in [`requirements.txt`](requirements.txt).
 
 ```bash
 sudo apt update && sudo apt install -y \
-    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 xclip
+    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
+    gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 gstreamer1.0-pipewire \
+    xclip wl-clipboard
 ```
 
-### 7.2. Clone, Verify & Launch
+Optional desktop-input packages: `xdotool` and `scrot` on X11; `ydotool`, `wtype`, and `grim` on Wayland.
+
+### 8.2. Clone, Verify & Launch
 
 ```bash
-# 1. Clone the repository
 git clone git@github.com:ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion.git
 cd Tchiko-Assistant-Sysadmin-companion
 
-# 2. Run the automated verification suite (ConfigManager, LinuxSystemToolkit, AgentEngine, Cairo SVG pipeline)
 python3 main.py --self-test
-
-# 3. Run the unit & integration test suite (including Tchiko RC crypto, sigil & E2E channel tests)
 python3 -m unittest discover -s tests -v
 
-# 4. Launch the floating desktop companion
 ./run_tchiko.sh
 ```
 
-### 7.3. Command-Line Interface Flags
+On first run, `./run_tchiko.sh` creates `.venv` with `--system-site-packages`, installs `requirements.txt`, checks the desktop environment, and starts already-cached Live Mode servers when vLLM and an NVIDIA GPU are available. Use `./run_tchiko.sh --check` to set up the environment without launching the UI.
+
+### 8.3. Command-Line Interface Flags
 
 ```bash
 python3 main.py --help
-# Options:
-#   --self-test      Run automated self-tests, verify Linux toolkit, and export canonical SVGs without opening GUI
-#   --open-chat      Open the full Tchiko Chat & System Studio window alongside the floating companion on startup
-#   --open-settings  Open the Tchiko Settings & RBAC Permissions window on startup
-#   --open-remote    Open the Tchiko RC pairing window on startup
-#   --remote         Run Tchiko RC in headless server mode without launching the GTK desktop UI
-#   --rc-port PORT   TCP port for the Tchiko RC HTTPS/WSS server (default: 8765)
-#   --rc-no-tls      Disable TLS in headless --remote mode (only for localhost / reverse-proxy setups)
-#   --rc-public-url URL  Base URL printed in pairing links (env: TCHIKO_RC_PUBLIC_URL; NAT / Docker / reverse proxy)
-#   --sigil-out PATH Optional path to write the Tchiko Sigil SVG in --remote mode
+#   --self-test              Self-test and SVG export, no GUI
+#   --smoke-desktop          Boot the GTK UI briefly and exit (CI / Xvfb)
+#   --open-chat              Open the Chat window on startup
+#   --open-settings          Open Settings on startup
+#   --open-remote            Open the Tchiko RC pairing window on startup
+#   --remote                 Headless Tchiko RC server
+#   --rc-port PORT           Tchiko RC listen port (default: 8765)
+#   --rc-no-tls              Plain HTTP/WS in --remote mode (localhost or TLS proxy only)
+#   --rc-public-url URL      Pairing-link base URL (env: TCHIKO_RC_PUBLIC_URL)
+#   --rc-tls-cert PATH       Custom TLS certificate (env: TCHIKO_RC_TLS_CERT)
+#   --rc-tls-key PATH        Custom TLS key (env: TCHIKO_RC_TLS_KEY)
+#   --rc-tunnel              Expose Tchiko RC through Cloudflare Tunnel
+#   --rc-tunnel-token TOKEN  Named Cloudflare tunnel token
+#   --rc-tunnel-install      Install cloudflared into ~/.local/bin and exit
+#   --sigil-out PATH         Write the Tchiko Sigil SVG in --remote mode
+#   --validate-config        Validate config/settings.json and exit
 ```
 
-### 7.4. Container Image (Headless Tchiko RC)
+`./run_tchiko.sh --mcp` starts the Direct Host Desktop MCP server.
+
+### 8.4. Container Image (Headless Tchiko RC)
 
 Every release publishes a multi-arch (`linux/amd64`, `linux/arm64`) image of the **headless Tchiko RC server** to GHCR, with an SBOM and build-provenance attestation. The image runs `main.py --remote` with no GTK, as non-root user `tchiko` (UID `10001`) under `tini`. You pair a phone or laptop browser with it over the end-to-end encrypted Tchiko RC channel.
 
@@ -383,7 +384,7 @@ Things to know:
 
 ---
 
-## 8. Built-In Slash Commands & Natural-Language Sysadmin Playbook
+## 9. Built-In Slash Commands & Natural-Language Sysadmin Playbook
 
 | Command / Natural Prompt | Execution Tier | Action Performed |
 | :--- | :--- | :--- |
@@ -403,7 +404,7 @@ Things to know:
 
 ---
 
-## 9. Security & Permission Governance (`ConfigManager`)
+## 10. Security & Permission Governance (`ConfigManager`)
 
 All host interactions in [`LinuxSystemToolkit`](tchiko/system_tools.py) are gated by [`ConfigManager`](tchiko/config_manager.py), which maintains bi-directional synchronization between [`config/settings.json`](config/settings.json) and [`antigravity.yaml`](antigravity.yaml):
 
@@ -414,7 +415,7 @@ All host interactions in [`LinuxSystemToolkit`](tchiko/system_tools.py) are gate
 
 ---
 
-## 10. Contributing, Governance & License
+## 11. Contributing, Governance & License
 
 Contributions are warmly welcomed! Please review our community & engineering guides before opening a Pull Request:
 

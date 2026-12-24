@@ -22,6 +22,10 @@
 - `ensure_tls_cert(cert_dir, extra_ips=None, custom_cert=None, custom_key=None)` & `provision_acme_cert(domain, email)` — Custom/Let's Encrypt and self-signed TLS management.
 - `RemoteControlService.revoke_pairing_session()` & `compute_device_fingerprint(device_name, peer_pubkey_hex)` — Session revocation, device fingerprinting, and per-IP pairing rate limiting.
 
+## `tchiko.live_monitor`
+- `probe_live_requirements(config_data=None, runtime=None)` — Returns the Live Mode requirement rows shown in the Chat monitor.
+- `record_live_step(kind, text)` — Appends one Live Mode step to the process-wide log.
+
 ## Supervised RBAC & approvals (release v2.0.x)
 
 When `permissions.tool_execution_policy` is `request-review` (default in tracked `config/settings.json`):

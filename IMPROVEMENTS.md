@@ -1,4 +1,6 @@
-# Tchiko Assistant — Advanced Architecture & Feature Improvements Roadmap
+# Tchiko Assistant — Historical Improvements Roadmap
+
+This file is a historical roadmap from before several of these items shipped. Current behavior is documented in [`README.md`](README.md), [`CHANGELOG.md`](CHANGELOG.md), and [`docs/`](docs/). Do not treat the "Current Limitation" sections below as the state of `main`.
 
 This document outlines the next-generation architectural and functional improvements for **Tchiko Assistant** (`Tchiko-Assistant-Sysadmin-companion`), grounded directly in the current codebase (`tchiko/`).
 

@@ -4,13 +4,23 @@
 #   ./scripts/serve_vllm_minicpm.sh 4.5          # MiniCPM-o-4_5 turn-based STT+TTS on :8099
 #   ./scripts/serve_vllm_minicpm.sh 4.5-duplex   # MiniCPM-o-4_5 full-duplex WebSocket on :8099
 #   ./scripts/serve_vllm_minicpm.sh 2.6          # MiniCPM-o-2_6 STT+Vision on :8001
+#
+# Override binaries with VLLM_PY, VLLM_BIN, or VLLM_OMNI_BIN. Defaults resolve from PATH.
 
 set -euo pipefail
 
 MODE="${1:-4.5}"
-VLLM_PY="/home/level-78/.local/share/uv/tools/vllm/bin/python"
-VLLM_BIN="/home/level-78/.local/bin/vllm"
-VLLM_OMNI_BIN="/home/level-78/.local/share/uv/tools/vllm/bin/vllm-omni"
+VLLM_PY="${VLLM_PY:-python3}"
+VLLM_BIN="${VLLM_BIN:-vllm}"
+VLLM_OMNI_BIN="${VLLM_OMNI_BIN:-vllm-omni}"
+
+need_bin() {
+  local bin="$1"
+  if ! command -v "$bin" >/dev/null 2>&1 && [[ ! -x "$bin" ]]; then
+    echo "$bin is not installed or not on PATH." >&2
+    exit 1
+  fi
+}
 
 case "$MODE" in
   4.5|4_5|omni)
@@ -21,11 +31,11 @@ case "$MODE" in
       ARGS+=(--deploy-config "$CFG_PATH")
     fi
     echo "[Tchiko] Launching openbmb/MiniCPM-o-4_5 via vLLM-Omni on http://127.0.0.1:${PORT} ..."
-    if [[ -x "$VLLM_OMNI_BIN" ]]; then
+    if command -v "$VLLM_OMNI_BIN" >/dev/null 2>&1 || [[ -x "$VLLM_OMNI_BIN" ]]; then
       exec "$VLLM_OMNI_BIN" "${ARGS[@]}"
-    else
-      exec "$VLLM_BIN" "${ARGS[@]}"
     fi
+    need_bin "$VLLM_BIN"
+    exec "$VLLM_BIN" "${ARGS[@]}"
     ;;
 
   4.5-duplex|duplex)
@@ -36,15 +46,16 @@ case "$MODE" in
       ARGS+=(--deploy-config "$CFG_PATH")
     fi
     echo "[Tchiko] Launching openbmb/MiniCPM-o-4_5 Full-Duplex via vLLM-Omni on http://127.0.0.1:${PORT} ..."
-    if [[ -x "$VLLM_OMNI_BIN" ]]; then
+    if command -v "$VLLM_OMNI_BIN" >/dev/null 2>&1 || [[ -x "$VLLM_OMNI_BIN" ]]; then
       exec "$VLLM_OMNI_BIN" "${ARGS[@]}"
-    else
-      exec "$VLLM_BIN" "${ARGS[@]}"
     fi
+    need_bin "$VLLM_BIN"
+    exec "$VLLM_BIN" "${ARGS[@]}"
     ;;
 
   2.6|2_6)
     PORT="${VLLM_PORT:-8001}"
+    need_bin "$VLLM_BIN"
     echo "[Tchiko] Launching openbmb/MiniCPM-o-2_6 via vLLM on http://127.0.0.1:${PORT} ..."
     exec "$VLLM_BIN" serve "openbmb/MiniCPM-o-2_6" \
       --trust-remote-code \

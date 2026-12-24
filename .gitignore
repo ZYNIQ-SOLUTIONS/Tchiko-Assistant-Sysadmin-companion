@@ -48,6 +48,11 @@ logs/
 brag-output*/
 .concord/
 .opencode/
+.completed-release-mem0/
+.staible-version-mem0/
+tchiko-landing/node_modules/
+tchiko-landing/.agent-serve/
+tchiko-landing/memory/
 
 # Editors & OS
 .vscode/

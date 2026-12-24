@@ -1,5 +1,8 @@
 # Tchiko Assistant — Deployment & Operations Guide
 
+## Live Mode servers
+Desktop Live Mode is separate from the headless Tchiko RC container. On a GPU host, start the cached local servers as described in [`docs/LIVE_MODE.md`](LIVE_MODE.md), or let `./run_tchiko.sh` start them when vLLM, an NVIDIA GPU, and cached weights are already present.
+
 ## Desktop Auto-Start (systemd user service)
 Install the desktop entry and enable the user service:
 ```bash

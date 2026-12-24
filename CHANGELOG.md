@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Chat Live Mode monitor (`tchiko/live_monitor.py`, `tchiko/assistant_window.py`)**: The Chat window shows whether Live Mode services are actually up and streams the real Live Mode step log.
+
+### Changed
+- **Published experience catalog**: The repository now ships the three starter experiences only. Locally learned tools stay on the machine that created them.
+- **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack.
+
 ### Fixed
 - **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.
 
