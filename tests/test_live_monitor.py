@@ -16,14 +16,17 @@ from typing import Any, List, Optional
 from unittest import mock
 
 from tchiko.config_manager import ConfigManager
+from tchiko import live_monitor
 from tchiko.live_monitor import (
     LIVE_LOG,
     LiveModeLog,
     LiveRuntimeView,
     RequirementStatus,
     probe_live_requirements,
+    probe_mcp_ready,
     record_live_step,
     status_display_text,
+    _read_mcp_body,
 )
 
 
@@ -107,6 +110,60 @@ def _row(rows: List[RequirementStatus], key: str) -> RequirementStatus:
         if row.key == key:
             return row
     raise AssertionError(f"missing requirement {key}: {[r.key for r in rows]}")
+
+
+class _ReadyMcpHandler(BaseHTTPRequestHandler):
+    initialize_ok = True
+    tools_ok = True
+    deletes = 0
+
+    def log_message(self, _fmt: str, *_args: Any) -> None:
+        return
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        type(self).deletes += 1
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        method = body.get("method")
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.end_headers()
+            return
+        if method == "initialize":
+            if not type(self).initialize_ok:
+                self.send_response(401)
+                self.end_headers()
+                return
+            raw = json.dumps(
+                {"jsonrpc": "2.0", "id": body.get("id"), "result": {"protocolVersion": "2025-03-26"}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", "sess-probe")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if method == "tools/list":
+            if not type(self).tools_ok:
+                self.send_response(500)
+                self.end_headers()
+                return
+            raw = json.dumps(
+                {"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": [{"name": "screenshot"}]}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.end_headers()
 
 
 class TestLiveModeLog(unittest.TestCase):
@@ -365,6 +422,294 @@ class TestLiveRequirementProbe(unittest.TestCase):
                 os.environ["OLLAMA_HOST"] = previous
             ollama.close()
 
+    def test_ollama_vision_fallback_uses_only_the_first_url(self) -> None:
+        first = _MockServer([], ollama_models=[])
+        second = _MockServer(
+            [],
+            ollama_models=[{"name": "lfm3-vl:2b", "capabilities": ["vision"]}],
+        )
+        try:
+            with mock.patch("tchiko.live_monitor.ollama_base_urls", return_value=[first.url, second.url]):
+                rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "vlm").state, "down")
+            self.assertNotIn("lfm3-vl:2b", _row(rows, "vlm").detail)
+        finally:
+            first.close()
+            second.close()
+
+    def test_sherpa_dummy_files_do_not_hide_stt_outage(self) -> None:
+        model_dir = Path(self._tmp.name) / "sherpa-dummy"
+        model_dir.mkdir()
+        (model_dir / "notes.txt").write_text("not a model", encoding="utf-8")
+        fake = types.ModuleType("sherpa_onnx")
+        previous_mod = sys.modules.get("sherpa_onnx")
+        sys.modules["sherpa_onnx"] = fake
+        try:
+            self.cfg.data["voice"]["sherpa_model_dir"] = str(model_dir)
+            rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "stt").state, "down")
+            self.assertIn("no ONNX weights", _row(rows, "stt").detail)
+        finally:
+            if previous_mod is None:
+                sys.modules.pop("sherpa_onnx", None)
+            else:
+                sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_sherpa_onnx_weights_count_as_stt_ready(self) -> None:
+        model_dir = Path(self._tmp.name) / "sherpa-onnx"
+        model_dir.mkdir()
+        (model_dir / "encoder.onnx").write_bytes(b"onnx")
+        fake = types.ModuleType("sherpa_onnx")
+
+        class _Recognizer:
+            @classmethod
+            def from_transducer(cls, _model_dir: str) -> "_Recognizer":
+                return cls()
+
+            def decode_wav_bytes(self, _wav_bytes: bytes) -> str:
+                return "ok"
+
+        fake.OfflineRecognizer = _Recognizer
+        previous_mod = sys.modules.get("sherpa_onnx")
+        sys.modules["sherpa_onnx"] = fake
+        try:
+            self.cfg.data["voice"]["sherpa_model_dir"] = str(model_dir)
+            rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "stt").state, "up")
+            self.assertIn("sherpa-onnx", _row(rows, "stt").detail)
+        finally:
+            if previous_mod is None:
+                sys.modules.pop("sherpa_onnx", None)
+            else:
+                sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_unloadable_sherpa_onnx_does_not_hide_stt_outage(self) -> None:
+        model_dir = Path(self._tmp.name) / "sherpa-broken"
+        model_dir.mkdir()
+        (model_dir / "encoder.onnx").write_bytes(b"onnx")
+        fake = types.ModuleType("sherpa_onnx")
+
+        class _Recognizer:
+            @classmethod
+            def from_transducer(cls, _model_dir: str) -> "_Recognizer":
+                raise RuntimeError("invalid model")
+
+        fake.OfflineRecognizer = _Recognizer
+        previous_mod = sys.modules.get("sherpa_onnx")
+        sys.modules["sherpa_onnx"] = fake
+        try:
+            self.cfg.data["voice"]["sherpa_model_dir"] = str(model_dir)
+            rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "stt").state, "down")
+            self.assertIn("could not load", _row(rows, "stt").detail)
+        finally:
+            if previous_mod is None:
+                sys.modules.pop("sherpa_onnx", None)
+            else:
+                sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_sherpa_without_decode_does_not_hide_stt_outage(self) -> None:
+        model_dir = Path(self._tmp.name) / "sherpa-nodecode"
+        model_dir.mkdir()
+        (model_dir / "encoder.onnx").write_bytes(b"onnx")
+        fake = types.ModuleType("sherpa_onnx")
+
+        class _Recognizer:
+            @classmethod
+            def from_transducer(cls, _model_dir: str) -> "_Recognizer":
+                return cls()
+
+        fake.OfflineRecognizer = _Recognizer
+        previous_mod = sys.modules.get("sherpa_onnx")
+        sys.modules["sherpa_onnx"] = fake
+        try:
+            self.cfg.data["voice"]["sherpa_model_dir"] = str(model_dir)
+            rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "stt").state, "down")
+            self.assertIn("could not load", _row(rows, "stt").detail)
+        finally:
+            if previous_mod is None:
+                sys.modules.pop("sherpa_onnx", None)
+            else:
+                sys.modules["sherpa_onnx"] = previous_mod
+
+    def test_mcp_reader_returns_complete_payload_from_open_stream(self) -> None:
+        payload = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+
+        class _OpenStream:
+            def __init__(self) -> None:
+                self._sent = False
+
+            def read(self, _n: int) -> bytes:
+                raise AssertionError("read() waits for a full buffer or EOF")
+
+            def read1(self, _n: int) -> bytes:
+                if self._sent:
+                    return b""
+                self._sent = True
+                return payload
+
+        self.assertEqual(_read_mcp_body(_OpenStream(), "text/event-stream"), payload)
+
+    def test_mcp_input_requires_initialize_success(self) -> None:
+        ok_handler = type("OkMcp", (_ReadyMcpHandler,), {"initialize_ok": True, "tools_ok": True, "deletes": 0})
+        bad_handler = type("BadMcp", (_ReadyMcpHandler,), {"initialize_ok": False, "tools_ok": True, "deletes": 0})
+        tools_handler = type("NoToolsMcp", (_ReadyMcpHandler,), {"initialize_ok": True, "tools_ok": False, "deletes": 0})
+        ok_httpd = ThreadingHTTPServer(("127.0.0.1", 0), ok_handler)
+        bad_httpd = ThreadingHTTPServer(("127.0.0.1", 0), bad_handler)
+        tools_httpd = ThreadingHTTPServer(("127.0.0.1", 0), tools_handler)
+        threading.Thread(target=ok_httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=bad_httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=tools_httpd.serve_forever, daemon=True).start()
+        ok_url = f"http://127.0.0.1:{ok_httpd.server_address[1]}/mcp"
+        bad_url = f"http://127.0.0.1:{bad_httpd.server_address[1]}/mcp"
+        tools_url = f"http://127.0.0.1:{tools_httpd.server_address[1]}/mcp"
+        try:
+            self.assertTrue(probe_mcp_ready(ok_url))
+            self.assertFalse(probe_mcp_ready(bad_url))
+            self.assertFalse(probe_mcp_ready(tools_url))
+            self.assertGreaterEqual(ok_handler.deletes, 1)
+            self.cfg.data["desktop_control"]["backend"] = "mcp"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = bad_url
+            down_rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(down_rows, "input").state, "down")
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ok_url
+            up_rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(up_rows, "input").state, "up")
+        finally:
+            ok_httpd.shutdown()
+            bad_httpd.shutdown()
+            tools_httpd.shutdown()
+            ok_httpd.server_close()
+            bad_httpd.server_close()
+            tools_httpd.server_close()
+
+    def test_screenenv_without_url_does_not_treat_http_errors_as_up(self) -> None:
+        class _GetOnlyHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(404)
+                self.end_headers()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _GetOnlyHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_can_start", return_value=False
+            ), mock.patch("tchiko.live_monitor._screenenv_installed", return_value=False):
+                rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "input").state, "down")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_screenenv_without_url_does_not_trust_default_mcp_when_package_installed(self) -> None:
+        handler = type("ScreenenvReadyMcp", (_ReadyMcpHandler,), {"deletes": 0})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_can_start", return_value=True
+            ):
+                idle_rows = probe_live_requirements(self.cfg.data, LiveRuntimeView(live_active=False))
+                live_rows = probe_live_requirements(
+                    self.cfg.data,
+                    LiveRuntimeView(live_active=True, input_ready=False),
+                )
+            self.assertEqual(_row(idle_rows, "input").state, "idle")
+            self.assertIn("unverified", _row(idle_rows, "input").detail)
+            self.assertEqual(_row(live_rows, "input").state, "down")
+            self.assertNotIn(url, _row(idle_rows, "input").detail)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_screenenv_falls_back_to_default_mcp_when_package_missing(self) -> None:
+        handler = type("ScreenenvFallbackMcp", (_ReadyMcpHandler,), {"deletes": 0})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_can_start", return_value=False
+            ), mock.patch("tchiko.live_monitor._screenenv_installed", return_value=False):
+                rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "input").state, "fallback")
+            self.assertIn(url, _row(rows, "input").detail)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_screenenv_falls_back_when_docker_is_missing(self) -> None:
+        handler = type("ScreenenvDockerMcp", (_ReadyMcpHandler,), {"deletes": 0})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        try:
+            self.cfg.data["desktop_control"]["backend"] = "screenenv"
+            self.cfg.data["desktop_control"]["mcp_server_url"] = ""
+            with mock.patch("tchiko.live_monitor.DEFAULT_MCP_URL", url), mock.patch(
+                "tchiko.live_monitor._screenenv_installed", return_value=True
+            ), mock.patch("tchiko.live_monitor.shutil.which", side_effect=lambda name: None if name == "docker" else "/usr/bin/" + name):
+                rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+            self.assertEqual(_row(rows, "input").state, "fallback")
+            self.assertIn("cannot start a sandbox", _row(rows, "input").detail)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_live_screen_fallback_does_not_claim_active_silent_capture(self) -> None:
+        with mock.patch("tchiko.live_monitor._silent_capture_ready", return_value="mss"):
+            rows = probe_live_requirements(
+                self.cfg.data,
+                LiveRuntimeView(live_active=True, screen_running=False),
+            )
+        self.assertEqual(_row(rows, "screen").state, "fallback")
+        self.assertIn("silent capture (mss) is available", _row(rows, "screen").detail)
+        self.assertNotIn("is using silent capture", _row(rows, "screen").detail)
+
+    def test_silero_cache_refreshes_when_onnx_appears(self) -> None:
+        onnx_path = Path(self._tmp.name) / "silero_vad.onnx"
+        previous_cache = live_monitor._SILERO_BACKEND_CACHE
+        previous_fp = live_monitor._SILERO_FINGERPRINT
+        previous_env = os.environ.get("TCHIKO_SILERO_ONNX")
+        live_monitor._SILERO_BACKEND_CACHE = ""
+        live_monitor._SILERO_FINGERPRINT = None
+        os.environ["TCHIKO_SILERO_ONNX"] = str(onnx_path)
+
+        class _FakeVad:
+            def __init__(self) -> None:
+                self.backend = "silero-onnx" if onnx_path.is_file() else "energy"
+
+        try:
+            with mock.patch("tchiko.silero_vad.SileroVAD", _FakeVad):
+                first = live_monitor._cached_silero_backend()
+                onnx_path.write_bytes(b"onnx")
+                second = live_monitor._cached_silero_backend()
+            self.assertEqual(first, "energy")
+            self.assertEqual(second, "silero-onnx")
+        finally:
+            live_monitor._SILERO_BACKEND_CACHE = previous_cache
+            live_monitor._SILERO_FINGERPRINT = previous_fp
+            if previous_env is None:
+                os.environ.pop("TCHIKO_SILERO_ONNX", None)
+            else:
+                os.environ["TCHIKO_SILERO_ONNX"] = previous_env
+
 
 def _gtk_available() -> bool:
     if not os.environ.get("DISPLAY"):
@@ -484,6 +829,27 @@ class TestLiveMonitorChatWindow(unittest.TestCase):
         self.assertFalse(self.win.live_monitor_body.get_visible())
         self.assertFalse(self.win.live_monitor_body.is_visible())
         self.assertFalse(self.win.live_log_scroll.is_visible())
+
+    def test_new_log_rows_keep_existing_widgets(self) -> None:
+        self.win.record_live_log("VOICE", "Listening…")
+        self._pump(ready=lambda: any("Listening" in line for line in self.win.live_log_texts()))
+        first = self.win.live_log_list.get_children()[0]
+        self.win.record_live_log("STT", "Partial: open firefox")
+        self._pump(ready=lambda: any("Partial: open firefox" in line for line in self.win.live_log_texts()))
+        self.assertIs(self.win.live_log_list.get_children()[0], first)
+
+    def test_pending_probe_waits_for_the_next_tick(self) -> None:
+        self._pump(ready=lambda: bool(self.win.live_status_snapshot()) and not self.win._live_probe_busy)
+        self.win._live_probe_busy = True
+        self.win._live_probe_pending = False
+        self.win._refresh_live_monitor()
+        self.assertTrue(self.win._live_probe_pending)
+        fake = [
+            RequirementStatus("stt", "Speech-to-text", "down", "Unreachable (http://127.0.0.1:1)"),
+        ]
+        self.win._apply_live_status(fake)
+        self.assertFalse(self.win._live_probe_busy)
+        self.assertFalse(self.win._live_probe_pending)
 
     def test_expanded_monitor_shows_log_rows(self) -> None:
         self.win.record_live_log("VOICE", "Listening…")

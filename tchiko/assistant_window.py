@@ -646,23 +646,47 @@ class TchikoAssistantWindow(Gtk.Window):
         else:
             summary += " · required services reachable"
         self.live_monitor_summary.set_text(summary)
-        if self._live_probe_pending:
-            self._live_probe_pending = False
-            self._refresh_live_monitor()
+        self._live_probe_pending = False
         return False
 
     def _on_live_log_entry(self, entry: LiveLogEntry) -> None:
-        GLib.idle_add(self._rebuild_live_log)
+        GLib.idle_add(self._sync_live_log)
+
+    def _live_log_row_box(self, row: Gtk.Widget) -> Gtk.Widget:
+        return row.get_child() if isinstance(row, Gtk.ListBoxRow) else row
+
+    def _shown_live_log_seqs(self) -> List[int]:
+        seqs: List[int] = []
+        for row in self.live_log_list.get_children():
+            seq = getattr(self._live_log_row_box(row), "_live_seq", None)
+            if isinstance(seq, int):
+                seqs.append(seq)
+        return seqs
 
     def _rebuild_live_log(self) -> bool:
+        return self._sync_live_log(force=True)
+
+    def _sync_live_log(self, force: bool = False) -> bool:
+        """Keep the log view aligned with the shared snapshot without rebuilding every row."""
         if not hasattr(self, "live_log_list"):
             return False
         entries = LIVE_LOG.snapshot()
+        wanted = [entry.seq for entry in entries]
+        shown = self._shown_live_log_seqs()
+        if not force and shown == wanted:
+            return False
+        if not force and shown and wanted[: len(shown)] == shown and len(wanted) > len(shown):
+            for entry in entries[len(shown) :]:
+                self._append_live_log_row(entry)
+            self._scroll_live_log()
+            self._live_log_seq = entries[-1].seq
+            return False
         for child in list(self.live_log_list.get_children()):
             self.live_log_list.remove(child)
         for entry in entries:
             self._append_live_log_row(entry)
         if entries:
+            self._scroll_live_log()
             self._live_log_seq = entries[-1].seq
         else:
             self._live_log_seq = 0
@@ -671,6 +695,7 @@ class TchikoAssistantWindow(Gtk.Window):
     def _append_live_log_row(self, entry: LiveLogEntry) -> bool:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         row._live_text = f"{entry.kind}  {entry.text}"
+        row._live_seq = entry.seq
         ts = Gtk.Label(xalign=0.0)
         ts.set_valign(Gtk.Align.START)
         ts.set_markup(
@@ -691,14 +716,15 @@ class TchikoAssistantWindow(Gtk.Window):
         rows = self.live_log_list.get_children()
         if len(rows) > 400:
             self.live_log_list.remove(rows[0])
+        return False
 
+    def _scroll_live_log(self) -> None:
         def _scroll() -> bool:
             adj = self.live_log_scroll.get_vadjustment()
             adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
             return False
 
         GLib.idle_add(_scroll)
-        return False
 
     def _clear_live_log(self) -> None:
         LIVE_LOG.clear()

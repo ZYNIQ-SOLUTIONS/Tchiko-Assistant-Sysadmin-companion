@@ -33,6 +33,8 @@ from .live_models import (
     VLM_VERIFIERS,
     pick_first_matching,
 )
+from .desktop_mcp import DEFAULT_MCP_URL, _parse_mcp_http_payload
+from .silero_vad import DEFAULT_ONNX_CANDIDATES
 from .streaming_stt import sherpa_model_dir, single_model_id, stt_base_urls
 from .tts_runtime import default_voice_sample_path, tts_base_urls
 from .vlm_runtime import vlm_base_urls
@@ -43,6 +45,9 @@ MAX_LIVE_LOG_ROWS = 400
 PROBE_TIMEOUT_SEC = 0.7
 PROBE_MAX_BYTES = 512_000
 _SILERO_BACKEND_CACHE = ""
+_SILERO_FINGERPRINT: Optional[Tuple[Any, ...]] = None
+_SHERPA_LOAD_CACHE: Dict[str, Tuple[Tuple[Any, ...], bool]] = {}
+MCP_PROBE_TIMEOUT_SEC = 2.0
 
 LIVE_LOGGER_NAMES: Tuple[str, ...] = (
     "tchiko.live_mode",
@@ -266,6 +271,36 @@ def _read_limited(resp: Any, limit: int = PROBE_MAX_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+def _http_request(
+    url: str,
+    config_data: Optional[Dict[str, Any]] = None,
+    timeout: float = PROBE_TIMEOUT_SEC,
+    *,
+    auth: bool = True,
+    method: str = "GET",
+    data: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[int], bytes, str]:
+    req_headers = _auth_headers(config_data) if auth else {}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "")
+            return int(resp.status), _read_limited(resp), ctype
+    except urllib.error.HTTPError as exc:
+        try:
+            body = _read_limited(exc)
+        except Exception:
+            body = b""
+        hdrs = getattr(exc, "headers", None)
+        ctype = str(hdrs.get("Content-Type") or "") if hdrs is not None else ""
+        return int(exc.code), body, ctype
+    except Exception:
+        return None, b"", ""
+
+
 def _http_get(
     url: str,
     config_data: Optional[Dict[str, Any]] = None,
@@ -273,19 +308,150 @@ def _http_get(
     *,
     auth: bool = True,
 ) -> Tuple[Optional[int], bytes]:
-    headers = _auth_headers(config_data) if auth else {}
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    status, body, _ctype = _http_request(url, config_data, timeout, auth=auth)
+    return status, body
+
+
+def _mcp_payload_complete(buf: bytes, content_type: str) -> bool:
+    """True when ``buf`` already contains one JSON-RPC result or error."""
+    if not buf:
+        return False
+    text = buf.decode("utf-8", errors="replace")
+    stream = "text/event-stream" in (content_type or "").lower() or text.lstrip().startswith(("event:", "data:"))
+    if stream:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            payload = stripped[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and ("result" in obj or "error" in obj):
+                return True
+        return False
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return False
+    return isinstance(obj, dict)
+
+
+def _read_mcp_body(resp: Any, content_type: str, limit: int = PROBE_MAX_BYTES) -> bytes:
+    """Read until a JSON-RPC payload is complete, without waiting for an open SSE stream to end."""
+    chunks: List[bytes] = []
+    total = 0
+    while total <= limit:
+        reader = getattr(resp, "read1", None) or resp.read
+        piece = reader(min(4096, limit - total + 1))
+        if not piece:
+            break
+        total += len(piece)
+        if total > limit:
+            raise OSError("probe response exceeded size limit")
+        chunks.append(piece)
+        buf = b"".join(chunks)
+        if _mcp_payload_complete(buf, content_type):
+            return buf
+    return b"".join(chunks)
+
+
+def _mcp_rpc(
+    url: str,
+    payload: Dict[str, Any],
+    *,
+    session_id: str = "",
+    timeout: float = MCP_PROBE_TIMEOUT_SEC,
+) -> Tuple[Optional[int], Dict[str, Any], str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), _read_limited(resp)
+            sid = str(resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or "").strip()
+            ctype = str(resp.headers.get("Content-Type") or "")
+            status = int(resp.status)
+            if payload.get("id") is None or status == 202:
+                return status, {}, sid
+            body = _read_mcp_body(resp, ctype)
+            try:
+                parsed = _parse_mcp_http_payload(body, ctype)
+            except Exception:
+                parsed = {}
+            return status, parsed, sid
     except urllib.error.HTTPError as exc:
-        try:
-            body = _read_limited(exc)
-        except Exception:
-            body = b""
-        return int(exc.code), body
+        return int(exc.code), {}, ""
     except Exception:
-        return None, b""
+        return None, {}, ""
+
+
+def _mcp_close_session(url: str, session_id: str, timeout: float = 0.6) -> None:
+    if not session_id:
+        return
+    req = urllib.request.Request(
+        url,
+        headers={"Mcp-Session-Id": session_id},
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return
+    except Exception:
+        return
+
+
+def probe_mcp_ready(url: str, timeout: float = MCP_PROBE_TIMEOUT_SEC) -> bool:
+    """True when MCP ``initialize`` and ``tools/list`` both succeed, matching Live Mode connect."""
+    target = (url or "").strip()
+    if not target:
+        return False
+    session_id = ""
+    try:
+        status, parsed, session_id = _mcp_rpc(
+            target,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "tchiko-live-monitor", "version": "probe"},
+                },
+            },
+            timeout=timeout,
+        )
+        if status is None or not (200 <= status < 300) or parsed.get("error") or not isinstance(parsed.get("result"), dict):
+            return False
+        _mcp_rpc(
+            target,
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            session_id=session_id,
+            timeout=timeout,
+        )
+        listed_status, listed, _sid = _mcp_rpc(
+            target,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            session_id=session_id,
+            timeout=timeout,
+        )
+        if listed_status is None or not (200 <= listed_status < 300) or listed.get("error"):
+            return False
+        return isinstance(listed.get("result"), dict)
+    finally:
+        _mcp_close_session(target, session_id)
 
 
 def probe_openai_models(base_url: str, config_data: Optional[Dict[str, Any]] = None) -> Optional[List[str]]:
@@ -329,13 +495,35 @@ def _resolve_sample_path(config_data: Optional[Dict[str, Any]]) -> Path:
     return path
 
 
+def _silero_fingerprint() -> Tuple[Any, ...]:
+    """Cheap stamp of the ONNX file and runtime so the backend cache can refresh."""
+    env = os.environ.get("TCHIKO_SILERO_ONNX", "").strip()
+    candidates = [Path(env)] if env else list(DEFAULT_ONNX_CANDIDATES)
+    stamps: List[Tuple[str, bool, int, int]] = []
+    for path in candidates:
+        try:
+            stat = path.stat()
+            stamps.append((str(path), True, int(stat.st_mtime_ns), int(stat.st_size)))
+        except Exception:
+            stamps.append((str(path), False, 0, 0))
+    try:
+        import onnxruntime  # type: ignore[import-not-found]  # noqa: F401
+
+        runtime_ok = True
+    except Exception:
+        runtime_ok = False
+    return (tuple(stamps), runtime_ok)
+
+
 def _cached_silero_backend() -> str:
-    global _SILERO_BACKEND_CACHE
-    if _SILERO_BACKEND_CACHE:
+    global _SILERO_BACKEND_CACHE, _SILERO_FINGERPRINT
+    fingerprint = _silero_fingerprint()
+    if _SILERO_BACKEND_CACHE and fingerprint == _SILERO_FINGERPRINT:
         return _SILERO_BACKEND_CACHE
     from .silero_vad import SileroVAD
 
     _SILERO_BACKEND_CACHE = str(SileroVAD().backend or "")
+    _SILERO_FINGERPRINT = fingerprint
     return _SILERO_BACKEND_CACHE
 
 
@@ -381,14 +569,58 @@ def _playback_status() -> RequirementStatus:
     return RequirementStatus("playback", "Playback", STATE_DOWN, "No pw-cat, pw-play, aplay, or spd-say")
 
 
-def _sherpa_dir_has_files(model_dir: str) -> bool:
+def _sherpa_dir_has_model(model_dir: str) -> bool:
+    """True when the directory holds a non-empty ONNX weight file sherpa can load."""
     root = Path(model_dir)
     if not root.is_dir():
         return False
     try:
-        return any(child.is_file() and child.stat().st_size > 0 for child in root.rglob("*"))
+        return any(
+            child.is_file() and child.suffix.lower() == ".onnx" and child.stat().st_size > 0
+            for child in root.rglob("*")
+        )
     except Exception:
         return False
+
+
+def _sherpa_fingerprint(model_dir: str) -> Tuple[Any, ...]:
+    root = Path(model_dir)
+    stamps: List[Tuple[str, int, int]] = []
+    try:
+        for child in sorted(root.rglob("*")):
+            if child.is_file():
+                stat = child.stat()
+                stamps.append((str(child.relative_to(root)), int(stat.st_mtime_ns), int(stat.st_size)))
+    except Exception:
+        return tuple()
+    return tuple(stamps)
+
+
+def _sherpa_model_ready(model_dir: str) -> bool:
+    """True when sherpa-onnx can load the configured directory, matching live transcription."""
+    if not _sherpa_dir_has_model(model_dir):
+        return False
+    fingerprint = _sherpa_fingerprint(model_dir)
+    cached = _SHERPA_LOAD_CACHE.get(model_dir)
+    if cached and cached[0] == fingerprint:
+        return cached[1]
+    ok = False
+    try:
+        import sherpa_onnx  # type: ignore[import-not-found]
+
+        hook = getattr(sherpa_onnx, "transcribe_wav_bytes", None)
+        if callable(hook):
+            ok = True
+        else:
+            recognizer_cls = getattr(sherpa_onnx, "OfflineRecognizer", None)
+            factory = getattr(recognizer_cls, "from_transducer", None) if recognizer_cls else None
+            if factory is not None:
+                recognizer = factory(model_dir)
+                ok = callable(getattr(recognizer, "decode_wav_bytes", None))
+    except Exception:
+        ok = False
+    _SHERPA_LOAD_CACHE[model_dir] = (fingerprint, ok)
+    return ok
 
 
 def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
@@ -403,10 +635,12 @@ def _stt_status(config_data: Optional[Dict[str, Any]]) -> RequirementStatus:
                 sherpa_ok = True
             except Exception:
                 sherpa_ok = False
-            if sherpa_ok and _sherpa_dir_has_files(sherpa_dir):
+            if sherpa_ok and _sherpa_model_ready(sherpa_dir):
                 return RequirementStatus("stt", "Speech-to-text", STATE_UP, f"sherpa-onnx · {sherpa_dir}")
-            if sherpa_ok:
-                sherpa_detail = f"sherpa model directory is empty ({sherpa_dir})"
+            if sherpa_ok and not _sherpa_dir_has_model(sherpa_dir):
+                sherpa_detail = f"sherpa model directory has no ONNX weights ({sherpa_dir})"
+            elif sherpa_ok:
+                sherpa_detail = f"sherpa-onnx could not load {sherpa_dir}"
             else:
                 sherpa_detail = f"sherpa-onnx missing for {sherpa_dir}"
 
@@ -542,7 +776,7 @@ def _screen_status(config_data: Optional[Dict[str, Any]], runtime: LiveRuntimeVi
                 "screen",
                 "Screen stream",
                 STATE_FALLBACK,
-                f"PipeWire stream not running; Live Mode is using silent capture ({fallback})",
+                f"PipeWire stream not running; silent capture ({fallback}) is available",
             )
         reason = pipewire_detail or "PipeWire ScreenCast is not running"
         return RequirementStatus("screen", "Screen stream", STATE_DOWN, reason)
@@ -650,35 +884,96 @@ def _vlm_status(config_data: Optional[Dict[str, Any]], *, role: str) -> Requirem
 
 
 def _ollama_vision_status(config_data: Optional[Dict[str, Any]]) -> Optional[RequirementStatus]:
-    """Desktop vision falls back to an Ollama vision model after vLLM misses."""
+    """Desktop vision falls back to the first Ollama URL after vLLM misses."""
+    urls = ollama_base_urls()
+    if not urls:
+        return None
+    url = urls[0].rstrip("/")
     cfg_model = str(_desktop_cfg(config_data).get("vision_model") or "").strip()
-    for url in ollama_base_urls():
-        status, body = _http_get(f"{url.rstrip('/')}/api/tags", auth=False)
-        if status is None or status >= 400:
-            continue
-        names: List[str] = []
-        vision_names: List[str] = []
-        try:
-            models = json.loads(body.decode("utf-8", errors="replace")).get("models") or []
-            for item in models:
-                name = str(item.get("name") or item.get("model") or "").strip()
-                if not name:
-                    continue
-                names.append(name)
-                caps = item.get("capabilities") or []
-                if "vision" in caps or name in LEGACY_VISION_MODELS:
-                    vision_names.append(name)
-        except Exception:
-            continue
-        pool = vision_names or names
-        if cfg_model and cfg_model in pool:
-            return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {cfg_model} @ {url}")
-        for pref_name in LEGACY_VISION_MODELS:
-            if pref_name in pool:
-                return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {pref_name} @ {url}")
-        if vision_names:
-            return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {vision_names[0]} @ {url}")
+    status, body = _http_get(f"{url}/api/tags", auth=False)
+    if status is None or status >= 400:
+        return None
+    names: List[str] = []
+    vision_names: List[str] = []
+    try:
+        models = json.loads(body.decode("utf-8", errors="replace")).get("models") or []
+        for item in models:
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if not name:
+                continue
+            names.append(name)
+            caps = item.get("capabilities") or []
+            if "vision" in caps or name in LEGACY_VISION_MODELS:
+                vision_names.append(name)
+    except Exception:
+        return None
+    pool = vision_names or names
+    if cfg_model and cfg_model in pool:
+        return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {cfg_model} @ {url}")
+    for pref_name in LEGACY_VISION_MODELS:
+        if pref_name in pool:
+            return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {pref_name} @ {url}")
+    if vision_names:
+        return RequirementStatus("vlm", "Vision model", STATE_FALLBACK, f"Ollama {vision_names[0]} @ {url}")
     return None
+
+
+def _screenenv_installed() -> bool:
+    try:
+        import screenenv  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _screenenv_can_start() -> bool:
+    """True when the package and Docker binary Live Mode needs for sandbox start are present."""
+    return _screenenv_installed() and bool(shutil.which("docker"))
+
+
+def _mcp_input_status(mode: str, mcp_url: str, runtime: LiveRuntimeView) -> RequirementStatus:
+    """Match ``DesktopInputController._connect_mcp`` without starting a sandbox."""
+    target = (mcp_url or "").strip()
+    if target:
+        if probe_mcp_ready(target):
+            return RequirementStatus("input", "Desktop input", STATE_UP, f"{mode} ({target})")
+        return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} unreachable ({target})")
+    if mode == "screenenv":
+        if _screenenv_can_start():
+            # Live Mode starts the sandbox first and connects to that URL.
+            # DEFAULT_MCP_URL is used only when sandbox.start() fails.
+            if runtime.live_active:
+                return RequirementStatus(
+                    "input",
+                    "Desktop input",
+                    STATE_DOWN,
+                    "screenenv sandbox startup is unverified, and the sandbox MCP endpoint is not connected",
+                )
+            return RequirementStatus(
+                "input",
+                "Desktop input",
+                STATE_IDLE,
+                "screenenv and Docker are present; sandbox startup is unverified until desktop control connects",
+            )
+        if probe_mcp_ready(DEFAULT_MCP_URL):
+            reason = "screenenv cannot start a sandbox" if _screenenv_installed() else "screenenv is not installed"
+            return RequirementStatus(
+                "input",
+                "Desktop input",
+                STATE_FALLBACK,
+                f"{reason}; using default MCP endpoint ({DEFAULT_MCP_URL})",
+            )
+        reason = "screenenv cannot start a sandbox" if _screenenv_installed() else "screenenv is not installed"
+        return RequirementStatus(
+            "input",
+            "Desktop input",
+            STATE_DOWN,
+            f"{reason} and {DEFAULT_MCP_URL} is unreachable",
+        )
+    if probe_mcp_ready(DEFAULT_MCP_URL):
+        return RequirementStatus("input", "Desktop input", STATE_UP, f"mcp ({DEFAULT_MCP_URL})")
+    return RequirementStatus("input", "Desktop input", STATE_DOWN, f"mcp unreachable ({DEFAULT_MCP_URL})")
 
 
 def _desktop_input_status(
@@ -698,20 +993,7 @@ def _desktop_input_status(
     uinput_ok = os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
 
     if mode in ("mcp", "screenenv"):
-        target = mcp_url
-        if not target:
-            try:
-                from .desktop_mcp import DEFAULT_MCP_URL
-
-                target = DEFAULT_MCP_URL
-            except Exception:
-                target = ""
-        if target:
-            status, _body = _http_get(target, timeout=0.6, auth=False)
-            if status is not None and status < 500:
-                return RequirementStatus("input", "Desktop input", STATE_UP, f"{mode} ({target})")
-            return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} unreachable ({target})")
-        return RequirementStatus("input", "Desktop input", STATE_DOWN, f"{mode} URL is not configured")
+        return _mcp_input_status(mode, mcp_url, view)
 
     if mode == "uinput":
         if uinput_ok:
