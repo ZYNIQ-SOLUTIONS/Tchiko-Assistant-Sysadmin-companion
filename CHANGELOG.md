@@ -8,15 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-24
+
+Patch release since v2.1.0. Spec latency figures remain unmeasured targets until a local machine run.
+
 ### Added
 - **Chat Live Mode monitor (`tchiko/live_monitor.py`, `tchiko/assistant_window.py`)**: The Chat window shows whether Live Mode services are actually up and streams the real Live Mode step log.
+- **Landing maintainer agent (`tchiko-landing/`)**: Agent SDK project that keeps the public landing page aligned with the current release.
 
 ### Changed
 - **Published experience catalog**: The repository now ships the three starter experiences only. Updating a checkout that tracked the removed learned tools will delete those tracked files. Copy any tool you still need before pulling this change. New learned tools are gitignored.
-- **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack.
+- **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack. README clone instructions use HTTPS, live GitHub badges, and top-of-page Quick Start, model-backend, and Safety-by-Default notes.
+- **Tracked Cloudflare tunnel token**: `config/settings.json` now ships `remote.cloudflare_tunnel.tunnel_token` as an empty string. Maintainers should revoke or rotate any previously committed tunnel token in Cloudflare.
 
 ### Fixed
 - **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.
+- **Settings toggles and Live Mode UI**: Settings switches persist immediately, Live Mode stays aligned with the voice toggle, and idle ghost animation is lighter. External `settings.json` edits are preserved on save, ghost-edge peek is throttled, and radio-button settings write through.
+- **Live Mode monitor probes**: Chat monitor probes and log updates match the services Live Mode actually uses.
 
 ## [2.1.0] - 2026-12-20
 
@@ -124,6 +132,7 @@ First stable open-source release.
 - **GTK3 Desktop Companion (`tchiko/ghost_widget.py`, `tchiko/assistant_window.py`, `tchiko/settings_window.py`)**: Frameless RGBA overlay, middle-click Quick Input Pill, live Pango speech bubble, Chat & System Studio, and RBAC permission settings.
 - **Interactive Web Showcase (`landing/index.html`)**: 1:1 HTML5 Canvas + SVG port and Netlify deployment configuration (`netlify.toml`).
 
-[Unreleased]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/releases/tag/v2.0.0
