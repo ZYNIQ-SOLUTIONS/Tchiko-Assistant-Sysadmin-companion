@@ -26,9 +26,9 @@
     "use_antigravity_sdk": true,
     "use_agy_cli_fallback": true,
     "local_backend": "auto",
-    "vllm_base_url": "http://127.0.0.1:8001",
+    "vllm_base_url": "http://127.0.0.1:8000",
     "vllm_api_key": "",
-    "vllm_model": ""
+    "vllm_model": "google/gemma-4-12B-it"
   },
   "ghost_widget": {
     "size": 90,
@@ -54,7 +54,7 @@
     "auto_promote_verified": true,
     "ask_before_ambiguous": true,
     "max_loop_steps": 14,
-    "auto_rollback_on_failure": false,
+    "auto_rollback_on_failure": true,
     "brain_auto_consolidate": true,
     "brain_consolidate_interval_min": 15,
     "brain_inject_adaptation": true,
@@ -82,7 +82,7 @@
     "clone_sample_wav": "config/voice_sample.wav",
     "vllm_tts_base_url": "http://127.0.0.1:8003",
     "vad": "silero",
-    "voice": "female-american-english",
+    "voice": "male-english",
     "wake_word_only": false,
     "barge_in": true,
     "speak_acknowledgements": true,
