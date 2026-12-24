@@ -289,16 +289,19 @@ class TestExperienceRegistryAndEngine(unittest.TestCase):
         self.assertEqual(res.exit_code, 126)
         self.assertIn("VERIFIED", res.output)
 
-    def test_open_chrome_experience_present_for_catalog(self) -> None:
+    def test_starter_experiences_present_for_catalog(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        chrome_tool = root / "experiences" / "open-chrome-chrome-browser" / "tool.py"
-        self.assertTrue(chrome_tool.is_file())
-        exp = ExperienceRegistry(experiences_dir=root / "experiences", seed_starters=False).get_experience(
-            "open-chrome-chrome-browser"
-        )
-        self.assertIsNotNone(exp)
-        assert exp is not None
-        self.assertEqual(exp.maturity, MATURITY_VERIFIED)
+        registry = ExperienceRegistry(experiences_dir=root / "experiences", seed_starters=False)
+        slugs = {exp.slug for exp in registry.list_experiences()}
+        for slug in ("disk-space-auditor", "port-socket-inspector", "systemd-service-doctor"):
+            tool = root / "experiences" / slug / "tool.py"
+            self.assertTrue(tool.is_file(), slug)
+            self.assertIn(slug, slugs)
+            exp = registry.get_experience(slug)
+            self.assertIsNotNone(exp)
+            assert exp is not None
+            self.assertEqual(exp.maturity, MATURITY_VERIFIED)
+            self.assertTrue(exp.enabled)
 
 
 if __name__ == "__main__":

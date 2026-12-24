@@ -26,7 +26,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 - **Report Bugs:** Use the [Bug Report template](.github/ISSUE_TEMPLATE/bug_report.yml) with your Ubuntu version, display server (`X11` / `Wayland`), and `python3 main.py --self-test` output.
 - **Propose Features:** Use the [Feature Request template](.github/ISSUE_TEMPLATE/feature_request.yml) to discuss new tools, emotions, or UI improvements before writing large patches.
 - **Write Code & Tests:** Pick up an open issue, implement a new `LinuxSystemToolkit` capability, or expand `tests/test_engine_and_tools.py`.
-- **Improve Documentation:** Clarify setup steps, add examples to `README.md`, or expand `docs/ARCHITECTURE.md`.
+- **Improve Documentation:** Clarify setup steps, add examples to `README.md`, or expand `docs/ARCHITECTURE.md` and `docs/LIVE_MODE.md`.
 
 ---
 
@@ -38,7 +38,8 @@ Tchiko uses Ubuntu's native `python3-gi` and `python3-gi-cairo` bindings for zer
 
 ```bash
 sudo apt update && sudo apt install -y \
-    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 xclip
+    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
+    pipewire-bin alsa-utils speech-dispatcher xclip
 ```
 
 ### 2.2 Fork, Clone & Create a Virtual Environment

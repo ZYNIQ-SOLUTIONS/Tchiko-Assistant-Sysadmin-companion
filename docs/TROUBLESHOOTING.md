@@ -24,6 +24,12 @@
   python3 main.py --remote --rc-tls-cert /etc/letsencrypt/live/host/fullchain.pem --rc-tls-key /etc/letsencrypt/live/host/privkey.pem
   ```
 
-## 6. Inspecting Security & Audit Trail
+## 6. Live Mode rows stay Down
+- Open Chat and read the Live Mode monitor. A **Down** row means that check failed: missing recorder or playback tool, unreachable STT/TTS/VLM/verifier server, missing clone sample, or no desktop input backend.
+- Start each default server in its own terminal: `./scripts/serve_live_stack.sh stt`, then `tts`, `vlm`, and `verify`. Those commands need vLLM and an NVIDIA GPU, and they can download an uncached model. `./run_tchiko.sh` starts the same servers only when the weights are already cached; it does not download models.
+- Place a 10–30 s clone WAV at `config/voice_sample.wav` if the Clone sample row is Down.
+- Details: [`docs/LIVE_MODE.md`](LIVE_MODE.md).
+
+## 7. Inspecting Security & Audit Trail
 - Run `/audit-log` in chat or inspect `config/audit_log.jsonl` (mode `0600`) for every executed/blocked shell command and file mutation.
 - Run `/rollback list` or `/undo` to revert any file write/patch recorded in `config/action_ledger.json`.

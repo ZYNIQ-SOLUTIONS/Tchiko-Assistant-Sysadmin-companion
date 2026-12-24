@@ -44,10 +44,25 @@ config/tchiko_sigil.svg
 experiences/*/history.jsonl
 experiences/*/versions/
 experiences/*/.tool_candidate.py
+experiences/*/
+!experiences/disk-space-auditor/
+!experiences/disk-space-auditor/**
+!experiences/port-socket-inspector/
+!experiences/port-socket-inspector/**
+!experiences/systemd-service-doctor/
+!experiences/systemd-service-doctor/**
+experiences/*/history.jsonl
+experiences/*/versions/
+experiences/*/.tool_candidate.py
 logs/
 brag-output*/
 .concord/
 .opencode/
+.completed-release-mem0/
+.staible-version-mem0/
+tchiko-landing/node_modules/
+tchiko-landing/.agent-serve/
+tchiko-landing/memory/
 
 # Editors & OS
 .vscode/
