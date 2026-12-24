@@ -19,7 +19,7 @@ Patch release since v2.1.0. Spec latency figures remain unmeasured targets until
 ### Changed
 - **Published experience catalog**: The repository now ships the three starter experiences only. Updating a checkout that tracked the removed learned tools will delete those tracked files. Copy any tool you still need before pulling this change. New learned tools are gitignored.
 - **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack. README clone instructions use HTTPS, live GitHub badges, and top-of-page Quick Start, model-backend, and Safety-by-Default notes.
-- **Tracked Cloudflare tunnel token**: `config/settings.json` now ships `remote.cloudflare_tunnel.tunnel_token` as an empty string. Maintainers should revoke or rotate any previously committed tunnel token in Cloudflare.
+- **Tracked Cloudflare tunnel token**: `config/settings.json` now ships `remote.cloudflare_tunnel.tunnel_token` as an empty string, with the tunnel disabled and mode set to `quick` so a blank token cannot auto-start a named tunnel. Maintainers should revoke or rotate any previously committed tunnel token in Cloudflare.
 
 ### Fixed
 - **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.

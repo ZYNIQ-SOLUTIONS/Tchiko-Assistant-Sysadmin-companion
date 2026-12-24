@@ -116,8 +116,8 @@
   },
   "remote": {
     "cloudflare_tunnel": {
-      "enabled": true,
-      "mode": "named",
+      "enabled": false,
+      "mode": "quick",
       "tunnel_token": "",
       "public_url": "https://tchiko-rc.zyniq.cloud",
       "protocol": "auto"
