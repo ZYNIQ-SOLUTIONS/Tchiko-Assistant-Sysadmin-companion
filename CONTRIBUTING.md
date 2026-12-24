@@ -38,7 +38,8 @@ Tchiko uses Ubuntu's native `python3-gi` and `python3-gi-cairo` bindings for zer
 
 ```bash
 sudo apt update && sudo apt install -y \
-    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 xclip
+    python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
+    pipewire-bin alsa-utils speech-dispatcher xclip
 ```
 
 ### 2.2 Fork, Clone & Create a Virtual Environment

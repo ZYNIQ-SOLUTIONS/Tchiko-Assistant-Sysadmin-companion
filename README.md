@@ -184,17 +184,16 @@ The log under those rows is the real Live Mode step stream: voice state, partial
 
 ### Run the local stack
 
-Live Mode servers need an NVIDIA GPU, vLLM, and model weights that are already on the machine. The launcher and the serve script do **not** download weights.
+Live Mode servers need an NVIDIA GPU and vLLM. `./run_tchiko.sh` starts the four default servers only when the matching Hugging Face weights are already cached; it does not download models. `./scripts/serve_live_stack.sh` calls `vllm serve` directly, so an uncached model can be downloaded. Each serve command stays in the foreground, so start them in separate terminals:
 
 ```bash
-# Optional: start each default server yourself
 ./scripts/serve_live_stack.sh stt      # granite-speech on :8002
 ./scripts/serve_live_stack.sh tts      # CosyVoice3 on :8003
 ./scripts/serve_live_stack.sh vlm      # LFM2.5-VL-3B on :8004
 ./scripts/serve_live_stack.sh verify   # SmolVLM2 on :8005
 ```
 
-`./run_tchiko.sh` starts those four servers only when vLLM and an NVIDIA GPU are present **and** the matching Hugging Face weights are already cached. Missing servers are reported; Tchiko still starts.
+Those serve commands bind `LIVE_HOST` (default `0.0.0.0`). Keep that host off untrusted networks, or set `LIVE_HOST=127.0.0.1`. Missing servers are reported; Tchiko still starts.
 
 Place a clean 10–30 s WAV of a voice you own, or of a speaker who has consented to cloning, at `config/voice_sample.wav`. Optional Silero weights can live at `models/silero_vad.onnx`.
 
@@ -220,7 +219,7 @@ Tchiko-Assistant-Sysadmin-companion/
 │   ├── voice_engine.py
 │   └── remote/
 ├── rc/                            # Tchiko RC web app
-├── experiences/                   # Starter Python experiences; more are learned at runtime
+├── experiences/                   # Three tracked starters; newly learned tools are gitignored
 ├── skills/                        # Markdown sysadmin runbooks
 ├── scripts/                       # serve_live_stack.sh, serve_vllm_minicpm.sh, e2e_verify.sh
 ├── docs/                          # ARCHITECTURE, LIVE_MODE, API, DEPLOYMENT, TROUBLESHOOTING
@@ -294,6 +293,7 @@ Tchiko uses Ubuntu's native `python3-gi` and Cairo bindings. The launcher also i
 sudo apt update && sudo apt install -y \
     python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
     gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 gstreamer1.0-pipewire \
+    pipewire-bin alsa-utils speech-dispatcher \
     xclip wl-clipboard
 ```
 

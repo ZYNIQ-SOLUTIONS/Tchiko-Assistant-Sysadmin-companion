@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Chat Live Mode monitor (`tchiko/live_monitor.py`, `tchiko/assistant_window.py`)**: The Chat window shows whether Live Mode services are actually up and streams the real Live Mode step log.
 
 ### Changed
-- **Published experience catalog**: The repository now ships the three starter experiences only. Locally learned tools stay on the machine that created them.
+- **Published experience catalog**: The repository now ships the three starter experiences only. Updating a checkout that tracked the removed learned tools will delete those tracked files. Copy any tool you still need before pulling this change. New learned tools are gitignored.
 - **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack.
 
 ### Fixed

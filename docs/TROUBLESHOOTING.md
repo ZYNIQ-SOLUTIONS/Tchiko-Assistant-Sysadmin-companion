@@ -26,7 +26,7 @@
 
 ## 6. Live Mode rows stay Down
 - Open Chat and read the Live Mode monitor. A **Down** row means that check failed: missing recorder or playback tool, unreachable STT/TTS/VLM/verifier server, missing clone sample, or no desktop input backend.
-- Start the default servers with `./scripts/serve_live_stack.sh stt|tts|vlm|verify` after vLLM, an NVIDIA GPU, and cached weights are available. `./run_tchiko.sh` starts those servers only when the weights are already cached; it does not download models.
+- Start each default server in its own terminal: `./scripts/serve_live_stack.sh stt`, then `tts`, `vlm`, and `verify`. Those commands need vLLM and an NVIDIA GPU, and they can download an uncached model. `./run_tchiko.sh` starts the same servers only when the weights are already cached; it does not download models.
 - Place a 10–30 s clone WAV at `config/voice_sample.wav` if the Clone sample row is Down.
 - Details: [`docs/LIVE_MODE.md`](LIVE_MODE.md).
 

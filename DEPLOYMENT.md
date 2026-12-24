@@ -6,7 +6,7 @@ Do not expose unsupervised Tchiko RC to the public internet without review. Live
 
 ## Prerequisites
 
-- **Desktop:** Ubuntu with GTK3/Cairo (see README §7).
+- **Desktop:** Ubuntu with GTK3/Cairo (see README §8).
 - **Headless RC:** Linux host or Docker; Python 3.10+ or the published container image.
 - Optional: `GEMINI_API_KEY`, `OLLAMA_HOST`, Node 22 (CI / RC channel tests), `xvfb-run` (desktop smoke).
 
