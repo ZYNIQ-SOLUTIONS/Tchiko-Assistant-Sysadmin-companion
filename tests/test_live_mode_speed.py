@@ -148,6 +148,7 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
         self.assertIsNone(classify_early_start("click on the"))
         self.assertIsNone(classify_early_start("click on the settings"))
         self.assertIsNone(classify_early_start("click on the settings icon"))
+        self.assertIsNone(classify_early_start("click open firefox"))
         ran: list[str] = []
         ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
         self.assertIsNone(ctl.consider("click on the settings icon"))

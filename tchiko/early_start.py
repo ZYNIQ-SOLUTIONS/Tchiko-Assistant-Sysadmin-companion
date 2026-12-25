@@ -102,11 +102,16 @@ def classify_early_start(partial: str) -> Optional[Dict[str, Any]]:
             return None
         if is_utterance_incomplete is not None and is_utterance_incomplete(text):
             return None
+        mouse_mode = True
+    else:
+        mouse_mode = False
     if try_instant_desktop_action is not None:
         instant = try_instant_desktop_action(text)
         if instant is not None:
             narr, _acts = instant
             return {"kind": "instant", "goal": text, "narration": narr, "intent": text}
+    if mouse_mode:
+        return None
     if try_smart_app_or_url_launch is not None:
         smart = try_smart_app_or_url_launch(text)
         if smart is not None:
@@ -158,6 +163,7 @@ class EarlyStartController:
         self._runner_done.set()
         self._in_flight_key = ""
         self.last_result: Any = None
+        self.last_narration = ""
 
     def reset(self) -> None:
         self.wait_for_runner()
@@ -169,6 +175,7 @@ class EarlyStartController:
             self._proc = None
             self._in_flight_key = ""
             self.last_result = None
+            self.last_narration = ""
 
     def wait_for_runner(self, timeout: float = 30.0) -> bool:
         """Wait until an in-flight early action finishes."""
@@ -267,6 +274,7 @@ class EarlyStartController:
             self._in_flight_key = ""
             self._runner_done.set()
         self.last_result = result
+        self.last_narration = str(plan.get("narration") or "")
         if _early_result_failed(result):
             self._clear_failed_fire(key)
             return None

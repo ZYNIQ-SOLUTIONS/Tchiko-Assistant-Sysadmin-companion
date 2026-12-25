@@ -609,7 +609,13 @@ class TchikoApplication:
             if upgrade_rt is not None:
                 try:
                     if upgrade_rt.early.covers(transcript):
-                        self._finish_covered_early_start(transcript, upgrade_rt)
+                        cancel_seq = self.engine.desktop_agent._cancel_seq
+                        threading.Thread(
+                            target=self._settle_covered_early_start,
+                            args=(transcript, upgrade_rt, cancel_seq, True),
+                            daemon=True,
+                            name="tchiko-live-early",
+                        ).start()
                         return
                 except Exception:
                     _log.debug("early-start covers check before matched desktop failed", exc_info=True)
@@ -667,9 +673,9 @@ class TchikoApplication:
                 try:
                     upgrade_rt.speech_timer.mark_planner()
                     if upgrade_rt.early.covers(transcript):
-                        # Partials already started the desktop goal; skip Antigravity.
-                        self._finish_covered_early_start(transcript, upgrade_rt)
-                        return
+                        # Wait off the STT worker; retry the full goal if the early run failed.
+                        if self._settle_covered_early_start(transcript, upgrade_rt, None, False):
+                            return
                     upgrade_rt.early.reset()
                 except Exception:
                     _log.debug("speech-to-action planner mark failed", exc_info=True)
@@ -703,12 +709,31 @@ class TchikoApplication:
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
-    def _finish_covered_early_start(self, transcript: str, upgrade: object) -> None:
-        """Wait for an early desktop run, present its result, then clear the fired plan."""
+    def _settle_covered_early_start(
+        self,
+        transcript: str,
+        upgrade: object,
+        cancel_seq: Optional[int],
+        retry_matched: bool,
+    ) -> bool:
+        """Wait for early start. Present success, or retry the matched desktop goal."""
         try:
             upgrade.early.wait_for_runner()
+        except Exception:
+            _log.debug("early-start wait failed", exc_info=True)
+        if not upgrade.early.covers(transcript):
+            if retry_matched:
+                self._run_matched_live_desktop(transcript, cancel_seq)
+            return False
+        self._finish_covered_early_start(transcript, upgrade)
+        return True
+
+    def _finish_covered_early_start(self, transcript: str, upgrade: object) -> None:
+        """Present an early desktop run, then clear the fired plan."""
+        try:
             result = getattr(upgrade.early, "last_result", None)
-            output = str(getattr(result, "output", "") or "").strip() or "Done."
+            narration = str(getattr(upgrade.early, "last_narration", "") or "").strip()
+            output = str(getattr(result, "output", "") or "").strip() or narration or "Done."
             if getattr(result, "exit_code", 0) == 409:
                 self.voice_engine.speak(output, blocking=False, interrupt=True)
             elif getattr(result, "exit_code", 0) == 130:
@@ -740,8 +765,8 @@ class TchikoApplication:
         if upgrade is not None:
             try:
                 if upgrade.early.covers(transcript):
-                    self._finish_covered_early_start(transcript, upgrade)
-                    return
+                    if self._settle_covered_early_start(transcript, upgrade, cancel_seq, False):
+                        return
                 upgrade.early.cancel_fired()
             except Exception:
                 _log.debug("early-start cancel before matched run_goal failed", exc_info=True)

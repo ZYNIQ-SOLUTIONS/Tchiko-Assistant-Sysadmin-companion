@@ -165,24 +165,43 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+_CACHED_DESKTOP_SIZE: Optional[Tuple[int, int]] = None
+
+
 def get_desktop_size() -> Tuple[int, int]:
     """Return the full desktop size used to restore the system pointer."""
-    try:
-        import gi
+    global _CACHED_DESKTOP_SIZE
+    if threading.current_thread() is threading.main_thread():
+        try:
+            import gi
 
-        gi.require_version("Gdk", "3.0")
-        from gi.repository import Gdk
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gdk
 
-        display = Gdk.Display.get_default()
-        if display is not None:
-            screen = display.get_default_screen()
-            if screen is not None:
-                width = int(screen.get_width())
-                height = int(screen.get_height())
+            display = Gdk.Display.get_default()
+            if display is not None:
+                screen = display.get_default_screen()
+                if screen is not None:
+                    width = int(screen.get_width())
+                    height = int(screen.get_height())
+                    if width > 200 and height > 200:
+                        _CACHED_DESKTOP_SIZE = (width, height)
+                        return _CACHED_DESKTOP_SIZE
+        except Exception:
+            _log.debug("GDK desktop size query failed", exc_info=True)
+    if _CACHED_DESKTOP_SIZE is not None:
+        return _CACHED_DESKTOP_SIZE
+    if shutil.which("xrandr"):
+        try:
+            out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+            m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+            if m:
+                width, height = int(m.group(1)), int(m.group(2))
                 if width > 200 and height > 200:
-                    return width, height
-    except Exception:
-        pass
+                    _CACHED_DESKTOP_SIZE = (width, height)
+                    return _CACHED_DESKTOP_SIZE
+        except Exception:
+            _log.debug("xrandr desktop size query failed", exc_info=True)
     return get_screen_size()
 
 
@@ -686,23 +705,24 @@ class DesktopInputController:
         sw, sh = get_desktop_size()
         if sw < 2 or sh < 2:
             return None
-        try:
-            from gi.repository import Gdk  # type: ignore[import-not-found]
+        if threading.current_thread() is threading.main_thread():
+            try:
+                from gi.repository import Gdk  # type: ignore[import-not-found]
 
-            display = Gdk.Display.get_default()
-            if display is not None:
-                seat = display.get_default_seat()
-                pointer = seat.get_pointer() if seat is not None else None
-                if pointer is not None:
-                    xy = unpack_gdk_pointer_xy(pointer.get_position())
-                    if xy is not None:
-                        x, y = xy
-                        return (
-                            max(0.0, min(1.0, float(x) / float(sw))),
-                            max(0.0, min(1.0, float(y) / float(sh))),
-                        )
-        except Exception:
-            _log.debug("GDK pointer query failed", exc_info=True)
+                display = Gdk.Display.get_default()
+                if display is not None:
+                    seat = display.get_default_seat()
+                    pointer = seat.get_pointer() if seat is not None else None
+                    if pointer is not None:
+                        xy = unpack_gdk_pointer_xy(pointer.get_position())
+                        if xy is not None:
+                            x, y = xy
+                            return (
+                                max(0.0, min(1.0, float(x) / float(sw))),
+                                max(0.0, min(1.0, float(y) / float(sh))),
+                            )
+            except Exception:
+                _log.debug("GDK pointer query failed", exc_info=True)
         if shutil.which("xdotool"):
             try:
                 out = subprocess.check_output(
@@ -730,7 +750,13 @@ class DesktopInputController:
         px, py = int(nx * sw), int(ny * sh)
         try:
             if self.backend == "uinput":
-                self._uinput.move_norm(nx, ny, duration=0.0)
+                # Restore the saved desktop pixel, then keep uinput's last position in sync.
+                if shutil.which("xdotool"):
+                    subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
+                if self._uinput is not None:
+                    self._uinput.move_norm(nx, ny, duration=0.0)
+                    self._uinput._cur_x = nx
+                    self._uinput._cur_y = ny
                 return
             if self.backend == "xdotool":
                 subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
