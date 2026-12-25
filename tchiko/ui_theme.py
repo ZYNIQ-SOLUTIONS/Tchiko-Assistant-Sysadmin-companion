@@ -16,6 +16,7 @@ from __future__ import annotations
 import html
 import math
 import re
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import gi
@@ -761,11 +762,23 @@ button.tchiko-desktop-stop-pill:hover {{
 """
 
 _theme_installed = False
+APP_ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "tchiko-assistant.png"
+
+
+def apply_app_icon() -> None:
+    """Show the Tchiko BoopFace mark on GTK windows and the taskbar."""
+    if not APP_ICON_PATH.is_file():
+        return
+    try:
+        Gtk.Window.set_default_icon_from_file(str(APP_ICON_PATH))
+    except Exception:
+        return
 
 
 def apply_theme() -> None:
     """Install the Tchiko stylesheet for this process (idempotent)."""
     global _theme_installed
+    apply_app_icon()
     if _theme_installed:
         return
     screen = Gdk.Screen.get_default()

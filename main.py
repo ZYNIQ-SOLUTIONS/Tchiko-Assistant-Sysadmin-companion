@@ -117,6 +117,10 @@ def run_self_test() -> int:
     renderer.set_emotion("idle")
     renderer.export_to_svg(str(logo_svg_path), width=360, height=340, theme_name="phantom_cyan")
     renderer.export_to_svg(str(landing_assets / "tchiko-logo.svg"), width=360, height=340, theme_name="phantom_cyan")
+    rc_icon_svg = PROJECT_ROOT / "rc" / "assets" / "tchiko-icon.svg"
+    rc_icon_tmp = rc_icon_svg.with_name(rc_icon_svg.name + ".tmp")
+    rc_icon_tmp.write_bytes(logo_svg_path.read_bytes())
+    os.replace(rc_icon_tmp, rc_icon_svg)
     for mood in ("happy", "excited", "roar", "executing", "sleepy", "thinking"):
         r_mood = SvgGhostRenderer()
         r_mood.set_emotion(mood, duration=5.0)
@@ -195,6 +199,8 @@ class TchikoApplication:
 
         self.Gtk = Gtk
         self.GLib = GLib
+        self.GLib.set_prgname("tchiko-assistant")
+        self.GLib.set_application_name("Tchiko Assistant")
 
         self.config = ConfigManager()
         self.toolkit = LinuxSystemToolkit(self.config)
@@ -436,10 +442,17 @@ class TchikoApplication:
         if indicator_mod is None:
             return
         try:
-            icon_path = str(PROJECT_ROOT / "assets" / "tchiko-logo.svg")
+            icon_png = PROJECT_ROOT / "assets" / "tchiko-assistant.png"
+            icon_svg = PROJECT_ROOT / "assets" / "tchiko-logo.svg"
+            if icon_png.is_file():
+                icon_path = str(icon_png)
+            elif icon_svg.is_file():
+                icon_path = str(icon_svg)
+            else:
+                icon_path = "tchiko-assistant"
             ind = indicator_mod.Indicator.new(
                 "tchiko-assistant",
-                icon_path if os.path.exists(icon_path) else "utilities-terminal-symbolic",
+                icon_path,
                 indicator_mod.IndicatorCategory.APPLICATION_STATUS,
             )
             ind.set_status(indicator_mod.IndicatorStatus.ACTIVE)

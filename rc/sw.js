@@ -1,6 +1,6 @@
 /* Tchiko RC home-screen shell. Network-first so a new desktop build is not stuck behind an old cache. */
 const CACHE_PREFIX = "tchiko-rc-shell-";
-const CACHE_NAME = "tchiko-rc-shell-v2";
+const CACHE_NAME = "tchiko-rc-shell-v3";
 const SHELL = [
   "./",
   "./index.html",

@@ -55,11 +55,21 @@ lint: ## Run Python syntax check and ruff linter (if installed)
 typecheck: ## Run mypy type checker (if installed)
 	@if command -v mypy >/dev/null 2>&1; then mypy main.py tchiko; fi
 
-install-desktop: ## Install Tchiko-Assistant.desktop into ~/.local/share/applications/
+install-desktop: ## Install Tchiko-Assistant.desktop and the Tchiko BoopFace icon
 	@mkdir -p ~/.local/share/applications
+	@for size in 16 24 32 48 64 128 256 512; do \
+	  mkdir -p $$HOME/.local/share/icons/hicolor/$${size}x$${size}/apps; \
+	  cp "$(CURDIR)/assets/icons/tchiko-assistant-$${size}.png" \
+	    $$HOME/.local/share/icons/hicolor/$${size}x$${size}/apps/tchiko-assistant.png; \
+	done
+	@mkdir -p $$HOME/.local/share/icons/hicolor/scalable/apps
+	@cp "$(CURDIR)/assets/tchiko-logo.svg" $$HOME/.local/share/icons/hicolor/scalable/apps/tchiko-assistant.svg
 	@sed -e "s|^Exec=.*|Exec=$(CURDIR)/run_tchiko.sh|" \
-	     -e "s|^Icon=.*|Icon=$(CURDIR)/assets/tchiko-logo.svg|" \
+	     -e "s|^Icon=.*|Icon=tchiko-assistant|" \
 	     Tchiko-Assistant.desktop > ~/.local/share/applications/Tchiko-Assistant.desktop
+	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	  gtk-update-icon-cache -f -t $$HOME/.local/share/icons/hicolor >/dev/null 2>&1 || true; \
+	fi
 	@echo "Installed ~/.local/share/applications/Tchiko-Assistant.desktop"
 
 docker-build: ## Build the headless Tchiko RC container image ($(IMAGE):$(VERSION))

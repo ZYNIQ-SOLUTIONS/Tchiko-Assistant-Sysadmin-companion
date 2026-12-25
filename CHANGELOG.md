@@ -14,7 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Optional Live Mode NOCA experiment behind `TCHIKO_LIVE_NOCA`, with the current command path unchanged when the flag is off. Gemini STT/TTS helpers stay behind `TCHIKO_LIVE_GEMINI_SPEECH` and skip the API when `GEMINI_API_KEY` is missing. See `docs/NOCA_LIVE_MODE.md`.
 - Settings and Tchiko RC Live Mode can choose the NVIDIA NOCA command path and the Gemini STT/TTS speech path.
 
+### Changed
+- **Settings Live Mode tab**: Desktop Settings now keeps Live Mode voice, speech, command-path, vision, and desktop-control parameters on their own tab, separate from Companion coat and size. Tchiko RC already uses that split. Existing controls and saved values stay in place, including the NOCA command path and Gemini speech path.
+
 ### Fixed
+- **Tchiko app icon**: Desktop, tray, installer, and Tchiko RC home-screen icons now load the Tchiko BoopFace logo. The desktop entry named `tchiko-assistant` had no matching icon file, GTK windows never set an icon, and the RC install icons were a generic robot mark.
 - **Optional NOCA Live Mode**: Casual talk stays on the current voice path. A started NOCA task is not run again by the local router. Superseded live turns stop the task and skip the reply. CLI status/result failures are not treated as completion. The documented `awaiting_feedback` state is recognized. Tchiko RC Live Mode voice uses the same unmatched NOCA path, skips matched desktop commands, respects the busy guard, and can interrupt a blocking NOCA CLI call.
 - **Live Mode coalescer**: A delayed transcript from an earlier session no longer clears the speaking flag or flushes a newer buffered turn while the user is still talking.
 - **Tchiko RC Live Mode**: The RC Live tab and Settings → Live Mode panel now show and talk to the existing encrypted Live Mode protocol (hold-to-talk, host Live Mode, screen stream, and voice replies). Those controls were present in the HTML but never wired in `rc/js/app.js`.
