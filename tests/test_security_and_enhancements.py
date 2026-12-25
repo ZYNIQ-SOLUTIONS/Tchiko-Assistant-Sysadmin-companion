@@ -220,6 +220,9 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
         self.assertTrue(sess.active)
         svc.revoke_pairing_session()
         self.assertFalse(svc.status_snapshot()["pairing_active"])
+        self.cfg.data.setdefault("voice", {})["vllm_tts_base_url"] = ""
+        self.cfg.data["voice"]["vllm_tts_url"] = "http://127.0.0.1:8123"
+        self.assertEqual(svc._public_config(self.cfg.data)["voice"]["vllm_tts_url"], "")
         for _ in range(6):
             svc._record_pairing_attempt("10.0.0.5")
         self.assertTrue(svc._is_pairing_rate_limited("10.0.0.5"))

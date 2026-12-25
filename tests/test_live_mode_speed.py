@@ -256,6 +256,20 @@ class TestMatchedRunGoalGuards(unittest.TestCase):
         self.assertEqual(res.exit_code, 130)
         self.assertEqual(invoked, [])
 
+    def test_stop_after_accept_aborts_queued_goal(self) -> None:
+        calls: list[object] = []
+        self.agent._controller.execute_action = lambda action: calls.append(action) or "scrolled"  # type: ignore[method-assign]
+        accepted = self.agent._cancel_seq
+        self.agent.cancel()
+        with (
+            patch("tchiko.desktop_agent.try_instant_desktop_action", return_value=("scroll", [{"action": "scroll", "clicks": -3}])),
+            patch("tchiko.desktop_agent.try_smart_app_or_url_launch", return_value=None),
+        ):
+            res = self.agent.run_goal("scroll down", cancel_seq=accepted)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 130)
+        self.assertEqual(calls, [])
+
     def test_prior_cancel_does_not_block_later_goal(self) -> None:
         self.agent.cancel()
         self.assertTrue(self.agent._cancel_event.is_set())

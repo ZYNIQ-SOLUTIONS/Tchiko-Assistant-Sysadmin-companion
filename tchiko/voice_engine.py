@@ -947,6 +947,7 @@ class TchikoVoiceEngine:
         self._listen_thread: Optional[threading.Thread] = None
         self._listen_gen = 0
         self._record_proc: Optional[subprocess.Popen[bytes]] = None
+        self._recorder_lock = threading.Lock()
         self._play_proc: Optional[subprocess.Popen[bytes]] = None
         self._active_player: Optional[_PersistentPCMPlayer] = None
         self._active_http_conn: Optional[http.client.HTTPConnection] = None
@@ -1237,18 +1238,49 @@ class TchikoVoiceEngine:
             return False
         return self.start_live()
 
-    def _terminate_recorder(self) -> None:
-        proc = self._record_proc
-        self._record_proc = None
-        if proc is not None:
+    def _close_recorder_proc(self, proc: Optional[subprocess.Popen[bytes]]) -> None:
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
             try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
+                proc.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
+
+    def _terminate_recorder(self) -> None:
+        with self._recorder_lock:
+            proc = self._record_proc
+            self._record_proc = None
+        self._close_recorder_proc(proc)
+
+    def _adopt_recorder(self, proc: subprocess.Popen[bytes], listen_gen: int) -> bool:
+        """Keep a freshly spawned recorder only if this listen generation is still current."""
+        with self._recorder_lock:
+            if listen_gen != self._listen_gen or self._stop_event.is_set() or not self._active:
+                stale = True
+            else:
+                self._record_proc = proc
+                stale = False
+        if stale:
+            self._close_recorder_proc(proc)
+            return False
+        return True
+
+    def _release_listen_recorder(self, proc: Optional[subprocess.Popen[bytes]]) -> None:
+        """Drop this loop's recorder without stopping a newer session's process."""
+        if proc is None:
+            return
+        with self._recorder_lock:
+            owned = self._record_proc is proc
+            if owned:
+                self._record_proc = None
+        if owned:
+            self._close_recorder_proc(proc)
+        elif proc.poll() is None:
+            self._close_recorder_proc(proc)
 
     def _spawn_recorder(self) -> Optional[subprocess.Popen[bytes]]:
         if shutil.which("pw-record"):
@@ -1296,11 +1328,14 @@ class TchikoVoiceEngine:
         """Continuously stream 20ms mic PCM, run RMS+ZCR adaptive VAD, and transcribe off-thread."""
         proc = self._spawn_recorder()
         if proc is None or proc.stdout is None:
+            if proc is not None:
+                self._close_recorder_proc(proc)
             if listen_gen == self._listen_gen:
                 self._active = False
                 self._emit_state("error", "Could not open microphone")
             return
-        self._record_proc = proc
+        if not self._adopt_recorder(proc, listen_gen):
+            return
 
         pre_buf: Deque[bytes] = collections.deque(maxlen=20)  # 400ms pre-speech ring buffer (20 * 20ms)
         speech_frames: List[bytes] = []
@@ -1328,13 +1363,16 @@ class TchikoVoiceEngine:
                             self._terminate_recorder()
                             time.sleep(0.4)
                             proc = self._spawn_recorder()
-                            if proc is not None and proc.stdout is not None:
-                                self._record_proc = proc
+                            if proc is not None and proc.stdout is not None and self._adopt_recorder(proc, listen_gen):
                                 in_speech = False
                                 speech_frames = []
                                 pre_buf.clear()
                                 partial_ms = 0
                                 continue
+                            if proc is not None:
+                                self._release_listen_recorder(proc)
+                            if listen_gen != self._listen_gen or self._stop_event.is_set() or not self._active:
+                                break
                         if listen_gen == self._listen_gen:
                             self._active = False
                             self._emit_state("error", "Microphone recorder exited unexpectedly")
@@ -1489,10 +1527,9 @@ class TchikoVoiceEngine:
                 self._active = False
                 self._emit_state("error", f"Mic stream error: {exc}")
         finally:
-            if listen_gen == self._listen_gen:
-                self._terminate_recorder()
-                if not self._stop_event.is_set():
-                    self._active = False
+            self._release_listen_recorder(proc)
+            if listen_gen == self._listen_gen and not self._stop_event.is_set():
+                self._active = False
 
     def _schedule_partial_transcript(self, pcm_bytes: bytes) -> None:
         """Transcribe a growing utterance prefix without waiting for end-of-turn."""

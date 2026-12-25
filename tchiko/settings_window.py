@@ -966,6 +966,7 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg = self.config.data.setdefault("voice", {})
         voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
+        voice_cfg["vllm_tts_url"] = voice_cfg["vllm_tts_base_url"]
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
         voice_cfg["stt_model"] = voice_cfg["model"]
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"

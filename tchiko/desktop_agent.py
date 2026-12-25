@@ -1808,12 +1808,25 @@ class DesktopVisionAgent:
         on_active_change: Optional[Callable[[bool, str], None]] = None,
         max_steps: Optional[int] = None,
         force_visual: bool = False,
+        *,
+        cancel_seq: Optional[int] = None,
     ) -> ToolResult:
         """Execute a desktop goal using the 3-tier hierarchy: Instant -> AT-SPI -> Live Vision."""
-        start_seq = self._cancel_seq
-        # A previous cancel must not abort this new goal. A cancel during this
-        # goal still increments _cancel_seq and sets the event again.
-        self._cancel_event.clear()
+        # Callers that queue a command pass the cancel generation from accept time.
+        # A stop after that accept must abort this goal. A cancel from an earlier
+        # finished goal is cleared only when this goal still owns the generation.
+        start_seq = self._cancel_seq if cancel_seq is None else int(cancel_seq)
+        with self._lock:
+            superseded = self._cancel_seq != start_seq
+            if not superseded:
+                self._cancel_event.clear()
+        if superseded or self._kill_tripped():
+            return ToolResult(
+                ok=False,
+                title="Aborted",
+                output="Stopped desktop control at your request.",
+                exit_code=130,
+            )
         if not self.config.can_execute_capability("desktop_automation"):
             return ToolResult(
                 ok=False,

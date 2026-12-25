@@ -60,6 +60,49 @@ class TestVoiceEngineUnit(unittest.TestCase):
         self.cfg.data["voice"]["vllm_tts_base_url"] = ""
         self.assertIsNone(self.engine._vllm_tts_url())
 
+    def test_stale_listen_loop_closes_recorder_spawned_after_stop(self) -> None:
+        spawned = threading.Event()
+        release = threading.Event()
+        closed: list[object] = []
+
+        class _Proc:
+            def __init__(self) -> None:
+                self.stdout = object()
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                closed.append(self)
+
+            def wait(self, timeout: float = 0) -> int:
+                return 0
+
+            def kill(self) -> None:
+                closed.append(self)
+
+        proc = _Proc()
+
+        def _spawn() -> _Proc:
+            spawned.set()
+            release.wait(2.0)
+            return proc
+
+        self.engine._spawn_recorder = _spawn  # type: ignore[method-assign]
+        self.engine._listen_gen = 1
+        self.engine._active = True
+        worker = threading.Thread(target=self.engine._listen_loop, args=(1,))
+        worker.start()
+        self.assertTrue(spawned.wait(1.0))
+        self.engine._active = False
+        self.engine._stop_event.set()
+        self.engine._listen_gen = 2
+        release.set()
+        worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.engine._record_proc)
+        self.assertIn(proc, closed)
+
     def test_start_live_does_not_revive_a_stuck_listen_thread(self) -> None:
         stuck = threading.Event()
         started = threading.Event()

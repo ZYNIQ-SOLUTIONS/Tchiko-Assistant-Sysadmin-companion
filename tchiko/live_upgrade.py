@@ -134,11 +134,12 @@ class LiveUpgradeRuntime:
                 return None
             if not bool(self._live_cfg().get("early_start", True)):
                 return None
-            if self.early._action_runner is None and self.desktop_agent is not None:
+            if self.desktop_agent is not None:
                 agent = self.desktop_agent
+                accepted_seq = agent._cancel_seq
 
-                def _run_instant(goal: str) -> Any:
-                    return agent.run_goal(goal)
+                def _run_instant(goal: str, seq: int = accepted_seq) -> Any:
+                    return agent.run_goal(goal, cancel_seq=seq)
 
                 self.early._action_runner = _run_instant
             plan = self.early.consider(text)
