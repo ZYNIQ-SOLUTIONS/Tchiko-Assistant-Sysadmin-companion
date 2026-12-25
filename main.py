@@ -794,7 +794,31 @@ class TchikoApplication:
                     f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
                 )
 
-        threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
+        def _maybe_noca_then_route() -> None:
+            try:
+                from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+
+                if noca_experiment_enabled():
+                    outcome = try_noca_live_command(transcript)
+                    if outcome.handled:
+                        spoken = (outcome.output or "Done.").splitlines()[0][:180]
+                        self.ghost_win.show_speech_bubble(
+                            f"🎙 *\"{transcript}\"*\n\n{outcome.output or spoken}",
+                            is_markup=False,
+                            auto_hide_sec=8,
+                        )
+                        if self.voice_engine.is_active and bool(
+                            self.config.data.get("voice", {}).get("speak_completions", True)
+                        ):
+                            self.voice_engine.speak(spoken, blocking=False)
+                        self.engine.record_turn("user", transcript)
+                        self.engine.record_turn("assistant", outcome.output or spoken)
+                        return
+            except Exception:
+                _log.debug("optional NOCA Live Mode path failed; using the current command path", exc_info=True)
+            _route_and_execute()
+
+        threading.Thread(target=_maybe_noca_then_route, daemon=True, name="tchiko-voice-router").start()
 
     def _bump_live_voice_turn(self) -> int:
         """Advance the live voice turn so a waiting early-start cannot retry a superseded command."""

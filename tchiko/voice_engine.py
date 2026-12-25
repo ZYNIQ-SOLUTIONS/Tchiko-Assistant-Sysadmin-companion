@@ -2108,6 +2108,15 @@ class TchikoVoiceEngine:
         on_partial: Optional[Callable[..., None]] = None,
     ) -> Optional[str]:
         """Transcribe WAV via the live STT runtime, then MiniCPM chat-audio, then legacy Ollama."""
+        try:
+            from .gemini_speech import gemini_speech_enabled, transcribe_wav as gemini_transcribe
+
+            if gemini_speech_enabled():
+                gemini_text = gemini_transcribe(wav_bytes, timeout=float(timeout))
+                if gemini_text:
+                    return gemini_text
+        except Exception:
+            _log.debug("optional Gemini STT failed; using the current Live Mode STT path", exc_info=True)
         if not self._legacy_ollama_voice():
             try:
                 from .streaming_stt import transcribe_live
@@ -2141,6 +2150,18 @@ class TchikoVoiceEngine:
         clean = prepare_speech_text(text)
         if not clean:
             return
+        try:
+            from .gemini_speech import gemini_speech_enabled, synthesize_wav as gemini_tts
+
+            if gemini_speech_enabled():
+                gemini_wav = gemini_tts(clean, timeout=float(timeout))
+                if gemini_wav:
+                    raw_pcm = self._wav_to_raw_pcm(gemini_wav)
+                    for off in range(0, len(raw_pcm), 4096):
+                        yield raw_pcm[off : off + 4096]
+                    return
+        except Exception:
+            _log.debug("optional Gemini TTS stream failed; using the current Live Mode TTS path", exc_info=True)
         if not self._legacy_ollama_voice():
             try:
                 from .tts_runtime import synthesize_clone_wav
@@ -2231,6 +2252,15 @@ class TchikoVoiceEngine:
         clean = prepare_speech_text(text)
         if not clean:
             return None
+        try:
+            from .gemini_speech import gemini_speech_enabled, synthesize_wav as gemini_tts
+
+            if gemini_speech_enabled():
+                gemini_wav = gemini_tts(clean, timeout=float(timeout))
+                if gemini_wav:
+                    return gemini_wav
+        except Exception:
+            _log.debug("optional Gemini TTS failed; using the current Live Mode TTS path", exc_info=True)
         if not self._legacy_ollama_voice():
             try:
                 from .tts_runtime import synthesize_clone_wav
