@@ -30,6 +30,26 @@ from .remote.tunnel import find_cloudflared, install_cloudflared, normalize_tunn
 from .svg_ghost_renderer import SvgGhostRenderer
 from .voice_engine import VOICE_CHOICES, VOICE_MODELS
 
+
+def _entry_selection(bounds: Any) -> Optional[Tuple[int, int]]:
+    """Return selected ``(start, end)`` from Gtk.Editable.get_selection_bounds().
+
+    PyGObject may return ``()``, ``(start, end)``, or ``(has_selection, start, end)``.
+    """
+    if not bounds:
+        return None
+    values = tuple(bounds)
+    if len(values) >= 3:
+        if not values[0]:
+            return None
+        return (int(values[1]), int(values[2]))
+    if len(values) >= 2:
+        start, end = int(values[0]), int(values[1])
+        if start == end:
+            return None
+        return (start, end)
+    return None
+
 # (config key, icon, title, description)
 CAPABILITIES: List[Tuple[str, str, str, str]] = [
     ("bash_execution", "utilities-terminal-symbolic", "Shell commands", "Run bash and terminal commands"),
@@ -848,12 +868,11 @@ class TchikoSettingsWindow(Gtk.Window):
     def _capture_widget_state(self, widget: Any) -> Optional[Tuple[str, Any]]:
         """Preserve in-flight edits when merging newer settings.json from disk."""
         if isinstance(widget, Gtk.Entry):
-            bounds = widget.get_selection_bounds()
-            if bounds and len(bounds) >= 2:
-                sel: Optional[Tuple[int, int]] = (int(bounds[0]), int(bounds[1]))
-            else:
-                sel = None
-            return ("entry", widget, (widget.get_text(), int(widget.get_position()), sel))
+            return (
+                "entry",
+                widget,
+                (widget.get_text(), int(widget.get_position()), _entry_selection(widget.get_selection_bounds())),
+            )
         if isinstance(widget, Gtk.Scale):
             return ("scale", widget, widget.get_value())
         if isinstance(widget, Gtk.Switch):
@@ -872,10 +891,17 @@ class TchikoSettingsWindow(Gtk.Window):
             if kind == "entry":
                 text, pos, sel = value
                 widget.set_text(str(text))
+                caret = int(pos)
                 if sel is not None:
-                    widget.select_region(int(sel[0]), int(sel[1]))
+                    start, end = int(sel[0]), int(sel[1])
+                    if start != end:
+                        # select_region(anchor, caret) keeps a backward selection's caret.
+                        anchor = end if caret == start else start
+                        widget.select_region(anchor, caret if caret in (start, end) else end)
+                    else:
+                        widget.set_position(caret)
                 else:
-                    widget.set_position(int(pos))
+                    widget.set_position(caret)
             elif kind == "scale":
                 widget.set_value(float(value))
             elif kind == "switch":
