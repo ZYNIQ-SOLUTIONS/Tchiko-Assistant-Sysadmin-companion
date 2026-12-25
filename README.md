@@ -6,18 +6,15 @@
   # TCHIKO ASSISTANT
   **Autonomous Linux Systems Agent, 5-Tier DevOps Engine & BoopFace Cairo/SVG Desktop Companion**
 
-  <a href="https://launchnest.io/p/tchiko-assistant" target="_blank">
-    <img src="https://launchnest.io/badge/tchiko-assistant.svg?variant=featured" alt="Tchiko Assistant on LaunchNest" width="220" height="56" />
-  </a>
-  <a href="https://launchnest.io/p/tchiko-assistant" rel="dofollow" title="zyniq-solutions.github.io — Domain Rating by LaunchNest">
-    <img src="https://launchnest.io/api/badge/dr?domain=zyniq-solutions.github.io&style=normal&shape=rect&color=dark" alt="zyniq-solutions.github.io Domain Rating" width="240" />
-  </a>
+  [![Release](https://img.shields.io/github/v/release/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion)](https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/releases)
+  [![CI](https://img.shields.io/github/actions/workflow/status/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/ci.yml?branch=main&label=CI)](https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/actions/workflows/ci.yml)
+  [![Stars](https://img.shields.io/github/stars/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion?style=flat)](https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion/stargazers)
+  [![License: MIT](https://img.shields.io/github/license/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion)](LICENSE)
 
   [![Google Antigravity SDK](https://img.shields.io/badge/Google_Antigravity-SDK_%2B_CLI_Stream--JSON-ef4444?style=for-the-badge)](antigravity.yaml)
   [![Runtime](https://img.shields.io/badge/Python-3.10%2B_%7C_Asyncio-38bdf8?style=for-the-badge)](pyproject.toml)
   [![Graphics](https://img.shields.io/badge/GTK3_%2B_PyCairo-BoopFace_SVG_Engine-10b981?style=for-the-badge)](tchiko/svg_ghost_renderer.py)
   [![Platform](https://img.shields.io/badge/Ubuntu_Linux-X11_%26_XWayland-0f172a?style=for-the-badge)](main.py)
-  [![License: MIT](https://img.shields.io/badge/License-MIT-ffffff?style=for-the-badge)](LICENSE)
   [![Open Source Helpers](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion/badges/users.svg)](https://www.codetriage.com/zyniq-solutions/tchiko-assistant-sysadmin-companion)
 
   **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** • **[Live Mode (`docs/LIVE_MODE.md`)](docs/LIVE_MODE.md)** • **[API Reference (`docs/API.md`)](docs/API.md)** • **[Deployment (`docs/DEPLOYMENT.md`)](docs/DEPLOYMENT.md)** • **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** • **[Security Policy (`SECURITY.md`)](SECURITY.md)**
@@ -25,8 +22,30 @@
 
 ---
 
+## Quick Start
+
+```bash
+git clone https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion.git
+cd Tchiko-Assistant-Sysadmin-companion
+python3 main.py --self-test
+./run_tchiko.sh
+```
+
+Full Ubuntu packages, CLI flags, and the headless container image are in [section 8](#8-installation-self-test--usage).
+
+## Model backends
+
+Desktop chat can use the Google Antigravity SDK / `agy` CLI, Gemini 2.5 Flash REST (`GEMINI_API_KEY`), or a local Ollama server. Live Mode needs an NVIDIA GPU and vLLM for the default speech, TTS, and vision servers. The headless container image supports Gemini REST and Ollama. Details: [Live Mode](#4-live-mode--voice-screen-vision--desktop-control) and [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
+
+## Safety-by-Default
+
+Tracked defaults keep supervised review on: `approve_all_system_permissions` is `false` and `tool_execution_policy` is `request-review`. Mutating or privileged commands pause for approval. See [section 10](#10-security--permission-governance-configmanager) and [`SECURITY.md`](SECURITY.md).
+
 ## Table of Contents
 
+- [Quick Start](#quick-start)
+- [Model backends](#model-backends)
+- [Safety-by-Default](#safety-by-default)
 1. [Executive Summary](#1-executive-summary)
 2. [System Architecture & Execution Pipeline](#2-system-architecture--execution-pipeline)
 3. [Tchiko RC — Encrypted Remote Control & Tchiko Sigil](#3-tchiko-rc--encrypted-remote-control--tchiko-sigil)
@@ -302,7 +321,7 @@ Optional desktop-input packages: `xdotool` and `scrot` on X11; `ydotool`, `wtype
 ### 8.2. Clone, Verify & Launch
 
 ```bash
-git clone git@github.com:ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion.git
+git clone https://github.com/ZYNIQ-SOLUTIONS/Tchiko-Assistant-Sysadmin-companion.git
 cd Tchiko-Assistant-Sysadmin-companion
 
 python3 main.py --self-test
@@ -351,7 +370,7 @@ docker run -d --name tchiko -p 8765:8765 \
   -v tchiko-config:/app/config \
   -v tchiko-experiences:/app/experiences \
   -v tchiko-tls:/home/tchiko/.config/tchiko \
-  ghcr.io/zyniq-solutions/tchiko-assistant:2.1.0
+  ghcr.io/zyniq-solutions/tchiko-assistant:2.1.1
 
 docker logs -f tchiko   # copy the "One-Step Link" into your browser
 ```
