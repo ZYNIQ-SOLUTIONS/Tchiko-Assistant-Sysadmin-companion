@@ -164,6 +164,8 @@ class EarlyStartController:
         self._in_flight_key = ""
         self._plan_seq = 0
         self._fired_seq = 0
+        self._fired_gen = 0
+        self._utterance_gen = 0
         self.last_result: Any = None
         self.last_narration = ""
 
@@ -171,6 +173,15 @@ class EarlyStartController:
     def fired_seq(self) -> int:
         """Sequence of the plan that is currently fired, or 0 when none is."""
         return int(self._fired_seq)
+
+    @property
+    def fired_gen(self) -> int:
+        """Utterance generation stamped on the fired plan, or 0 when none is."""
+        return int(self._fired_gen)
+
+    def set_utterance_gen(self, generation: int) -> None:
+        """Record which spoken utterance later fires should be stamped with."""
+        self._utterance_gen = int(generation)
 
     def reset(self) -> None:
         self.wait_for_runner()
@@ -180,6 +191,7 @@ class EarlyStartController:
             self._agree = 0
             self._fired_plan = None
             self._fired_seq = 0
+            self._fired_gen = 0
             self._proc = None
             self._in_flight_key = ""
             self.last_result = None
@@ -217,6 +229,7 @@ class EarlyStartController:
         self._proc = None
         self._fired_plan = None
         self._fired_seq = 0
+        self._fired_gen = 0
         self._fired.clear()
         if proc is None:
             return
@@ -261,6 +274,7 @@ class EarlyStartController:
         self._fired_plan = plan
         self._plan_seq += 1
         self._fired_seq = self._plan_seq
+        self._fired_gen = int(self._utterance_gen)
         self._in_flight_key = key
         self._runner_done.clear()
         result: Any = None
@@ -295,6 +309,7 @@ class EarlyStartController:
         self._fired.discard(key)
         self._fired_plan = None
         self._fired_seq = 0
+        self._fired_gen = 0
         self._proc = None
 
 

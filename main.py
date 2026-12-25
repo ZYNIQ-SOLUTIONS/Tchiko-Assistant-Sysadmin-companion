@@ -202,6 +202,7 @@ class TchikoApplication:
         self._live_voice_turn = 0
         self._early_owner_turn: Optional[int] = None
         self._early_owner_seq = 0
+        self._early_owner_gen = 0
 
         self.remote_service = RemoteControlService(
             config=self.config,
@@ -749,14 +750,16 @@ class TchikoApplication:
         self._early_owner_turn = int(turn_id)
         early = getattr(upgrade, "early", None) if upgrade is not None else None
         self._early_owner_seq = int(getattr(early, "fired_seq", 0) or 0)
+        self._early_owner_gen = int(getattr(upgrade, "utterance_gen", 0) or 0) if upgrade is not None else 0
 
     def _release_unowned_early_start(self, upgrade: object, turn_id: Optional[int]) -> None:
         """Clear a leftover fired plan unless a newer desktop turn already owns it.
 
         Casual talk does not claim the plan. A superseded desktop run can therefore
         drop the old plan so a later identical command is not treated as covered.
-        A newer partial may already have fired the next plan before that turn claims
-        ownership, so a superseded cleanup leaves a newer fired sequence alone.
+        A later sequence from the same utterance is a late partial of this turn and
+        is cleared. A plan stamped with a newer utterance generation is left alone,
+        because that next utterance may have fired before its turn claimed ownership.
         """
         if upgrade is None:
             return
@@ -764,9 +767,9 @@ class TchikoApplication:
         if turn_id is not None and owner is not None and int(owner) != int(turn_id):
             return
         early = getattr(upgrade, "early", None)
-        current_seq = int(getattr(early, "fired_seq", 0) or 0)
-        owned_seq = int(getattr(self, "_early_owner_seq", 0) or 0)
-        if current_seq and current_seq != owned_seq:
+        current_gen = int(getattr(early, "fired_gen", 0) or 0)
+        owned_gen = int(getattr(self, "_early_owner_gen", 0) or 0)
+        if current_gen > owned_gen:
             return
         try:
             upgrade.early.reset()
@@ -775,6 +778,7 @@ class TchikoApplication:
         if owner is None or turn_id is None or int(owner) == int(turn_id):
             self._early_owner_turn = None
             self._early_owner_seq = 0
+            self._early_owner_gen = 0
 
     def _settle_covered_early_start(
         self,

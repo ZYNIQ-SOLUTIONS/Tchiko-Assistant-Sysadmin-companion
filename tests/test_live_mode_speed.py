@@ -446,6 +446,7 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         app._live_voice_turn = 4
         app._early_owner_turn = 4
         app._early_owner_seq = 0
+        app._early_owner_gen = 0
         app.engine = SimpleNamespace(desktop_agent=SimpleNamespace(_cancel_seq=7))
         app.live_mode = SimpleNamespace(upgrade=None)
         app.voice_engine = SimpleNamespace(set_agent_busy=lambda *_a, **_k: None)
@@ -590,10 +591,12 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
             "argv": [],
         }
         early._fired_seq = 1
+        early._fired_gen = 1
         early._plan_seq = 1
         app = self._app()
         app._early_owner_seq = 1
-        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app._early_owner_gen = 1
+        upgrade = SimpleNamespace(early=early, utterance_gen=1, finish_speech_timer=lambda: None)
         app.live_mode = SimpleNamespace(upgrade=upgrade)
 
         early._fired_plan = {
@@ -604,11 +607,44 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
             "argv": [],
         }
         early._fired_seq = 2
+        early._fired_gen = 2
         app._live_voice_turn = 5
 
         app._run_matched_live_desktop("scroll down", 7, 4)
         self.assertTrue(early.covers("open firefox"))
         self.assertEqual(early.fired_seq, 2)
+        self.assertEqual(early.fired_gen, 2)
+
+    def test_late_same_utterance_partial_is_cleared_on_cleanup(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        early._fired_gen = 1
+        early._plan_seq = 1
+        app = self._app()
+        app._early_owner_seq = 1
+        app._early_owner_gen = 1
+        upgrade = SimpleNamespace(early=early, utterance_gen=1, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        # A late partial of the same utterance fires after the claim snapshot.
+        early._fired_seq = 2
+        early._fired_gen = 1
+        app._live_voice_turn = 4
+
+        app._release_unowned_early_start(upgrade, 4)
+        self.assertFalse(early.covers("scroll down"))
+        self.assertEqual(early.fired_seq, 0)
 
     def test_matched_run_stops_when_settle_is_superseded(self) -> None:
         from types import SimpleNamespace
