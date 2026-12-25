@@ -1,10 +1,11 @@
 """Tchiko settings window (`tchiko/settings_window.py`).
 
-A sidebar with three pages, each built from grouped preference rows:
+A sidebar with pages, each built from grouped preference rows:
 
 - **Access** — the master full-access switch, per-capability switches, and the execution
   policies (tool policy, file access, internet, terminal sandbox).
 - **Agent** — model selection.
+- **Live Mode** — voice, speech path, command path, vision and desktop control.
 - **Companion** — coat picker with live previews, size, opacity and window behaviour.
 
 Every change is written straight to `config/settings.json` (and mirrored to `antigravity.yaml`).
@@ -145,6 +146,7 @@ class TchikoSettingsWindow(Gtk.Window):
         for page_id, icon_name, title, builder in (
             ("access", "security-high-symbolic", "Access", self._build_access_page),
             ("agent", "applications-engineering-symbolic", "Agent", self._build_agent_page),
+            ("live", "audio-input-microphone-symbolic", "Live Mode", self._build_live_page),
             ("companion", "preferences-desktop-appearance-symbolic", "Companion", self._build_companion_page),
             ("remote", "network-transmit-receive-symbolic", "Tchiko RC", self._build_remote_page),
         ):
@@ -458,6 +460,13 @@ class TchikoSettingsWindow(Gtk.Window):
         reset_btn.get_style_context().add_class("tchiko-btn")
         reset_btn.connect("clicked", self._on_reset_position)
         self._row(behave, "Screen position", "Snap Tchiko back to the bottom-right corner", reset_btn)
+        return page
+
+    def _build_live_page(self) -> Gtk.Widget:
+        page = self._page(
+            "Live Mode",
+            "Hands-free voice, live screen stream, and desktop control. These parameters are separate from Tchiko coat and size.",
+        )
 
         voice = self._group(page, "Live Mode — Voice, Screen & Control (vLLM / Ollama)")
         self.voice_enabled_switch = self._switch()

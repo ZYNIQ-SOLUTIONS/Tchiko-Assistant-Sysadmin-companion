@@ -67,7 +67,7 @@ class TestRcHomeScreenAssets(unittest.TestCase):
 
         sw = (RC_ROOT / "sw.js").read_text(encoding="utf-8")
         self.assertIn('CACHE_PREFIX = "tchiko-rc-shell-"', sw)
-        self.assertIn('CACHE_NAME = "tchiko-rc-shell-v2"', sw)
+        self.assertIn('CACHE_NAME = "tchiko-rc-shell-v3"', sw)
         self.assertIn("key.startsWith(CACHE_PREFIX)", sw)
 
     @unittest.skipUnless(shutil.which("node"), "node is required to execute the service worker")
@@ -85,7 +85,7 @@ const cache = {
 };
 const caches = {
   open: async () => cache,
-  keys: async () => ['tchiko-rc-shell-v1', 'other-app-cache', 'tchiko-rc-shell-v2'],
+  keys: async () => ['tchiko-rc-shell-v1', 'other-app-cache', 'tchiko-rc-shell-v3'],
   delete: async (key) => { deleted.push(key); return true; },
   match: async (req) => {
     const url = typeof req === 'string' ? req : req.url;

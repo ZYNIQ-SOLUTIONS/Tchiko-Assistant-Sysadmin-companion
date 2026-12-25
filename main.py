@@ -195,6 +195,8 @@ class TchikoApplication:
 
         self.Gtk = Gtk
         self.GLib = GLib
+        self.GLib.set_prgname("tchiko-assistant")
+        self.GLib.set_application_name("Tchiko Assistant")
 
         self.config = ConfigManager()
         self.toolkit = LinuxSystemToolkit(self.config)
@@ -436,10 +438,17 @@ class TchikoApplication:
         if indicator_mod is None:
             return
         try:
-            icon_path = str(PROJECT_ROOT / "assets" / "tchiko-logo.svg")
+            icon_png = PROJECT_ROOT / "assets" / "tchiko-assistant.png"
+            icon_svg = PROJECT_ROOT / "assets" / "tchiko-logo.svg"
+            if icon_png.is_file():
+                icon_path = str(icon_png)
+            elif icon_svg.is_file():
+                icon_path = str(icon_svg)
+            else:
+                icon_path = "tchiko-assistant"
             ind = indicator_mod.Indicator.new(
                 "tchiko-assistant",
-                icon_path if os.path.exists(icon_path) else "utilities-terminal-symbolic",
+                icon_path,
                 indicator_mod.IndicatorCategory.APPLICATION_STATUS,
             )
             ind.set_status(indicator_mod.IndicatorStatus.ACTIVE)

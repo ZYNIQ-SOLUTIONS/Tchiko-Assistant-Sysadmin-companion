@@ -8,3 +8,4 @@ Icon=tchiko-assistant
 Terminal=false
 Categories=Utility;Development;ArtificialIntelligence;
 StartupNotify=false
+StartupWMClass=tchiko-assistant
