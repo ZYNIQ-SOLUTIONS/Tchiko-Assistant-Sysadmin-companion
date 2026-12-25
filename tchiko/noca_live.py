@@ -134,8 +134,6 @@ def _run_noca(
             proc.kill()
 
     deadline = time.monotonic() + timeout
-    stdout = ""
-    stderr = ""
     try:
         while True:
             if not should_continue():

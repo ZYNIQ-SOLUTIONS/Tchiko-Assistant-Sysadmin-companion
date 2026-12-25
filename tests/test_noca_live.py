@@ -515,6 +515,9 @@ class TestRcNocaRouting(unittest.TestCase):
         service.engine.stop_desktop_control = lambda: None  # type: ignore[method-assign]
         client = SimpleNamespace(ws=SimpleNamespace(closed=False))
 
+        from tchiko.voice_engine import detect_instant_voice_control
+
+        self.assertEqual(detect_instant_voice_control("stop desktop control"), "stop_desktop")
         asyncio.run(
             service._process_live_voice_utterance(
                 client,  # type: ignore[arg-type]
@@ -524,6 +527,88 @@ class TestRcNocaRouting(unittest.TestCase):
         self.assertEqual(len(spoken), 1)
         self.assertEqual(spoken[0][0], "Stopped desktop control.")
         self.assertEqual(spoken[0][1], spoken[0][2])
+
+    def test_rc_stop_desktop_still_stops_after_tts_interrupt(self) -> None:
+        import asyncio
+
+        service, _sent = self._service()
+        stopped = {"ok": False}
+        service.engine.stop_desktop_control = lambda: stopped.__setitem__("ok", True)  # type: ignore[method-assign]
+        ve = SimpleNamespace(stop_speaking=lambda: None, last_spoken_text="")
+        service._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+        client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+
+        async def _capture(_client, msg):
+            if msg.get("stage") == "transcribing":
+                # live_tts_interrupt bumps the epoch without stopping desktop control.
+                service._live_tts_epoch += 1
+
+        service._send_encrypted = _capture  # type: ignore[method-assign]
+        asyncio.run(
+            service._process_live_voice_utterance(
+                client,  # type: ignore[arg-type]
+                {"utterance_id": "s3", "client_transcript": "stop desktop control"},
+            )
+        )
+        self.assertTrue(stopped["ok"])
+
+    def test_rc_newer_utterance_waits_for_superseded_noca_busy(self) -> None:
+        import asyncio
+        import threading
+
+        from tchiko.noca_live import NocaTaskOutcome
+
+        service, sent = self._service()
+        prompts: list[str] = []
+        started = threading.Event()
+        release = threading.Event()
+
+        async def _prompt(_client, prompt, **_k):
+            prompts.append(prompt)
+
+        service._handle_remote_prompt = _prompt  # type: ignore[method-assign]
+        ve = SimpleNamespace(
+            classify_voice_turn=lambda text, history=None: "task",
+            stop_speaking=lambda: None,
+            last_spoken_text="",
+        )
+        service._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+        client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+        calls: list[str] = []
+
+        def fake_noca(query, should_continue=None):
+            calls.append(query)
+            if query == "first unmatched task":
+                started.set()
+                release.wait(2.0)
+                return NocaTaskOutcome(handled=True, output="first done", reason="live turn superseded")
+            return NocaTaskOutcome(handled=True, output="second done", reason="completed")
+
+        async def _run() -> None:
+            with patch("tchiko.noca_live.noca_experiment_enabled", return_value=True):
+                with patch("tchiko.noca_live.try_noca_live_command", side_effect=fake_noca):
+                    first = asyncio.create_task(
+                        service._process_live_voice_utterance(
+                            client,  # type: ignore[arg-type]
+                            {"utterance_id": "n1", "client_transcript": "first unmatched task"},
+                        )
+                    )
+                    await asyncio.to_thread(started.wait, 2.0)
+                    second = asyncio.create_task(
+                        service._process_live_voice_utterance(
+                            client,  # type: ignore[arg-type]
+                            {"utterance_id": "n2", "client_transcript": "second unmatched task"},
+                        )
+                    )
+                    await asyncio.sleep(0.1)
+                    release.set()
+                    await asyncio.gather(first, second)
+
+        asyncio.run(_run())
+        self.assertEqual(calls, ["first unmatched task", "second unmatched task"])
+        self.assertEqual(prompts, [])
+        self.assertTrue(any(msg.get("text") == "second done" for msg in sent))
+        self.assertFalse(service._busy)
 
 
 if __name__ == "__main__":
