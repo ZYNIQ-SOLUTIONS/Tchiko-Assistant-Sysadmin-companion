@@ -743,7 +743,11 @@ class EnvStore:
                 if isinstance(voice, dict):
                     voice["vllm_tts_url"] = value
 
-    def fill_empty_config(self, config_data: Dict[str, Any]) -> None:
+    def fill_empty_config(
+        self,
+        config_data: Dict[str, Any],
+        loaded_urls: Optional[Dict[str, str]] = None,
+    ) -> None:
         """Restore stored values only where memory is empty, leaving pending edits alone."""
         if not isinstance(config_data, dict):
             return
@@ -758,9 +762,16 @@ class EnvStore:
             if field.kind in SECRET_KINDS:
                 if current:
                     continue
-            elif current and current != defaults.get(field.name, ""):
-                # A shipped default is not a pending edit. Restore the stored URL.
-                continue
+            else:
+                if loaded_urls is not None:
+                    loaded = str(loaded_urls.get(field.name, "") or "").strip()
+                    if current != loaded:
+                        # The URL changed after load, including a clear or a reset to the default.
+                        continue
+                if current and current != defaults.get(field.name, ""):
+                    # A custom URL already in memory is a pending edit.
+                    continue
+                # An unchanged empty or shipped-default URL may be restored from the store.
             value = self.get(field.name)
             if not value:
                 continue

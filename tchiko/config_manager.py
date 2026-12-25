@@ -315,6 +315,7 @@ class ConfigManager:
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._last_save_mtime: float = 0.0
         self._secrets_readable = False
+        self._loaded_urls: Dict[str, str] = {}
         from .env_store import bind_store_dir, get_store
 
         bind_store_dir(self.config_path.parent)
@@ -356,6 +357,7 @@ class ConfigManager:
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
                     self.data["permissions"] = supervised_permissions_template()
             elif settings_state == "missing":
+                self._remember_loaded_urls()
                 try:
                     self.save(notify=False)
                 except OSError as exc:
@@ -364,7 +366,23 @@ class ConfigManager:
                 # An inaccessible settings file is not a missing file. Do not rewrite it.
                 _log.warning("Cannot read %s; leaving the file unchanged.", self.config_path)
             self._sync_env_store()
+            self._remember_loaded_urls()
             return self.data
+
+    def _remember_loaded_urls(self) -> None:
+        """Record URL values present after load so a later recovery save can spot edits."""
+        from .env_store import ENV_FIELDS, KIND_URL, _nested_get
+
+        loaded: Dict[str, str] = {}
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            current = _nested_get(self.data, field.config_path)
+            if field.name == "vllm_tts_base_url" and not current:
+                voice = self.data.get("voice") if isinstance(self.data.get("voice"), dict) else {}
+                current = str((voice or {}).get("vllm_tts_url") or "").strip()
+            loaded[field.name] = current
+        self._loaded_urls = loaded
 
     def _settings_file_state(self) -> str:
         """Return present, missing, or unreadable. Permission errors are not absence."""
@@ -441,6 +459,7 @@ class ConfigManager:
                 return False
             self._deep_merge(self.data, loaded)
             self._sync_env_store()
+            self._remember_loaded_urls()
             self._note_config_mtime()
             return True
 
@@ -542,10 +561,10 @@ class ConfigManager:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             if not self._secrets_readable:
                 # A failed startup read left secrets empty in memory. Fill only
-                # empty fields so a pending edit is not replaced by the old value.
+                # unread fields so a pending edit, including a cleared URL, stays.
                 try:
                     self.env_store.import_legacy(self.data)
-                    self.env_store.fill_empty_config(self.data)
+                    self.env_store.fill_empty_config(self.data, self._loaded_urls)
                 except Exception as exc:
                     _log.warning("Environment store recovery failed (%s).", type(exc).__name__)
                 self._secrets_readable = self.env_store.can_read()
@@ -583,7 +602,9 @@ class ConfigManager:
             except Exception:
                 pass
         if not captured:
-            raise OSError("Environment secrets could not be stored.")
+            # Unrelated settings are already on disk. Raising here would skip
+            # caller follow-up such as a tunnel start or a Live Mode change.
+            _log.warning("Environment secrets could not be stored.")
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Register a listener invoked whenever settings are updated."""

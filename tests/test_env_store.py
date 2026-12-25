@@ -320,12 +320,39 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(reloaded.env_store.get("gemini_api_key"), "edited-gemini-key")
         self.assertEqual(reloaded.env_store.get("stt_base_url"), "http://edited-stt.test")
 
+    def test_recovery_save_keeps_a_cleared_or_reset_url(self) -> None:
+        self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
+        self.cfg.env_store.set("rc_public_url", "https://stored-rc.test")
+        self.cfg.data.setdefault("voice", {})["stt_base_url"] = "http://stored-stt.test"
+        self.cfg.data.setdefault("remote", {}).setdefault("cloudflare_tunnel", {})[
+            "public_url"
+        ] = "https://stored-rc.test"
+        self.cfg.save(notify=False)
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+            self.assertEqual(reloaded.data.get("voice", {}).get("stt_base_url"), "http://stored-stt.test")
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.data.setdefault("voice", {})["stt_base_url"] = "http://127.0.0.1:8002"
+        reloaded.data.setdefault("remote", {}).setdefault("cloudflare_tunnel", {})["public_url"] = ""
+        reloaded.save(notify=False)
+        self.assertEqual(reloaded.data.get("voice", {}).get("stt_base_url"), "http://127.0.0.1:8002")
+        self.assertEqual(
+            reloaded.data.get("remote", {}).get("cloudflare_tunnel", {}).get("public_url"),
+            "",
+        )
+        self.assertFalse(reloaded.env_store.has("stt_base_url"))
+        self.assertFalse(reloaded.env_store.has("rc_public_url"))
+
     def test_failed_capture_does_not_write_plaintext_secrets(self) -> None:
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
         self.cfg.env_store.overlay_config(self.cfg.data)
         with patch.object(self.cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
-            with self.assertRaises(OSError):
-                self.cfg.save(notify=False)
+            self.cfg.save(notify=False)
         disk = self.cfg_path.read_text(encoding="utf-8")
         self.assertNotIn("stored-gemini-key", disk)
         self.assertEqual(self.cfg.env_store.get("gemini_api_key"), "stored-gemini-key")
@@ -335,9 +362,11 @@ class TestEnvStore(unittest.TestCase):
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
         self.cfg.env_store.overlay_config(self.cfg.data)
         self.cfg.data.setdefault("agent", {})["gemini_api_key"] = "edited-gemini-key"
+        continued = False
         with patch.object(self.cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
-            with self.assertRaises(OSError):
-                self.cfg.save(notify=False)
+            self.cfg.save(notify=False)
+            continued = True
+        self.assertTrue(continued)
         disk = self.cfg_path.read_text(encoding="utf-8")
         self.assertNotIn("edited-gemini-key", disk)
         self.assertNotIn("stored-gemini-key", disk)
@@ -355,8 +384,7 @@ class TestEnvStore(unittest.TestCase):
         try:
             cfg = ConfigManager(config_path=self.cfg_path)
             cfg.data.setdefault("permissions", {})["tool_execution_policy"] = "strict"
-            with self.assertRaises(OSError):
-                cfg.save(notify=False)
+            cfg.save(notify=False)
         finally:
             os.chmod(db_path, 0o600)
         disk = json.loads(self.cfg_path.read_text(encoding="utf-8"))
