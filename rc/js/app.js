@@ -4,6 +4,7 @@
 import { BoopFaceAvatar, COATS, MOODS } from './boopface.js';
 import { TchikoChannel } from './channel.js';
 import { HoldToTalkRecorder, LiveTtsPlayer } from './live_audio.js';
+import { initHomeScreenInstall } from './pwa.js';
 import { renderMarkdownInto } from './markdown.js';
 import { SigilCameraScanner, consumeHashPairToken, decodeManualPairCode, decodeSigilFromBlob } from './scanner.js';
 import { RingGauge, copyText, iconSvg, showToast } from './ui.js';
@@ -147,6 +148,7 @@ class TchikoRCApp {
   }
 
   init() {
+    initHomeScreenInstall();
     this._initMobileChrome();
     this._initPairScreen();
     this._initAppShell();

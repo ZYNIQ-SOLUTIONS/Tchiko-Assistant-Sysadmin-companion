@@ -174,6 +174,7 @@ sequenceDiagram
 3. **Single Active Client Enforcement**: Strictly **one** client can be connected at a time. Authenticating a new client immediately disconnects the previous one with close code `4009`, and paired resume credentials are stored in `config/rc_pair.json` (`0600`). Unpairing on desktop or remote invalidates saved credentials permanently.
 4. **Full Feature Parity**: Real-time streaming Chat with inline **Privileged Command Authorization** (`Authorize` / `Authorize All` / `Deny`), live `/proc` CPU/RAM/Disk telemetry with SVG ring gauges, Activity timeline, RBAC permissions sync, and an animated SVG BoopFace companion matching all desktop coat themes and moods.
 5. **Desktop & Headless Server Modes**: Launch the pairing window with `make remote` (`./run_tchiko.sh --open-remote`) or run on headless Linux servers via `make remote-headless` (`python3 main.py --remote --rc-port 8765`).
+6. **Home screen app**: On a phone, open Tchiko RC over HTTPS and add it to the home screen. Android Chrome can use the install card or **Install app**. On iPhone and iPad, use Share → **Add to Home Screen**. The shortcut uses the Tchiko icon and opens without browser chrome.
 
 ---
 
