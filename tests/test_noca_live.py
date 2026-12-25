@@ -72,7 +72,7 @@ class TestNocaLiveExperiment(unittest.TestCase):
     def test_started_task_status_error_does_not_fall_back(self) -> None:
         calls: list[list[str]] = []
 
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             calls.append(list(args))
             if args[:2] == ["task", "start"]:
                 return _proc(stdout="started")
@@ -90,7 +90,7 @@ class TestNocaLiveExperiment(unittest.TestCase):
         self.assertFalse(any(call[:3] == ["-o", "json", "task"] and "result" in call for call in calls))
 
     def test_failed_status_text_is_not_treated_as_completion(self) -> None:
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             if args[:2] == ["task", "start"]:
                 return _proc(stdout="started")
             if "status" in args:
@@ -106,9 +106,10 @@ class TestNocaLiveExperiment(unittest.TestCase):
         self.assertTrue(outcome.handled)
         self.assertNotEqual(outcome.reason, "completed")
         self.assertNotIn("should not be read", outcome.output)
+        self.assertFalse(outcome.output.strip().startswith("{"))
 
     def test_failed_result_is_not_spoken_as_completion(self) -> None:
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             if args[:2] == ["task", "start"]:
                 return _proc(stdout="started")
             if "status" in args:
@@ -124,11 +125,44 @@ class TestNocaLiveExperiment(unittest.TestCase):
         self.assertTrue(outcome.handled)
         self.assertIn("result exited", outcome.reason)
         self.assertNotIn("result failed", outcome.output)
+        self.assertFalse(outcome.output.strip().startswith("{"))
+
+    def test_cancel_interrupts_a_blocking_cli_call(self) -> None:
+        import stat
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from tchiko.noca_live import _NocaCallCancelled, _run_noca
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "noca"
+        script.write_text("#!/bin/sh\nsleep 8\necho late\n", encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        alive = {"ok": True}
+
+        def should_continue() -> bool:
+            return alive["ok"]
+
+        started = time.monotonic()
+
+        def flip() -> None:
+            time.sleep(0.3)
+            alive["ok"] = False
+
+        import threading
+
+        threading.Thread(target=flip, daemon=True).start()
+        with patch.dict(os.environ, {"TCHIKO_NOCA_BIN": str(script)}, clear=False):
+            with self.assertRaises(_NocaCallCancelled):
+                _run_noca(["task", "start"], timeout=8.0, should_continue=should_continue)
+        self.assertLess(time.monotonic() - started, 3.0)
 
     def test_awaiting_feedback_stops_the_task_and_stays_handled(self) -> None:
         calls: list[list[str]] = []
 
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             calls.append(list(args))
             if args[:2] == ["task", "start"]:
                 return _proc(stdout="started")
@@ -145,7 +179,7 @@ class TestNocaLiveExperiment(unittest.TestCase):
         self.assertTrue(any(call[:2] == ["task", "stop"] for call in calls))
 
     def test_timeout_after_start_stays_handled(self) -> None:
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             if args[:2] == ["task", "start"]:
                 return _proc(stdout="started")
             if "status" in args:
@@ -165,7 +199,7 @@ class TestNocaLiveExperiment(unittest.TestCase):
         calls: list[list[str]] = []
         alive = {"ok": True}
 
-        def fake_run(args, timeout=20.0):
+        def fake_run(args, timeout=20.0, should_continue=None):
             calls.append(list(args))
             if args[:2] == ["task", "start"]:
                 alive["ok"] = False
@@ -348,6 +382,148 @@ class TestRcNocaRouting(unittest.TestCase):
         self.assertEqual(prompts, [])
         self.assertTrue(any(msg.get("text") == "NOCA checked disk" for msg in sent))
         self.assertTrue(any(msg.get("text") == "I'm here." for msg in sent))
+
+    def _service(self):
+        import tempfile
+        from pathlib import Path
+
+        from tchiko.agent_engine import TchikoAgentEngine
+        from tchiko.config_manager import ConfigManager
+        from tchiko.remote.service import RemoteControlService
+        from tchiko.system_tools import LinuxSystemToolkit
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        config = ConfigManager(config_path=root / "settings.json")
+        toolkit = LinuxSystemToolkit(config)
+        engine = TchikoAgentEngine(config, toolkit, experiences_dir=root / "experiences")
+        service = RemoteControlService(
+            config=config,
+            toolkit=toolkit,
+            engine=engine,
+            host="127.0.0.1",
+            port=0,
+            use_tls=False,
+            pair_store_path=root / "rc_pair.json",
+            cert_dir=root / "certs",
+        )
+        sent: list[dict] = []
+
+        async def _capture(_client, msg):
+            sent.append(msg)
+
+        service._send_encrypted = _capture  # type: ignore[method-assign]
+        service._stream_rc_tts_async = lambda *_a, **_k: __import__("asyncio").sleep(0)  # type: ignore[method-assign]
+        return service, sent
+
+    def test_rc_matched_command_and_empty_talk_skip_noca(self) -> None:
+        import asyncio
+
+        service, _sent = self._service()
+        prompts: list[str] = []
+
+        async def _prompt(_client, prompt, **_k):
+            prompts.append(prompt)
+
+        service._handle_remote_prompt = _prompt  # type: ignore[method-assign]
+        ve = SimpleNamespace(
+            classify_voice_turn=lambda text, history=None: "talk" if "how are you" in text else "task",
+            stream_casual_reply=lambda *_a, **_k: "",
+            stop_speaking=lambda: None,
+            last_spoken_text="",
+        )
+        service._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+        client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+
+        async def _run() -> None:
+            with patch("tchiko.noca_live.noca_experiment_enabled", return_value=True):
+                with patch("tchiko.noca_live.try_noca_live_command") as mocked:
+                    await service._process_live_voice_utterance(
+                        client,  # type: ignore[arg-type]
+                        {"utterance_id": "m1", "client_transcript": "open firefox"},
+                    )
+                    await service._process_live_voice_utterance(
+                        client,  # type: ignore[arg-type]
+                        {"utterance_id": "t1", "client_transcript": "how are you"},
+                    )
+                    self.assertEqual(mocked.call_count, 0)
+
+        asyncio.run(_run())
+        self.assertEqual(prompts, ["open firefox", "how are you"])
+
+    def test_rc_busy_and_handled_reply_failure_do_not_rerun(self) -> None:
+        import asyncio
+
+        from tchiko.noca_live import NocaTaskOutcome
+
+        service, _sent = self._service()
+        prompts: list[str] = []
+
+        async def _prompt(*_a, **_k):
+            prompts.append("agent")
+
+        service._handle_remote_prompt = _prompt  # type: ignore[method-assign]
+        ve = SimpleNamespace(
+            classify_voice_turn=lambda text, history=None: "task",
+            stop_speaking=lambda: None,
+            last_spoken_text="",
+        )
+        service._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+        client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+        service._busy = True
+
+        async def _run() -> None:
+            with patch("tchiko.noca_live.noca_experiment_enabled", return_value=True):
+                with patch("tchiko.noca_live.try_noca_live_command") as mocked:
+                    await service._process_live_voice_utterance(
+                        client,  # type: ignore[arg-type]
+                        {"utterance_id": "b1", "client_transcript": "check disk space please"},
+                    )
+                    self.assertEqual(mocked.call_count, 0)
+            service._busy = False
+
+            def boom(*_a, **_k):
+                raise RuntimeError("record failed")
+
+            service.engine.record_turn = boom  # type: ignore[method-assign]
+            with patch("tchiko.noca_live.noca_experiment_enabled", return_value=True):
+                with patch(
+                    "tchiko.noca_live.try_noca_live_command",
+                    return_value=NocaTaskOutcome(handled=True, output="NOCA done", reason="completed"),
+                ):
+                    await service._process_live_voice_utterance(
+                        client,  # type: ignore[arg-type]
+                        {"utterance_id": "h1", "client_transcript": "check disk space please"},
+                    )
+
+        asyncio.run(_run())
+        self.assertEqual(prompts, [])
+
+    def test_rc_stop_desktop_speaks_with_the_new_epoch(self) -> None:
+        import asyncio
+
+        service, _sent = self._service()
+        spoken: list[tuple] = []
+
+        async def _speak(_client, text, uid, epoch, speak_on_host=False):
+            spoken.append((text, epoch, service._live_tts_epoch))
+
+        service._stream_rc_tts_async = _speak  # type: ignore[method-assign]
+        ve = SimpleNamespace(stop_speaking=lambda: None, last_spoken_text="")
+        service._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+        service.engine.stop_desktop_control = lambda: None  # type: ignore[method-assign]
+        client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+
+        asyncio.run(
+            service._process_live_voice_utterance(
+                client,  # type: ignore[arg-type]
+                {"utterance_id": "s1", "client_transcript": "stop desktop control"},
+            )
+        )
+        self.assertEqual(len(spoken), 1)
+        self.assertEqual(spoken[0][0], "Stopped desktop control.")
+        self.assertEqual(spoken[0][1], spoken[0][2])
 
 
 if __name__ == "__main__":

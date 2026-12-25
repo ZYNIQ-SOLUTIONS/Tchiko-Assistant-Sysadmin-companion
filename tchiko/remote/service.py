@@ -1326,10 +1326,15 @@ class RemoteControlService:
             )
             return
         if ctrl == "stop_desktop":
+            if my_epoch != self._live_tts_epoch:
+                return
             self._live_tts_epoch += 1
+            confirm_epoch = self._live_tts_epoch
             self.engine.stop_desktop_control()
             ve.stop_speaking()
-            await self._stream_rc_tts_async(client, "Stopped desktop control.", uid, my_epoch, speak_on_host=speak_on_host)
+            await self._stream_rc_tts_async(
+                client, "Stopped desktop control.", uid, confirm_epoch, speak_on_host=speak_on_host
+            )
             return
         if ctrl == "repeat_last":
             last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
@@ -1363,45 +1368,69 @@ class RemoteControlService:
                 await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
                 return
 
-        # 3. Optional NOCA path for unmatched tasks, then the current agent pipeline
-        try:
-            from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+        # 3. Optional NOCA path for unmatched tasks only
+        from tchiko.voice_engine import matched_live_desktop_command
 
-            if noca_experiment_enabled() and my_epoch == self._live_tts_epoch:
-                outcome = await asyncio.to_thread(
-                    try_noca_live_command,
-                    text,
-                    should_continue=lambda: my_epoch == self._live_tts_epoch,
-                )
-                if my_epoch != self._live_tts_epoch or client.ws.closed:
-                    return
-                if outcome.handled:
-                    spoken = (outcome.output or "Done.").splitlines()[0][:180]
-                    self.engine.record_turn("user", text)
-                    self.engine.record_turn("assistant", outcome.output or spoken)
-                    await self._send_encrypted(
-                        client,
-                        {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()},
-                    )
-                    await self._send_encrypted(
-                        client,
-                        {
-                            "type": "reply_complete",
-                            "text": outcome.output or spoken,
-                            "tools": 0,
-                            "elapsed_sec": 0.1,
-                            "cwd": self._display_cwd(),
-                            "ts": _now_hm(),
-                        },
-                    )
-                    await self._stream_rc_tts_async(
-                        client, spoken, uid, my_epoch, speak_on_host=speak_on_host
-                    )
-                    return
-                if outcome.reason == "live turn superseded":
-                    return
-        except Exception:
-            pass
+        offer_noca = intent != "talk" and not matched_live_desktop_command(text)
+        if offer_noca:
+            try:
+                from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+
+                if noca_experiment_enabled() and my_epoch == self._live_tts_epoch:
+                    if self._busy:
+                        await self._send_encrypted(
+                            client,
+                            {
+                                "type": "live_voice_stage",
+                                "utterance_id": uid,
+                                "stage": "busy",
+                                "detail": "Still finishing previous task…",
+                            },
+                        )
+                        return
+                    self._busy = True
+                    try:
+                        outcome = await asyncio.to_thread(
+                            try_noca_live_command,
+                            text,
+                            should_continue=lambda: my_epoch == self._live_tts_epoch,
+                        )
+                    finally:
+                        self._busy = False
+                    if my_epoch != self._live_tts_epoch or client.ws.closed:
+                        return
+                    if outcome.handled:
+                        spoken = (outcome.output or "Done.").splitlines()[0][:180]
+                        try:
+                            self.engine.record_turn("user", text)
+                            self.engine.record_turn("assistant", outcome.output or spoken)
+                            await self._send_encrypted(
+                                client,
+                                {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()},
+                            )
+                            await self._send_encrypted(
+                                client,
+                                {
+                                    "type": "reply_complete",
+                                    "text": outcome.output or spoken,
+                                    "tools": 0,
+                                    "elapsed_sec": 0.1,
+                                    "cwd": self._display_cwd(),
+                                    "ts": _now_hm(),
+                                },
+                            )
+                            await self._stream_rc_tts_async(
+                                client, spoken, uid, my_epoch, speak_on_host=speak_on_host
+                            )
+                        except Exception:
+                            # The NOCA task already ran; do not start the local agent for the same transcript.
+                            pass
+                        return
+                    if outcome.reason == "live turn superseded":
+                        return
+            except Exception:
+                # NOCA could not take the command, so the current agent path can continue.
+                pass
 
         # 4. Actionable task (or fallback if local casual model is offline) -> full agent pipeline
         if self._busy:

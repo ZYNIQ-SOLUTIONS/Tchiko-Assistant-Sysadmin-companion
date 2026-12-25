@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -96,17 +97,65 @@ def _task_timeout_seconds() -> float:
     return max(5.0, min(value, 600.0))
 
 
-def _run_noca(args: Sequence[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+class _NocaCallCancelled(Exception):
+    """Raised when a live turn is superseded during a blocking NOCA CLI call."""
+
+
+def _run_noca(
+    args: Sequence[str],
+    timeout: float = 20.0,
+    should_continue: Optional[Callable[[], bool]] = None,
+) -> subprocess.CompletedProcess[str]:
     binary = noca_bin()
     if not binary:
         raise FileNotFoundError("noca CLI is not installed")
-    return subprocess.run(
-        [binary, *args],
-        capture_output=True,
+    command = [binary, *args]
+    if should_continue is None:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
-        check=False,
+        start_new_session=True,
     )
+
+    def _kill_group() -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+
+    deadline = time.monotonic() + timeout
+    stdout = ""
+    stderr = ""
+    try:
+        while True:
+            if not should_continue():
+                _kill_group()
+                stdout, stderr = proc.communicate()
+                raise _NocaCallCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_group()
+                stdout, stderr = proc.communicate()
+                raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                return subprocess.CompletedProcess(command, proc.returncode or 0, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_group()
+            proc.communicate()
 
 
 def probe_noca_runtime() -> Dict[str, Any]:
@@ -226,10 +275,6 @@ def _task_state(payload: Dict[str, Any], raw: str) -> str:
     return ""
 
 
-def _cli_error_text(proc: subprocess.CompletedProcess[str]) -> str:
-    return (proc.stderr or proc.stdout or "").strip()
-
-
 def _stop_noca_task(sandbox: str, task_id: str) -> None:
     try:
         _run_noca(["task", "stop", sandbox, "--task-id", task_id], timeout=15.0)
@@ -242,7 +287,9 @@ def _started_outcome(
     reason: str,
     output: str = "",
 ) -> NocaTaskOutcome:
-    text = (output or "").strip() or f"NOCA task {task_id} {reason}."
+    text = (output or "").strip()
+    if not text or text.startswith("{") or text.startswith("["):
+        text = f"NOCA task {task_id} {reason}."
     return NocaTaskOutcome(handled=True, output=text, reason=reason, task_id=task_id)
 
 
@@ -295,7 +342,11 @@ def try_noca_live_command(
         start = _run_noca(
             ["task", "start", sandbox, "--task-id", task_id, "--query", text],
             timeout=30.0,
+            should_continue=should_continue,
         )
+    except _NocaCallCancelled:
+        _stop_noca_task(sandbox, task_id)
+        return _started_outcome(task_id, "live turn superseded")
     except subprocess.TimeoutExpired:
         _stop_noca_task(sandbox, task_id)
         return _started_outcome(task_id, "noca task start timed out")
@@ -308,34 +359,34 @@ def try_noca_live_command(
 
     deadline = time.monotonic() + _task_timeout_seconds()
     last_status = ""
-    last_status_raw = ""
     while time.monotonic() < deadline:
         if should_continue is not None and not should_continue():
             _stop_noca_task(sandbox, task_id)
-            return _started_outcome(task_id, "live turn superseded", last_status_raw)
+            return _started_outcome(task_id, "live turn superseded")
         try:
             status_proc = _run_noca(
                 ["-o", "json", "task", "status", sandbox, "--task-id", task_id],
                 timeout=15.0,
+                should_continue=should_continue,
             )
+        except _NocaCallCancelled:
+            _stop_noca_task(sandbox, task_id)
+            return _started_outcome(task_id, "live turn superseded")
         except (OSError, subprocess.TimeoutExpired) as exc:
             _stop_noca_task(sandbox, task_id)
             return _started_outcome(
                 task_id,
                 f"noca task status failed: {exc}",
-                last_status_raw,
             )
         if status_proc.returncode != 0:
             _stop_noca_task(sandbox, task_id)
             return _started_outcome(
                 task_id,
                 f"noca task status exited {status_proc.returncode}",
-                last_status_raw or _cli_error_text(status_proc),
             )
         raw_status = (status_proc.stdout or "").strip()
         payload = _parse_cli_payload(raw_status)
         last_status = _task_state(payload, raw_status)
-        last_status_raw = raw_status
         if last_status in _TERMINAL_STATES:
             break
         if last_status in _APPROVAL_STATES or last_status in _OCCUPIED_STATES:
@@ -362,28 +413,29 @@ def try_noca_live_command(
         return _started_outcome(
             task_id,
             f"noca task timed out in state {last_status or 'unknown'}",
-            last_status_raw,
         )
 
     if should_continue is not None and not should_continue():
-        return _started_outcome(task_id, "live turn superseded", last_status_raw)
+        return _started_outcome(task_id, "live turn superseded")
 
     try:
         result_proc = _run_noca(
             ["-o", "json", "task", "result", sandbox, "--task-id", task_id],
             timeout=15.0,
+            should_continue=should_continue,
         )
+    except _NocaCallCancelled:
+        _stop_noca_task(sandbox, task_id)
+        return _started_outcome(task_id, "live turn superseded")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return _started_outcome(
             task_id,
             f"noca task result failed: {exc}",
-            last_status_raw,
         )
     if result_proc.returncode != 0:
         return _started_outcome(
             task_id,
             f"noca task result exited {result_proc.returncode}",
-            last_status_raw,
         )
     raw_result = (result_proc.stdout or "").strip()
     output = _result_text(_parse_cli_payload(raw_result), raw_result) or last_status or "Done."
