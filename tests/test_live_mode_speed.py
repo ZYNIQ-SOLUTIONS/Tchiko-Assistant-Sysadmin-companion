@@ -714,6 +714,53 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         self.assertEqual(app._live_voice_turn, 4)
         self.assertEqual(app._last_voice_utterance_gen, 5)
 
+    def test_finished_transcript_survives_next_utterance_onset(self) -> None:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app._last_voice_utterance_gen = 4
+        app._active_voice_stream = None
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(utterance_gen=6), is_active=True)
+        app.assistant_win = SimpleNamespace(record_live_log=lambda *_args, **_kwargs: None)
+        stopped: list[str] = []
+        spoken: list[str] = []
+        app.voice_engine = SimpleNamespace(
+            stop_speaking=lambda: stopped.append("stop"),
+            speak=lambda text, **_kwargs: spoken.append(text),
+            is_active=False,
+        )
+        app.engine = SimpleNamespace(stop_desktop_control=lambda: stopped.append("desktop"))
+        app._bump_live_voice_turn = lambda: 6  # type: ignore[method-assign]
+
+        app._on_voice_transcript("stop talking", 5)
+        self.assertEqual(stopped, ["stop"])
+        self.assertEqual(app._last_voice_utterance_gen, 5)
+
+        app.live_mode.upgrade.utterance_gen = 7
+        app._on_voice_transcript("stop desktop control", 6)
+        self.assertEqual(stopped, ["stop", "desktop"])
+        self.assertEqual(spoken, ["Stopped."])
+        self.assertEqual(app._last_voice_utterance_gen, 6)
+
+    def test_buffered_command_survives_empty_follow_up_burst(self) -> None:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app._last_voice_utterance_gen = 3
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(utterance_gen=5))
+        app.assistant_win = None
+
+        # The later burst advanced the live generation, but no newer transcript
+        # was accepted, so the buffered command is still eligible.
+        self.assertFalse(app._voice_transcript_is_stale(4))
+        self.assertEqual(app._last_voice_utterance_gen, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
