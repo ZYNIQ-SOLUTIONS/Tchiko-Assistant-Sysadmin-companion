@@ -15,6 +15,7 @@ session piped directly into GStreamer (`Gst-1.0` + `pipewiresrc` -> `jpegenc` ->
 from __future__ import annotations
 
 import io
+import logging
 import os
 import threading
 import time
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 from .config_manager import PROJECT_ROOT
+
+_log = logging.getLogger("tchiko.screen_stream")
 
 RESTORE_TOKEN_PATH = PROJECT_ROOT / "config" / "screencast_token.txt"
 
@@ -331,7 +334,7 @@ class LiveScreenStream:
                 None,
             )
         except Exception:
-            pass
+            _log.debug("ScreenCast portal session close failed", exc_info=True)
 
     def stop(self) -> None:
         """Stop GStreamer pipeline, close PipeWire remote fd, and close the portal session."""

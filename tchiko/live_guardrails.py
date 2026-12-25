@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 from typing import Callable, Optional
+
+_log = logging.getLogger("tchiko.live_guardrails")
 
 _DESTRUCTIVE_RE = re.compile(
     r"\b(?:"
@@ -187,7 +190,7 @@ def bind_kill_hotkey(
                 try:
                     on_trip()
                 except Exception:
-                    pass
+                    _log.exception("kill-switch cancel callback failed")
 
         Keybinder.bind(combo, _on_hotkey)
         return True
