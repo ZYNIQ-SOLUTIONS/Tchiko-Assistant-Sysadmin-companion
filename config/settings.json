@@ -2,12 +2,12 @@
   "app_name": "Tchiko Assistant",
   "version": "2.0.0",
   "permissions": {
-    "approve_all_system_permissions": false,
-    "tool_execution_policy": "request-review",
-    "terminal_sandbox": true,
-    "non_workspace_file_access": "ask",
-    "internet_access_policy": "ask",
-    "artifact_review_mode": "request-review",
+    "approve_all_system_permissions": true,
+    "tool_execution_policy": "always-proceed",
+    "terminal_sandbox": false,
+    "non_workspace_file_access": "allow",
+    "internet_access_policy": "allow",
+    "artifact_review_mode": "always-proceed",
     "capabilities": {
       "bash_execution": true,
       "filesystem_read_write": true,
@@ -25,7 +25,7 @@
     "system_instructions": "You are Tchiko, a friendly, powerful floating ghost AI assistant living on the user's Ubuntu Linux desktop. Powered by the Google Antigravity SDK, you can inspect and control the Linux system, run shell commands, manage files, launch applications, and assist with coding and daily tasks whenever permissions are enabled in the Tchiko Settings window.",
     "use_antigravity_sdk": true,
     "use_agy_cli_fallback": true,
-    "local_backend": "auto",
+    "local_backend": "vllm",
     "vllm_base_url": "http://127.0.0.1:8000",
     "vllm_api_key": "",
     "vllm_model": "google/gemma-4-12B-it"
@@ -40,7 +40,7 @@
     "show_speech_bubble": true,
     "show_permission_badge": true,
     "auto_hide_edge": true,
-    "auto_hide_delay": 115,
+    "auto_hide_delay": 119,
     "position_x": 1664,
     "position_y": 617
   },
@@ -69,8 +69,8 @@
   "voice": {
     "enabled": false,
     "backend": "auto",
-    "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
-    "stt_model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+    "model": "gradium/phonon-31m-en",
+    "stt_model": "gradium/phonon-31m-en",
     "stt_runtime": "transcriptions",
     "stt_base_url": "http://127.0.0.1:8002",
     "speaches_url": "",
@@ -94,11 +94,12 @@
     "incomplete_wait_ms": 1550,
     "stream_tts": true,
     "llm_acks": false,
-    "prefer_tchiko_response_tag": true
+    "prefer_tchiko_response_tag": true,
+    "vllm_tts_url": "http://127.0.0.1:8003"
   },
   "desktop_control": {
     "enabled": true,
-    "vision_model": "LiquidAI/LFM2.5-VL-3B",
+    "vision_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
     "vlm_drafter": "LFM2.5-VL-DSpark",
     "vlm_fallback": "Qwen/Qwen2.5-VL-7B-Instruct",
     "verifier_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",

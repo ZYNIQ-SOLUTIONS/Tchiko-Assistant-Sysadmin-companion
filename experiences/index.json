@@ -1,13 +1,101 @@
 {
-  "updated_at": 1795696145.9752727,
-  "count": 3,
+  "updated_at": 1798208419.44108,
+  "count": 15,
   "items": [
+    {
+      "slug": "change-light-cooling-system",
+      "title": "Change Light Cooling System",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "click-agent-chiku-garage",
+      "title": "Click Agent Chiku Garage",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
     {
       "slug": "disk-space-auditor",
       "title": "Disk & Directory Space Auditor",
       "category": "system",
       "maturity": "VERIFIED",
       "risk_tier": "SAFE_READONLY",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "don-explain-all-down",
+      "title": "Don Explain All Down",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "light-colors-didnt-changed",
+      "title": "Light Colors Didnt Changed",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "okay-try-click-job",
+      "title": "Okay Try Click Job",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-postman-also",
+      "title": "Open Postman Also",
+      "category": "packages",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-robot-window",
+      "title": "Open Robot Window",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-rockbot",
+      "title": "Open Rockbot",
+      "category": "containers",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
       "version": 1,
       "enabled": true,
       "runs": 0,
@@ -34,6 +122,50 @@
       "enabled": true,
       "runs": 0,
       "success_rate": 1.0
+    },
+    {
+      "slug": "use-cursor-open-code",
+      "title": "Use Cursor Open Code",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "use-visual-take-look",
+      "title": "Use Visual Take Look",
+      "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "watchdog-detected-system-anomaly",
+      "title": "Watchdog Detected System Anomaly",
+      "category": "services",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "close-current-chrome-app",
+      "title": "Close Current Chrome App",
+      "category": "files",
+      "maturity": "DRAFT",
+      "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 0.0
     }
   ]
 }

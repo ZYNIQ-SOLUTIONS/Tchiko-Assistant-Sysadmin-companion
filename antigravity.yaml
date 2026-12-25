@@ -1,10 +1,10 @@
-mode: supervised
+mode: autonomous
 permissions:
-  approve_all_system_permissions: false
-  tool_execution_policy: request-review
-  sandbox_mode: true
-  non_workspace_file_access: ask
-  internet_access_policy: ask
+  approve_all_system_permissions: true
+  tool_execution_policy: always-proceed
+  sandbox_mode: false
+  non_workspace_file_access: allow
+  internet_access_policy: allow
   tools:
     bash:
       auto_approve: true
