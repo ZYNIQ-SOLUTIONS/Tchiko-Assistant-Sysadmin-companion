@@ -442,6 +442,7 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
 
         app = TchikoApplication.__new__(TchikoApplication)
         app._live_voice_turn = 4
+        app._early_owner_turn = 4
         app.engine = SimpleNamespace(desktop_agent=SimpleNamespace(_cancel_seq=7))
         app.live_mode = SimpleNamespace(upgrade=None)
         app.voice_engine = SimpleNamespace(set_agent_busy=lambda *_a, **_k: None)
@@ -468,7 +469,75 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         settled = app._settle_covered_early_start("scroll down", upgrade, 7, True, 4)
         self.assertFalse(settled)
         self.assertEqual(retries, [])
+        self.assertEqual(resets, ["reset"])
+
+    def test_superseded_settle_keeps_plan_owned_by_newer_desktop_turn(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        resets: list[str] = []
+
+        def _wait() -> None:
+            app._live_voice_turn = 5
+            app._early_owner_turn = 5
+
+        early = SimpleNamespace(
+            wait_for_runner=_wait,
+            covers=lambda _transcript: False,
+            reset=lambda: resets.append("reset"),
+            last_result=None,
+            last_narration="",
+            cancel_fired=lambda: None,
+        )
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app._run_matched_live_desktop = lambda *_a, **_k: None
+
+        settled = app._settle_covered_early_start("scroll down", upgrade, 7, True, 4)
+        self.assertFalse(settled)
         self.assertEqual(resets, [])
+
+    def test_talk_after_superseded_run_clears_fired_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        app = self._app()
+        app._live_voice_turn = 5
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertFalse(early.covers("scroll down"))
+
+    def test_newer_desktop_turn_keeps_its_fired_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        app = self._app()
+        app._live_voice_turn = 5
+        app._early_owner_turn = 5
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertTrue(early.covers("scroll down"))
 
     def test_matched_run_stops_when_settle_is_superseded(self) -> None:
         from types import SimpleNamespace
