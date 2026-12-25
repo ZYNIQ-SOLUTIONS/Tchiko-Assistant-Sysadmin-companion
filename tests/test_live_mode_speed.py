@@ -143,19 +143,25 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
         self.assertIsNone(classify_early_start("delete the file"))
         self.assertIsNone(classify_early_start("sudo rm -rf /tmp/x"))
 
-    def test_complete_mouse_partial_early_starts_desktop_goal(self) -> None:
+    def test_mouse_partials_do_not_early_start_vision_clicks(self) -> None:
         self.assertIsNone(classify_early_start("click on the"))
-        plan = classify_early_start("click on the settings icon")
-        self.assertIsNotNone(plan)
-        assert plan is not None
-        self.assertEqual(plan["kind"], "desktop_goal")
+        self.assertIsNone(classify_early_start("click on the settings"))
+        self.assertIsNone(classify_early_start("click on the settings icon"))
         ran: list[str] = []
         ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
         self.assertIsNone(ctl.consider("click on the settings icon"))
-        fired = ctl.consider("click on the settings icon")
+        self.assertIsNone(ctl.consider("click on the settings icon"))
+        self.assertEqual(ran, [])
+        self.assertFalse(ctl.covers("click on the settings icon"))
+
+    def test_agreed_instant_covers_final_transcript(self) -> None:
+        ran: list[str] = []
+        ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
+        self.assertIsNone(ctl.consider("scroll down"))
+        fired = ctl.consider("scroll down")
         self.assertIsNotNone(fired)
-        self.assertEqual(ran, ["click on the settings icon"])
-        self.assertTrue(ctl.covers("click on the settings icon"))
+        self.assertEqual(ran, ["scroll down"])
+        self.assertTrue(ctl.covers("scroll down"))
 
     def test_smart_launcher_phrase_is_eligible_after_agreement(self) -> None:
         launched: List[List[str]] = []

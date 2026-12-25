@@ -15,7 +15,7 @@ from tchiko.conversation import (
     parse_tchiko_response_tag,
     strip_tchiko_response_tags,
 )
-from tchiko.desktop_agent import DesktopInputController, DesktopVisionAgent
+from tchiko.desktop_agent import DesktopInputController, DesktopVisionAgent, unpack_gdk_pointer_xy
 from tchiko.system_tools import LinuxSystemToolkit
 from tchiko.virtual_cursor import VirtualRedCursor, _hex_to_rgb
 
@@ -111,6 +111,13 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
         self.assertEqual(events[0], ("click", 0.5, 0.25))
         self.assertEqual(events[1], ("right_click", 0.1, 0.9))
         self.assertEqual(events[2], ("drag", 0.75, 0.8))
+
+    def test_unpack_gdk_pointer_xy_handles_gtk3_and_xy_tuples(self) -> None:
+        self.assertEqual(unpack_gdk_pointer_xy((object(), 192, 108)), (192.0, 108.0))
+        self.assertEqual(unpack_gdk_pointer_xy((960.0, 540.0)), (960.0, 540.0))
+        self.assertEqual(unpack_gdk_pointer_xy((None, 10, 20, 0)), (10.0, 20.0))
+        self.assertIsNone(unpack_gdk_pointer_xy(None))
+        self.assertIsNone(unpack_gdk_pointer_xy((1,)))
 
     def test_preserve_system_pointer_restores_after_click(self) -> None:
         restored: list[tuple[float, float]] = []

@@ -165,6 +165,29 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+def unpack_gdk_pointer_xy(pos: Any) -> Optional[Tuple[float, float]]:
+    """Parse Gdk.Device.get_position() / get_pointer() into ``(x, y)`` pixels.
+
+    GTK3 ``Device.get_position`` returns ``(screen, x, y)``. Some bindings
+    return ``(x, y)``. A four-tuple is treated as ``(screen_or_window, x, y, …)``.
+    """
+    if pos is None:
+        return None
+    if not isinstance(pos, (tuple, list)):
+        return None
+    n = len(pos)
+    try:
+        if n == 2:
+            x, y = pos[0], pos[1]
+        elif n >= 3:
+            x, y = pos[1], pos[2]
+        else:
+            return None
+        return float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+
+
 _TERMINAL_KEYWORDS = (
     "terminal", "ptyxis", "kitty", "alacritty", "konsole", "terminator",
     "wezterm", "tilix", "xterm", "gnome-terminal", "bash", "zsh",
@@ -650,11 +673,13 @@ class DesktopInputController:
                 seat = display.get_default_seat()
                 pointer = seat.get_pointer() if seat is not None else None
                 if pointer is not None:
-                    _win, x, y, _mods = pointer.get_position()
-                    return (
-                        max(0.0, min(1.0, float(x) / float(sw))),
-                        max(0.0, min(1.0, float(y) / float(sh))),
-                    )
+                    xy = unpack_gdk_pointer_xy(pointer.get_position())
+                    if xy is not None:
+                        x, y = xy
+                        return (
+                            max(0.0, min(1.0, float(x) / float(sw))),
+                            max(0.0, min(1.0, float(y) / float(sh))),
+                        )
         except Exception:
             _log.debug("GDK pointer query failed", exc_info=True)
         if shutil.which("xdotool"):
@@ -1535,7 +1560,7 @@ class DesktopVisionAgent:
                             return ToolResult(ok=True, title="Playwright DOM", output=str(info), exit_code=0)
             except Exception:
                 _log.debug("Playwright DOM shortcut failed", exc_info=True)
-        if bool(dc_cfg.get("use_atspi_invoke", False)) or bool(dc_cfg.get("show_virtual_cursor", False)):
+        if bool(dc_cfg.get("use_atspi_invoke", False)):
             try:
                 sw, sh = get_screen_size()
                 _title, elements = self.ui_tree.snapshot_active_window(sw, sh)
@@ -1943,7 +1968,7 @@ class DesktopVisionAgent:
         self._controller.preserve_system_pointer = red_cursor
         if red_cursor:
             self._controller._emit_cursor("show", 0.5, 0.5, "live")
-        use_atspi_invoke = (bool(dc_cfg.get("use_atspi_invoke", False)) or red_cursor) and not is_remote
+        use_atspi_invoke = bool(dc_cfg.get("use_atspi_invoke", False)) and not is_remote
         start_t = time.monotonic()
         upgrade = getattr(self, "live_upgrade", None)
         if upgrade is not None:
