@@ -245,7 +245,7 @@ class EarlyStartController:
         except Exception:
             _log.debug("early-start process terminate failed", exc_info=True)
 
-    def consider(self, partial: str) -> Optional[Dict[str, Any]]:
+    def consider(self, partial: str, generation: Optional[int] = None) -> Optional[Dict[str, Any]]:
         plan = classify_early_start(partial)
         if plan is None:
             self._pending_key = ""
@@ -274,7 +274,7 @@ class EarlyStartController:
         self._fired_plan = plan
         self._plan_seq += 1
         self._fired_seq = self._plan_seq
-        self._fired_gen = int(self._utterance_gen)
+        self._fired_gen = int(self._utterance_gen if generation is None else generation)
         self._in_flight_key = key
         self._runner_done.clear()
         result: Any = None

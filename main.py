@@ -544,7 +544,7 @@ class TchikoApplication:
         if hasattr(self, "assistant_win"):
             self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
 
-    def _on_voice_transcript(self, transcript: str) -> None:
+    def _on_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         import threading
         from tchiko.voice_engine import detect_instant_voice_control
@@ -595,7 +595,7 @@ class TchikoApplication:
             if gate == "abort":
                 self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
                 return
-            turn_gen = int(getattr(self.voice_engine, "last_turn_utterance_gen", 0) or 0)
+            turn_gen = int(utterance_gen or 0)
             upgrade.on_final_turn(turn_gen)
             upgrade.flash_reticle(transcript[:40] or "target")
             try:
@@ -612,7 +612,7 @@ class TchikoApplication:
         from tchiko.voice_engine import matched_live_desktop_command
 
         turn_id = self._bump_live_voice_turn()
-        turn_gen = int(getattr(self.voice_engine, "last_turn_utterance_gen", 0) or 0)
+        turn_gen = int(utterance_gen or 0)
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
             self._claim_early_owner(turn_id, upgrade_rt, turn_gen)

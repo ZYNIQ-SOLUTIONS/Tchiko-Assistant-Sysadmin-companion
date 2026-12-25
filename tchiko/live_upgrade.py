@@ -64,6 +64,8 @@ class LiveUpgradeRuntime:
         self._partials_open = True
         self._utterance_gen = 0
         self._lock = threading.Lock()
+        # Held across early-start launches. The microphone loop must not wait on it.
+        self._launch_lock = threading.Lock()
         enable_pyautogui_failsafe()
 
     @property
@@ -105,9 +107,10 @@ class LiveUpgradeRuntime:
             _log.debug("kill-hotkey desktop cancel failed", exc_info=True)
 
     def stop(self) -> None:
-        with self._lock:
-            self._started = False
-            self._partials_open = False
+        with self._launch_lock:
+            with self._lock:
+                self._started = False
+                self._partials_open = False
             self.early.reset()
         invalidate_model_probe_cache()
         self.ring.stop()
@@ -132,16 +135,24 @@ class LiveUpgradeRuntime:
             _log.debug("desktop_automation capability check failed", exc_info=True)
             return False
 
-    def on_speech_onset(self) -> None:
-        """Warm vision and the red cursor as soon as the user starts talking."""
-        if not self._started or self.kill.tripped:
-            return
+    def begin_utterance(self) -> int:
+        """Advance the utterance generation and reopen partials.
+
+        This only takes the short state lock, so the microphone loop can bind a
+        new utterance without waiting for an in-flight early-start action.
+        """
         with self._lock:
             if not self._started or self.kill.tripped:
-                return
+                return int(self._utterance_gen)
             self._utterance_gen += 1
             self._partials_open = True
             self.early.set_utterance_gen(self._utterance_gen)
+            return int(self._utterance_gen)
+
+    def warm_speech_onset(self) -> None:
+        """Warm vision and the red cursor after an utterance has already begun."""
+        if not self._started or self.kill.tripped:
+            return
         self.reflect.touch()
         try:
             self.ring.latest()
@@ -162,7 +173,16 @@ class LiveUpgradeRuntime:
             except Exception:
                 _log.debug("speech-onset red cursor show failed", exc_info=True)
 
-    def on_partial_transcript(self, text: str) -> Optional[Dict[str, str]]:
+    def on_speech_onset(self) -> None:
+        """Begin the next utterance and warm vision as soon as the user starts talking."""
+        if not self._started or self.kill.tripped:
+            return
+        self.begin_utterance()
+        self.warm_speech_onset()
+
+    def on_partial_transcript(
+        self, text: str, generation: Optional[int] = None
+    ) -> Optional[Dict[str, str]]:
         live_cfg = self._live_cfg()
         if not bool(live_cfg.get("early_start", True)):
             return None
@@ -171,23 +191,29 @@ class LiveUpgradeRuntime:
         if not self._desktop_automation_allowed():
             return None
         self.reflect.touch()
-        # Recheck under the same lock stop() uses so a launch cannot land after stop returns.
-        with self._lock:
-            if not self._started or self.kill.tripped:
-                return None
-            if not bool(self._live_cfg().get("early_start", True)):
-                return None
-            if not self._partials_open:
-                return None
-            if self.desktop_agent is not None:
-                agent = self.desktop_agent
-                accepted_seq = agent._cancel_seq
+        # Launch lock is separate from the state lock so speech onset can bind a
+        # new utterance while an early action is still running. stop() takes the
+        # launch lock before returning, so a launch cannot land after stop.
+        with self._launch_lock:
+            with self._lock:
+                if not self._started or self.kill.tripped:
+                    return None
+                if not bool(self._live_cfg().get("early_start", True)):
+                    return None
+                if not self._partials_open:
+                    return None
+                if generation is not None and int(generation) != int(self._utterance_gen):
+                    return None
+                bound_gen = int(self._utterance_gen if generation is None else generation)
+                if self.desktop_agent is not None:
+                    agent = self.desktop_agent
+                    accepted_seq = agent._cancel_seq
 
-                def _run_instant(goal: str, seq: int = accepted_seq) -> Any:
-                    return agent.run_goal(goal, cancel_seq=seq)
+                    def _run_instant(goal: str, seq: int = accepted_seq) -> Any:
+                        return agent.run_goal(goal, cancel_seq=seq)
 
-                self.early._action_runner = _run_instant
-            plan = self.early.consider(text)
+                    self.early._action_runner = _run_instant
+            plan = self.early.consider(text, generation=bound_gen)
             if plan is not None:
                 self.speech_timer.mark_first_action(early_start=True)
             return plan

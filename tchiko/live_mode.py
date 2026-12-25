@@ -468,11 +468,11 @@ class LiveModeController:
         if self.upgrade is None or not self._active:
             return
         try:
-            self.upgrade.on_speech_onset()
+            self.upgrade.warm_speech_onset()
         except Exception:
             _log.debug("speech onset upgrade hook failed", exc_info=True)
 
-    def _on_partial_transcript(self, text: str) -> None:
+    def _on_partial_transcript(self, text: str, generation: Optional[int] = None) -> None:
         cleaned = (text or "").strip()
         if cleaned:
             try:
@@ -484,7 +484,7 @@ class LiveModeController:
         if self.upgrade is None or not self._active:
             return
         try:
-            self.upgrade.on_partial_transcript(text)
+            self.upgrade.on_partial_transcript(text, generation)
         except Exception:
             _log.debug("partial transcript upgrade hook failed", exc_info=True)
 
