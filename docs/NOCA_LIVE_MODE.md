@@ -79,11 +79,14 @@ Because a task never started, this branch has **no measured Live Mode latency**.
    `noca gateway start`, a linked sandbox, and `TCHIKO_NOCA_SANDBOX`.
 3. Leave matched desktop commands and instant voice controls on the current
    path even when the flag is on.
-4. If NOCA cannot start a task, fall back to the current unmatched path.
-5. Use Gemini speech only when `TCHIKO_LIVE_GEMINI_SPEECH=1` **and**
+4. Offer NOCA only for unmatched tasks. Casual talk stays on the current voice path, including Tchiko RC Live Mode.
+5. If NOCA cannot start a task, fall back to the current unmatched path. After a task starts, keep that transcript on the NOCA path even if status, result, timeout, or approval handling fails.
+6. If a newer live turn or stop-desktop control supersedes the waiting command, stop the NOCA task and do not speak or record the stale result.
+7. Treat CLI status/result failures as errors. The documented approval state is `awaiting_feedback`. Live Mode cannot approve tools, so that task is stopped and the sandbox slot is released.
+8. Use Gemini speech only when `TCHIKO_LIVE_GEMINI_SPEECH=1` **and**
    `GEMINI_API_KEY` is already in the environment. If the key is missing, skip
    Gemini and keep the current STT/TTS path.
-6. Treat Gemini Transcribe 1 as clip transcription, not streaming STT. Instant
+9. Treat Gemini Transcribe 1 as clip transcription, not streaming STT. Instant
    replies would still need a later Live API pass (`gemini-transcribe-live-1`
    or a Live voice model) after a key is available. TTS uses
    `gemini-3.8-flash-lite-tts` through `POST /v1beta/interactions`.

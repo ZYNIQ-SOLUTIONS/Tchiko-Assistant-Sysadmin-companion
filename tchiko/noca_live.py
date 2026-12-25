@@ -27,7 +27,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 _log = logging.getLogger("tchiko.noca_live")
 
@@ -42,7 +42,11 @@ _DOCUMENTED_COMMANDS = (
     "noca task status <sandbox> --task-id <id>",
     "noca task result <sandbox> --task-id <id>",
     "noca task events <sandbox> --task-id <id>",
+    "noca task stop <sandbox> --task-id <id>",
 )
+_TERMINAL_STATES = {"completed", "succeeded", "failed", "stopped"}
+_APPROVAL_STATES = {"awaiting_feedback", "awaiting_input", "waiting", "requires_action"}
+_OCCUPIED_STATES = {"paused", "interrupted"}
 
 
 def _env_flag(name: str) -> bool:
@@ -205,10 +209,41 @@ def _task_state(payload: Dict[str, Any], raw: str) -> str:
             if isinstance(value, str) and value.strip():
                 return value.strip().lower()
     lowered = (raw or "").lower()
-    for token in ("completed", "succeeded", "failed", "stopped", "waiting"):
+    for token in (
+        "awaiting_feedback",
+        "awaiting_input",
+        "completed",
+        "succeeded",
+        "failed",
+        "stopped",
+        "waiting",
+        "requires_action",
+        "paused",
+        "interrupted",
+    ):
         if token in lowered:
             return token
     return ""
+
+
+def _cli_error_text(proc: subprocess.CompletedProcess[str]) -> str:
+    return (proc.stderr or proc.stdout or "").strip()
+
+
+def _stop_noca_task(sandbox: str, task_id: str) -> None:
+    try:
+        _run_noca(["task", "stop", sandbox, "--task-id", task_id], timeout=15.0)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        _log.debug("NOCA task stop failed", exc_info=True)
+
+
+def _started_outcome(
+    task_id: str,
+    reason: str,
+    output: str = "",
+) -> NocaTaskOutcome:
+    text = (output or "").strip() or f"NOCA task {task_id} {reason}."
+    return NocaTaskOutcome(handled=True, output=text, reason=reason, task_id=task_id)
 
 
 def _result_text(payload: Dict[str, Any], raw: str) -> str:
@@ -225,11 +260,16 @@ def _result_text(payload: Dict[str, Any], raw: str) -> str:
     return (raw or "").strip()
 
 
-def try_noca_live_command(query: str) -> NocaTaskOutcome:
+def try_noca_live_command(
+    query: str,
+    should_continue: Optional[Callable[[], bool]] = None,
+) -> NocaTaskOutcome:
     """Run one unmatched Live Mode command through documented NOCA task commands.
 
-    Returns ``handled=False`` when the flag is off or NOCA cannot take the
-    command, so the existing Live Mode path can continue unchanged.
+    Returns ``handled=False`` only when the experiment is off, the runtime is
+    not ready, or ``noca task start`` itself fails. Once start succeeds, later
+    status, result, timeout, approval, or cancel outcomes stay ``handled=True``
+    so the caller does not run the same transcript again.
     """
     text = (query or "").strip()
     if not noca_experiment_enabled():
@@ -248,12 +288,18 @@ def try_noca_live_command(query: str) -> NocaTaskOutcome:
 
     sandbox = noca_sandbox()
     task_id = _new_task_id()
+    if should_continue is not None and not should_continue():
+        return NocaTaskOutcome(handled=False, reason="live turn superseded", task_id=task_id)
+
     try:
         start = _run_noca(
             ["task", "start", sandbox, "--task-id", task_id, "--query", text],
             timeout=30.0,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        _stop_noca_task(sandbox, task_id)
+        return _started_outcome(task_id, "noca task start timed out")
+    except OSError as exc:
         return NocaTaskOutcome(handled=False, reason=f"noca task start failed: {exc}", task_id=task_id)
 
     if start.returncode != 0:
@@ -262,37 +308,65 @@ def try_noca_live_command(query: str) -> NocaTaskOutcome:
 
     deadline = time.monotonic() + _task_timeout_seconds()
     last_status = ""
+    last_status_raw = ""
     while time.monotonic() < deadline:
+        if should_continue is not None and not should_continue():
+            _stop_noca_task(sandbox, task_id)
+            return _started_outcome(task_id, "live turn superseded", last_status_raw)
         try:
             status_proc = _run_noca(
                 ["-o", "json", "task", "status", sandbox, "--task-id", task_id],
                 timeout=15.0,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return NocaTaskOutcome(
-                handled=False,
-                reason=f"noca task status failed: {exc}",
-                task_id=task_id,
+            _stop_noca_task(sandbox, task_id)
+            return _started_outcome(
+                task_id,
+                f"noca task status failed: {exc}",
+                last_status_raw,
             )
-        raw_status = (status_proc.stdout or status_proc.stderr or "").strip()
+        if status_proc.returncode != 0:
+            _stop_noca_task(sandbox, task_id)
+            return _started_outcome(
+                task_id,
+                f"noca task status exited {status_proc.returncode}",
+                last_status_raw or _cli_error_text(status_proc),
+            )
+        raw_status = (status_proc.stdout or "").strip()
         payload = _parse_cli_payload(raw_status)
         last_status = _task_state(payload, raw_status)
-        if last_status in {"completed", "succeeded", "failed", "stopped"}:
+        last_status_raw = raw_status
+        if last_status in _TERMINAL_STATES:
             break
-        if last_status in {"waiting", "requires_action"}:
+        if last_status in _APPROVAL_STATES or last_status in _OCCUPIED_STATES:
+            _stop_noca_task(sandbox, task_id)
+            if last_status in _APPROVAL_STATES:
+                message = (
+                    "NOCA is waiting for an approval or response. "
+                    "Live Mode cannot approve tools, so the task was stopped."
+                )
+            else:
+                message = (
+                    f"NOCA task {task_id} is {last_status} and still occupies the sandbox. "
+                    "The task was stopped."
+                )
             return NocaTaskOutcome(
                 handled=True,
-                output="NOCA is waiting for a tool approval or input. Use `noca task respond`.",
-                reason="noca task waiting",
+                output=message,
+                reason=last_status,
                 task_id=task_id,
             )
         time.sleep(1.0)
     else:
-        return NocaTaskOutcome(
-            handled=False,
-            reason=f"noca task timed out in state {last_status or 'unknown'}",
-            task_id=task_id,
+        _stop_noca_task(sandbox, task_id)
+        return _started_outcome(
+            task_id,
+            f"noca task timed out in state {last_status or 'unknown'}",
+            last_status_raw,
         )
+
+    if should_continue is not None and not should_continue():
+        return _started_outcome(task_id, "live turn superseded", last_status_raw)
 
     try:
         result_proc = _run_noca(
@@ -300,12 +374,18 @@ def try_noca_live_command(query: str) -> NocaTaskOutcome:
             timeout=15.0,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return NocaTaskOutcome(
-            handled=False,
-            reason=f"noca task result failed: {exc}",
-            task_id=task_id,
+        return _started_outcome(
+            task_id,
+            f"noca task result failed: {exc}",
+            last_status_raw,
         )
-    raw_result = (result_proc.stdout or result_proc.stderr or "").strip()
+    if result_proc.returncode != 0:
+        return _started_outcome(
+            task_id,
+            f"noca task result exited {result_proc.returncode}",
+            last_status_raw,
+        )
+    raw_result = (result_proc.stdout or "").strip()
     output = _result_text(_parse_cli_payload(raw_result), raw_result) or last_status or "Done."
     if last_status in {"failed", "stopped"}:
         return NocaTaskOutcome(handled=True, output=output, reason=last_status, task_id=task_id)

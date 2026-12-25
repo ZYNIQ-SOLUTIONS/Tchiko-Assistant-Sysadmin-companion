@@ -798,22 +798,35 @@ class TchikoApplication:
             try:
                 from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
 
-                if noca_experiment_enabled():
-                    outcome = try_noca_live_command(transcript)
-                    if outcome.handled:
-                        spoken = (outcome.output or "Done.").splitlines()[0][:180]
-                        self.ghost_win.show_speech_bubble(
-                            f"🎙 *\"{transcript}\"*\n\n{outcome.output or spoken}",
-                            is_markup=False,
-                            auto_hide_sec=8,
+                if noca_experiment_enabled() and self._live_turn_is_current(turn_id):
+                    history = self.engine.memory.get("history", [])
+                    try:
+                        intent = self.voice_engine.classify_voice_turn(transcript, history=history)
+                    except Exception:
+                        intent = "talk"
+                    if intent != "talk" and self._live_turn_is_current(turn_id):
+                        outcome = try_noca_live_command(
+                            transcript,
+                            should_continue=lambda: self._live_turn_is_current(turn_id),
                         )
-                        if self.voice_engine.is_active and bool(
-                            self.config.data.get("voice", {}).get("speak_completions", True)
-                        ):
-                            self.voice_engine.speak(spoken, blocking=False)
-                        self.engine.record_turn("user", transcript)
-                        self.engine.record_turn("assistant", outcome.output or spoken)
-                        return
+                        if outcome.handled:
+                            if not self._live_turn_is_current(turn_id):
+                                return
+                            spoken = (outcome.output or "Done.").splitlines()[0][:180]
+                            self.ghost_win.show_speech_bubble(
+                                f"🎙 *\"{transcript}\"*\n\n{outcome.output or spoken}",
+                                is_markup=False,
+                                auto_hide_sec=8,
+                            )
+                            if self.voice_engine.is_active and bool(
+                                self.config.data.get("voice", {}).get("speak_completions", True)
+                            ):
+                                self.voice_engine.speak(spoken, blocking=False)
+                            self.engine.record_turn("user", transcript)
+                            self.engine.record_turn("assistant", outcome.output or spoken)
+                            return
+                        if outcome.reason == "live turn superseded":
+                            return
             except Exception:
                 _log.debug("optional NOCA Live Mode path failed; using the current command path", exc_info=True)
             _route_and_execute()

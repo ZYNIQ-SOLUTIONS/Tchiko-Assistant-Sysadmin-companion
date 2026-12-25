@@ -25,7 +25,7 @@
 ## `tchiko.noca_live`
 - `noca_experiment_enabled()` — True when Settings `live_mode.command_path` is `noca` or `TCHIKO_LIVE_NOCA` is set.
 - `probe_noca_runtime()` — Reports whether documented `noca` commands can run. Does not start a task.
-- `try_noca_live_command(query)` — Starts a documented `noca task start` only when the flag and runtime are ready; otherwise returns `handled=False`.
+- `try_noca_live_command(query, should_continue=None)` — Starts a documented `noca task start` only when the flag and runtime are ready. Returns `handled=False` when start itself fails. After start succeeds, later CLI errors, timeouts, approval waits, and superseded turns stay `handled=True` so the same transcript is not run again.
 
 ## `tchiko.gemini_speech`
 - `gemini_speech_enabled()` — True when Settings `voice.speech_path` is `gemini` or `TCHIKO_LIVE_GEMINI_SPEECH` is set.
