@@ -595,7 +595,8 @@ class TchikoApplication:
             if gate == "abort":
                 self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
                 return
-            upgrade.on_final_turn()
+            turn_gen = int(getattr(self.voice_engine, "last_turn_utterance_gen", 0) or 0)
+            upgrade.on_final_turn(turn_gen)
             upgrade.flash_reticle(transcript[:40] or "target")
             try:
                 upgrade.speech_timer.mark_classify()
@@ -611,16 +612,17 @@ class TchikoApplication:
         from tchiko.voice_engine import matched_live_desktop_command
 
         turn_id = self._bump_live_voice_turn()
+        turn_gen = int(getattr(self.voice_engine, "last_turn_utterance_gen", 0) or 0)
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
-            self._claim_early_owner(turn_id, upgrade_rt)
+            self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
             if upgrade_rt is not None:
                 try:
                     if upgrade_rt.early.covers(transcript):
                         cancel_seq = self.engine.desktop_agent._cancel_seq
                         threading.Thread(
                             target=self._settle_covered_early_start,
-                            args=(transcript, upgrade_rt, cancel_seq, True, turn_id),
+                            args=(transcript, upgrade_rt, cancel_seq, True, turn_id, turn_gen),
                             daemon=True,
                             name="tchiko-live-early",
                         ).start()
@@ -630,7 +632,7 @@ class TchikoApplication:
             cancel_seq = self.engine.desktop_agent._cancel_seq
             threading.Thread(
                 target=self._run_matched_live_desktop,
-                args=(transcript, cancel_seq, turn_id),
+                args=(transcript, cancel_seq, turn_id, turn_gen),
                 daemon=True,
                 name="tchiko-live-matched",
             ).start()
@@ -683,12 +685,12 @@ class TchikoApplication:
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
             if upgrade_rt is not None:
                 try:
-                    self._claim_early_owner(turn_id, upgrade_rt)
+                    self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
                     upgrade_rt.speech_timer.mark_planner()
                     if upgrade_rt.early.covers(transcript):
                         # Wait off the STT worker; retry the full goal if the early run failed.
                         if self._settle_covered_early_start(
-                            transcript, upgrade_rt, None, False, turn_id
+                            transcript, upgrade_rt, None, False, turn_id, turn_gen
                         ):
                             return
                         if not self._live_turn_is_current(turn_id):
@@ -743,14 +745,24 @@ class TchikoApplication:
             return True
         return int(self.engine.desktop_agent._cancel_seq) == int(cancel_seq)
 
-    def _claim_early_owner(self, turn_id: Optional[int], upgrade: object = None) -> None:
-        """Mark this desktop turn as the owner of the early-start fired plan."""
+    def _claim_early_owner(
+        self,
+        turn_id: Optional[int],
+        upgrade: object = None,
+        turn_gen: Optional[int] = None,
+    ) -> None:
+        """Mark this desktop turn as the owner of the early-start fired plan.
+
+        ``turn_gen`` is the utterance generation captured when that turn's final
+        transcript was accepted. The live generation may already belong to the
+        next utterance by the time a delayed claim runs.
+        """
         if turn_id is None:
             return
         self._early_owner_turn = int(turn_id)
         early = getattr(upgrade, "early", None) if upgrade is not None else None
         self._early_owner_seq = int(getattr(early, "fired_seq", 0) or 0)
-        self._early_owner_gen = int(getattr(upgrade, "utterance_gen", 0) or 0) if upgrade is not None else 0
+        self._early_owner_gen = int(turn_gen or 0)
 
     def _release_unowned_early_start(self, upgrade: object, turn_id: Optional[int]) -> None:
         """Clear a leftover fired plan unless a newer desktop turn already owns it.
@@ -787,6 +799,7 @@ class TchikoApplication:
         cancel_seq: Optional[int],
         retry_matched: bool,
         turn_id: Optional[int] = None,
+        turn_gen: Optional[int] = None,
     ) -> bool:
         """Wait for early start. Present success, or retry only if this turn is still current."""
         try:
@@ -798,7 +811,7 @@ class TchikoApplication:
             return False
         if not upgrade.early.covers(transcript):
             if retry_matched:
-                self._run_matched_live_desktop(transcript, cancel_seq, turn_id)
+                self._run_matched_live_desktop(transcript, cancel_seq, turn_id, turn_gen)
             return False
         self._finish_covered_early_start(transcript, upgrade, turn_id)
         return True
@@ -842,6 +855,7 @@ class TchikoApplication:
         transcript: str,
         cancel_seq: Optional[int] = None,
         turn_id: Optional[int] = None,
+        turn_gen: Optional[int] = None,
     ) -> None:
         """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
         if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(cancel_seq):
@@ -851,14 +865,18 @@ class TchikoApplication:
         if upgrade is not None:
             try:
                 if upgrade.early.covers(transcript):
-                    if self._settle_covered_early_start(transcript, upgrade, cancel_seq, False, turn_id):
+                    if self._settle_covered_early_start(
+                        transcript, upgrade, cancel_seq, False, turn_id, turn_gen
+                    ):
                         return
                     if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(
                         cancel_seq
                     ):
                         self._release_unowned_early_start(upgrade, turn_id)
                         return
-                upgrade.early.cancel_fired()
+                fired_gen = int(getattr(upgrade.early, "fired_gen", 0) or 0)
+                if fired_gen <= int(turn_gen or 0):
+                    upgrade.early.cancel_fired()
             except Exception:
                 _log.debug("early-start cancel before matched run_goal failed", exc_info=True)
         self.voice_engine.set_agent_busy(True)

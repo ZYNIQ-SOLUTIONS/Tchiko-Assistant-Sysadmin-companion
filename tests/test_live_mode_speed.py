@@ -646,6 +646,32 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         self.assertFalse(early.covers("scroll down"))
         self.assertEqual(early.fired_seq, 0)
 
+    def test_late_claim_does_not_adopt_next_utterance_generation(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "open firefox",
+            "app": "firefox",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 2
+        early._fired_gen = 2
+        app = self._app()
+        upgrade = SimpleNamespace(early=early, utterance_gen=2, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+        app._live_voice_turn = 5
+
+        app._claim_early_owner(4, upgrade, 1)
+        self.assertEqual(app._early_owner_gen, 1)
+        app._release_unowned_early_start(upgrade, 4)
+        self.assertTrue(early.covers("open firefox"))
+        self.assertEqual(early.fired_gen, 2)
+
     def test_matched_run_stops_when_settle_is_superseded(self) -> None:
         from types import SimpleNamespace
 

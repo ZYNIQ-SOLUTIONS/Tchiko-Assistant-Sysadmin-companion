@@ -85,8 +85,10 @@ class LiveUpgradeRuntime:
                 return
             self._started = True
             self._partials_open = True
-            self._utterance_gen = 0
-            self.early.set_utterance_gen(0)
+            # Generations stay monotonic across restarts. A stale release from the
+            # previous session must not treat the new session's plan as older.
+            self._utterance_gen += 1
+            self.early.set_utterance_gen(self._utterance_gen)
         self.kill.reset()
         self.ring.start()
         self.reflect.start()
@@ -190,13 +192,21 @@ class LiveUpgradeRuntime:
                 self.speech_timer.mark_first_action(early_start=True)
             return plan
 
-    def on_final_turn(self) -> None:
-        # Keep the fired plan until the next speech onset so a matched final
-        # transcript can skip a duplicate launch. Close partials so a late
-        # partial from this utterance cannot fire a new plan after the turn
-        # has claimed ownership. The next speech onset reopens them.
+    def finish_utterance(self, generation: int) -> None:
+        """Close partials for ``generation`` unless a newer utterance already started.
+
+        The fired plan stays until the owning turn finishes, so the final
+        transcript can still skip a duplicate launch.
+        """
         with self._lock:
+            if int(generation) != int(self._utterance_gen):
+                return
             self._partials_open = False
+
+    def on_final_turn(self, generation: Optional[int] = None) -> None:
+        """Close partials for the finished utterance and keep its fired plan."""
+        gen = int(self._utterance_gen if generation is None else generation)
+        self.finish_utterance(gen)
         self.reflect.touch()
 
     def finish_speech_timer(self) -> Optional[Dict[str, Any]]:

@@ -402,5 +402,40 @@ class TestVoiceEngineUnit(unittest.TestCase):
         self.assertTrue(len(done) >= 5)
 
 
+class TestUtteranceGenerationHooks(unittest.TestCase):
+    def test_barge_in_and_onset_share_speech_start_hook(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[str] = []
+        engine.on_speech_onset = lambda: seen.append("onset")
+        engine._begin_heard_speech()
+        self.assertEqual(seen, ["onset"])
+
+    def test_final_partial_keeps_the_generation_captured_before_it_blocks(self) -> None:
+        from types import SimpleNamespace
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=flushed.append)
+        engine._active = True
+        finished: list[int] = []
+        upgrade = SimpleNamespace(utterance_gen=4, finish_utterance=finished.append)
+
+        def _partial(_text: str) -> None:
+            upgrade.utterance_gen = 5
+
+        engine.live_upgrade = upgrade
+        engine.on_partial_transcript = _partial
+        with patch.object(engine, "transcribe_wav", return_value="scroll down"):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        self.assertEqual(finished, [4])
+        self.assertEqual(engine.last_turn_utterance_gen, 4)
+        self.assertEqual(flushed, ["scroll down"])
+
+
 if __name__ == "__main__":
     unittest.main()

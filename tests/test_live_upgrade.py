@@ -778,6 +778,53 @@ class TestLiveReviewFixes(unittest.TestCase):
         self.assertEqual(len(launched), 2)
         self.assertGreater(runtime.early.fired_gen, fired_gen)
 
+    def test_stale_final_close_does_not_drop_next_utterance_partials(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.on_speech_onset()
+        finished = runtime.utterance_gen
+        runtime.finish_utterance(finished)
+        runtime.on_speech_onset()
+        runtime.finish_utterance(finished)
+        with (
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome"))
+            plan = runtime.on_partial_transcript("Open Chrome")
+        self.assertIsNotNone(plan)
+        self.assertTrue(launched)
+
+    def test_restart_keeps_generation_ahead_of_previous_session(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        first = runtime.utterance_gen
+        runtime.stop()
+        runtime.start()
+        self.assertGreater(runtime.utterance_gen, first)
+
     def test_telemetry_opt_out_and_secret_redaction(self) -> None:
         from tchiko.live_telemetry import OutcomeTimer
         from tchiko.live_upgrade import LiveUpgradeRuntime
