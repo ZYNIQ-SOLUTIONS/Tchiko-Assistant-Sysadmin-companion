@@ -128,6 +128,40 @@ class TestEnvStore(unittest.TestCase):
         get_store(self.root).set("mcp_server_url", "http://127.0.0.1:7860/mcp")
         self.assertEqual(get_store(self.root).get("mcp_server_url"), "http://127.0.0.1:7860/mcp")
 
+    def test_empty_stored_url_does_not_block_environment_fallback(self) -> None:
+        self.cfg.save(notify=False)
+        self.assertFalse(self.cfg.env_store.has("rc_public_url"))
+        with patch.dict(os.environ, {"TCHIKO_RC_PUBLIC_URL": "https://rc.example.test"}):
+            self.assertEqual(stored_or_env("rc_public_url"), "https://rc.example.test")
+
+    def test_clearing_a_url_then_saving_keeps_environment_fallback(self) -> None:
+        self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
+        self.cfg.env_store.clear("stt_base_url")
+        self.cfg.env_store.drop_from_config(self.cfg.data, "stt_base_url")
+        self.cfg.save(notify=False)
+        self.assertFalse(self.cfg.env_store.has("stt_base_url"))
+        with patch.dict(os.environ, {"TCHIKO_STT_URL": "http://env-stt.test"}):
+            self.assertEqual(stored_or_env("stt_base_url"), "http://env-stt.test")
+
+    def test_unreadable_key_is_not_replaced_when_secrets_exist(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        key_path = self.cfg.env_store.key_path
+        key_path.write_bytes(b"short")
+        reset_store_cache()
+        store = get_store(self.root)
+        self.assertEqual(store.get("gemini_api_key"), "")
+        self.assertEqual(key_path.read_bytes(), b"short")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "env-gemini-key"}):
+            self.assertEqual(stored_or_env("gemini_api_key"), "env-gemini-key")
+
+    def test_store_lookup_does_not_recreate_a_deleted_directory(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.root)
+        self.assertEqual(stored_or_env("ollama_host"), "")
+        self.assertFalse(self.root.exists())
+        self.root.mkdir()
+
 
 def _gtk_ready() -> bool:
     try:

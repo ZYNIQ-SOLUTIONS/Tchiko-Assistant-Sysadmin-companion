@@ -2,7 +2,7 @@
 
 ## `tchiko.env_store`
 - `EnvStore(directory)` — SQLite store at `environment.sqlite`. Tokens and API keys are encrypted with AES-256-GCM.
-- `stored_or_env(name)` — Stored value, then the matching process environment variable. Does not log secrets.
+- `stored_or_env(name)` — Stored value, then the matching process environment variable. An empty stored value does not hide the environment fallback. Does not log secrets.
 - `gemini_api_key()` / `gemini_base_url()` — Gemini credentials and host used by chat and Gemini speech.
 
 ## `tchiko.config_manager`

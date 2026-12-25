@@ -123,8 +123,8 @@ def vllm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         stored_url = _norm(stored_or_env("vllm_base_url"))
         if stored_url and stored_url not in candidates:
             candidates.append(stored_url)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("Could not read stored vLLM URL (%s); using environment fallback.", type(exc).__name__)
 
     for env_key in ("VLLM_BASE_URL", "OPENAI_BASE_URL"):
         env_url = _norm(os.environ.get(env_key, ""))
@@ -149,8 +149,8 @@ def vllm_api_key(config_data: Optional[Dict[str, Any]] = None) -> str:
         stored = stored_or_env("vllm_api_key")
         if stored:
             return stored
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("Could not read stored vLLM API key (%s); using environment fallback.", type(exc).__name__)
     return os.environ.get("VLLM_API_KEY", "").strip()
 
 

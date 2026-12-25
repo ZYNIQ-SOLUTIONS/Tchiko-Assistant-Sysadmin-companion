@@ -181,7 +181,7 @@ class TchikoEnvironmentWindow(Gtk.Window):
                 status.set_text("Not set")
         for field in fields_for_kind(KIND_URL):
             entry = self._url_entries[field.name]
-            value = store.get(field.name) if store.has(field.name) else stored_or_env(field.name)
+            value = stored_or_env(field.name)
             if not value and field.config_path:
                 value = _config_url(self.config.data, field)
             entry.set_text(value)
@@ -197,6 +197,9 @@ class TchikoEnvironmentWindow(Gtk.Window):
 
     def _save_url(self, name: str) -> None:
         value = self._url_entries[name].get_text().strip()
+        if not value:
+            self._clear_value(name)
+            return
         self.config.env_store.set(name, value)
         self._apply_store_to_config()
         self.refresh()

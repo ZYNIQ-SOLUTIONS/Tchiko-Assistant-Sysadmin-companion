@@ -197,7 +197,10 @@ def active_store_dir() -> Path:
 def get_store(directory: Optional[Path] = None) -> "EnvStore":
     """Return a cached store for ``directory`` (default: the active config dir)."""
     target = Path(directory) if directory is not None else active_store_dir()
-    key = str(target.resolve()) if target.exists() else str(target)
+    try:
+        key = str(target.resolve())
+    except OSError:
+        key = str(target)
     with _lock:
         store = _stores.get(key)
         if store is None:
@@ -260,18 +263,42 @@ class EnvStore:
         self.db_path = self.directory / DB_NAME
         self.key_path = self.directory / KEY_NAME
         self._lock = threading.RLock()
+        self.directory.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+    def _connect(self, *, write: bool = False, create: bool = False) -> sqlite3.Connection:
+        # Readers must not recreate a deleted database or config directory.
+        # Background Live Mode probes can run while tests delete temp dirs.
+        if not self.directory.is_dir():
+            raise FileNotFoundError(f"Environment store directory is missing: {self.directory}")
+        if create:
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        else:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Environment database is missing: {self.db_path}")
+            mode = "rw" if write else "ro"
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + f"?mode={mode}",
+                uri=True,
+                timeout=10.0,
+            )
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    def _restrict_owner_only(self, path: Path) -> None:
+        """Best-effort 0600. Log a permission failure without naming stored values."""
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            _log.warning(
+                "Could not restrict permissions on %s (%s).",
+                path.name,
+                type(exc).__name__,
+            )
+
     def _ensure_schema(self) -> None:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect(create=True)
             try:
                 conn.execute(
                     """
@@ -287,30 +314,43 @@ class EnvStore:
                 conn.commit()
             finally:
                 conn.close()
-            try:
-                os.chmod(self.db_path, 0o600)
-            except OSError:
-                pass
+            self._restrict_owner_only(self.db_path)
+
+    def _has_encrypted_rows(self) -> bool:
+        if not self.db_path.exists():
+            return False
+        try:
+            conn = self._connect()
+        except OSError:
+            return False
+        try:
+            row = conn.execute("SELECT 1 FROM entries WHERE secret = 1 LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        return row is not None
 
     def _load_or_create_key(self) -> bytes:
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if not self.directory.is_dir():
+            raise FileNotFoundError(f"Environment store directory is missing: {self.directory}")
         if self.key_path.exists():
             raw = self.key_path.read_bytes()
             if len(raw) == _KEY_LEN:
                 return raw
+            if self._has_encrypted_rows():
+                _log.warning(
+                    "Environment key file is unreadable; stored secrets were left unchanged."
+                )
+                raise OSError("environment key is unreadable")
             _log.warning("Environment key file is unreadable; generating a new key.")
+        elif self._has_encrypted_rows():
+            _log.warning("Environment key file is missing; stored secrets were left unchanged.")
+            raise OSError("environment key is missing")
         key = os.urandom(_KEY_LEN)
         tmp = self.key_path.with_name(f".{self.key_path.name}.{os.getpid()}.tmp")
         tmp.write_bytes(key)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        self._restrict_owner_only(tmp)
         os.replace(tmp, self.key_path)
-        try:
-            os.chmod(self.key_path, 0o600)
-        except OSError:
-            pass
+        self._restrict_owner_only(self.key_path)
         return key
 
     def _encrypt(self, name: str, plaintext: str) -> str:
@@ -389,7 +429,7 @@ class EnvStore:
         import time
 
         with self._lock:
-            conn = self._connect()
+            conn = self._connect(write=True)
             try:
                 conn.execute(
                     """
@@ -410,7 +450,7 @@ class EnvStore:
     def clear(self, name: str) -> None:
         """Remove a stored value."""
         with self._lock:
-            conn = self._connect()
+            conn = self._connect(write=True)
             try:
                 conn.execute("DELETE FROM entries WHERE name = ?", (name,))
                 conn.commit()
@@ -451,11 +491,15 @@ class EnvStore:
         for field in ENV_FIELDS:
             if not field.config_path or not self.has(field.name):
                 continue
-            _nested_set(config_data, field.config_path, self.get(field.name))
+            value = self.get(field.name)
+            if not value:
+                # An empty stored URL must not hide settings or environment fallbacks.
+                continue
+            _nested_set(config_data, field.config_path, value)
             if field.name == "vllm_tts_base_url":
                 voice = config_data.setdefault("voice", {})
                 if isinstance(voice, dict):
-                    voice["vllm_tts_url"] = self.get(field.name)
+                    voice["vllm_tts_url"] = value
 
     def capture_config(self, config_data: Dict[str, Any]) -> None:
         """Persist URL and secret fields from an in-memory settings dict."""
@@ -482,8 +526,11 @@ class EnvStore:
                     # Overlay puts stored secrets back into memory. An empty value on
                     # save is an explicit clear from Settings or the Environment window.
                     self.clear(field.name)
-            else:
+            elif value:
                 self.set(field.name, value)
+            else:
+                # Empty URLs are not authoritative. Clearing the row lets env fallbacks apply.
+                self.clear(field.name)
 
     def drop_from_config(self, config_data: Dict[str, Any], name: str) -> None:
         """Blank a catalog field in an in-memory settings dict after a store clear."""
@@ -507,9 +554,14 @@ class EnvStore:
 
 def stored_or_env(name: str, extra_env: Iterable[str] = ()) -> str:
     """Return a stored value, then environment fallbacks. Never logs the value."""
-    store = get_store()
-    if store.has(name):
-        return store.get(name)
+    stored = ""
+    try:
+        store = get_store()
+        stored = store.get(name)
+    except (OSError, sqlite3.Error):
+        stored = ""
+    if stored:
+        return stored
     field = FIELDS_BY_NAME.get(name)
     env_names: List[str] = list(field.env_vars) if field is not None else []
     for env_name in extra_env:
