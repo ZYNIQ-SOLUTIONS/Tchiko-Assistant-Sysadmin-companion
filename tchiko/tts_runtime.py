@@ -65,9 +65,20 @@ def tts_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
             raw = "http://" + raw
         if raw not in urls:
             urls.append(raw)
+    stored = ""
+    stored_vllm_tts = ""
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("tts_base_url").rstrip("/")
+        stored_vllm_tts = stored_or_env("vllm_tts_base_url").rstrip("/")
+    except Exception:
+        stored = ""
+        stored_vllm_tts = ""
     env = os.environ.get("TCHIKO_TTS_URL", "").strip().rstrip("/")
-    if env and env not in urls:
-        urls.append(env)
+    for candidate in (stored, stored_vllm_tts, env):
+        if candidate and candidate not in urls:
+            urls.append(candidate)
     for default in ("http://127.0.0.1:8003", "http://127.0.0.1:50000"):
         if default not in urls:
             urls.append(default)

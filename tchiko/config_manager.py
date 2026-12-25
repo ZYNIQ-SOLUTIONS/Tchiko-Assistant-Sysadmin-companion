@@ -49,7 +49,15 @@ def ollama_base_urls() -> List[str]:
     `http://<host>:11434`, `:PORT` means loopback, and a bare IPv6 address is bracketed.
     """
     defaults = ["http://127.0.0.1:11434", "http://127.0.0.1:11435"]
-    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    raw = ""
+    try:
+        from .env_store import stored_or_env
+
+        raw = stored_or_env("ollama_host")
+    except Exception:
+        raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        raw = os.environ.get("OLLAMA_HOST", "").strip()
     if not raw:
         return defaults
     scheme, sep, rest = raw.partition("://")
@@ -109,6 +117,15 @@ def vllm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         if cfg_url:
             candidates.append(cfg_url)
 
+    try:
+        from .env_store import stored_or_env
+
+        stored_url = _norm(stored_or_env("vllm_base_url"))
+        if stored_url and stored_url not in candidates:
+            candidates.append(stored_url)
+    except Exception:
+        pass
+
     for env_key in ("VLLM_BASE_URL", "OPENAI_BASE_URL"):
         env_url = _norm(os.environ.get(env_key, ""))
         if env_url and env_url not in candidates:
@@ -126,6 +143,14 @@ def vllm_api_key(config_data: Optional[Dict[str, Any]] = None) -> str:
         k = str(config_data.get("agent", {}).get("vllm_api_key", "") or "").strip()
         if k:
             return k
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("vllm_api_key")
+        if stored:
+            return stored
+    except Exception:
+        pass
     return os.environ.get("VLLM_API_KEY", "").strip()
 
 
@@ -289,6 +314,10 @@ class ConfigManager:
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._last_save_mtime: float = 0.0
+        from .env_store import bind_store_dir, get_store
+
+        bind_store_dir(self.config_path.parent)
+        self.env_store = get_store(self.config_path.parent)
         self.load()
         self._note_config_mtime()
 
@@ -303,6 +332,7 @@ class ConfigManager:
                         raise ValueError("settings.json root must be a JSON object")
                     self._deep_merge(self.data, loaded)
                     self.migrate_config()
+                    self._sync_env_store()
                 except Exception as exc:
                     # Never silently fall back to permissive defaults on a corrupted/truncated config!
                     _log.warning(
@@ -314,7 +344,16 @@ class ConfigManager:
                     self.data["permissions"] = supervised_permissions_template()
             else:
                 self.save(notify=False)
+            self._sync_env_store()
             return self.data
+
+    def _sync_env_store(self) -> None:
+        """Import legacy settings values, then overlay the encrypted store into memory."""
+        try:
+            self.env_store.import_legacy(self.data)
+            self.env_store.overlay_config(self.data)
+        except Exception as exc:
+            _log.warning("Environment store sync failed (%s).", type(exc).__name__)
 
     def _note_config_mtime(self) -> None:
         try:
@@ -340,6 +379,7 @@ class ConfigManager:
             if not isinstance(loaded, dict):
                 return False
             self._deep_merge(self.data, loaded)
+            self._sync_env_store()
             self._note_config_mtime()
             return True
 
@@ -443,11 +483,15 @@ class ConfigManager:
             tmp_path = self.config_path.with_name(
                 f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
+            disk_payload = copy.deepcopy(self.data)
+            self.env_store.capture_config(disk_payload)
+            self.env_store.strip_secrets(disk_payload)
             tmp_path.write_text(
-                json.dumps(self.data, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.config_path)
+            self.env_store.overlay_config(self.data)
             self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []

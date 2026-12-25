@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Environment window**: Tokens, URLs, and API keys are edited in one tabbed window. Secrets are encrypted at rest in `config/environment.sqlite` with a local `config/environment.key`. The UI shows whether a secret is set and does not print it. Existing env vars and settings keep working as fallbacks.
 - **Tchiko RC home screen**: Android and iOS can add Tchiko RC to the home screen with the Tchiko icon. The web app ships PNG icons, an Apple touch icon, a standalone manifest, and a service worker, plus an install card on the pairing screen.
 - **Tchiko RC chat preview**: Assistant replies sit in a readable card, and chat type is larger and higher contrast on phones.
 - Optional Live Mode NOCA experiment behind `TCHIKO_LIVE_NOCA`, with the current command path unchanged when the flag is off. Gemini STT/TTS helpers stay behind `TCHIKO_LIVE_GEMINI_SPEECH` and skip the API when `GEMINI_API_KEY` is missing. See `docs/NOCA_LIVE_MODE.md`.

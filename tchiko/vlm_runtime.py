@@ -43,9 +43,17 @@ def vlm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         if not (raw.startswith("http://") or raw.startswith("https://")):
             raw = "http://" + raw
         urls.append(raw)
+    stored = ""
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("vlm_base_url").rstrip("/")
+    except Exception:
+        stored = ""
     env = os.environ.get("TCHIKO_VLM_URL", "").strip().rstrip("/")
-    if env and env not in urls:
-        urls.append(env)
+    for candidate in (stored, env):
+        if candidate and candidate not in urls:
+            urls.append(candidate)
     for u in vllm_base_urls(config_data):
         if u not in urls:
             urls.append(u)

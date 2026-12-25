@@ -42,12 +42,27 @@ def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
             if not (raw.startswith("http://") or raw.startswith("https://")):
                 raw = "http://" + raw
             urls.append(raw)
+    stored = ""
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("stt_base_url").rstrip("/")
+    except Exception:
+        stored = ""
     env = os.environ.get("TCHIKO_STT_URL", "").strip().rstrip("/")
-    if env and env not in urls:
-        urls.append(env)
+    for candidate in (stored, env):
+        if candidate and candidate not in urls:
+            urls.append(candidate)
     speaches = ""
     if isinstance(config_data, dict):
         speaches = str((config_data.get("voice") or {}).get("speaches_url") or "").strip().rstrip("/")
+    if not speaches:
+        try:
+            from .env_store import stored_or_env
+
+            speaches = stored_or_env("speaches_url").rstrip("/")
+        except Exception:
+            speaches = ""
     if not speaches:
         speaches = os.environ.get("TCHIKO_SPEACHES_URL", "").strip().rstrip("/")
     if speaches:

@@ -1,5 +1,10 @@
 # Tchiko Assistant — Python API Reference
 
+## `tchiko.env_store`
+- `EnvStore(directory)` — SQLite store at `environment.sqlite`. Tokens and API keys are encrypted with AES-256-GCM.
+- `stored_or_env(name)` — Stored value, then the matching process environment variable. Does not log secrets.
+- `gemini_api_key()` / `gemini_base_url()` — Gemini credentials and host used by chat and Gemini speech.
+
 ## `tchiko.config_manager`
 - `ConfigManager(config_path=CONFIG_PATH)`: Thread-safe loader/saver with atomic replacement, schema validation (`validate_config()`), and version migration (`migrate_config()`).
 - `ConfigManager.classify_command(command) -> (tier, reason)`: Classifies shell commands into `SAFE_READONLY`, `MUTATING_LOCAL`, or `PRIVILEGED_DESTRUCTIVE`.
@@ -29,7 +34,7 @@
 
 ## `tchiko.gemini_speech`
 - `gemini_speech_enabled()` — True when Settings `voice.speech_path` is `gemini` or `TCHIKO_LIVE_GEMINI_SPEECH` is set.
-- `transcribe_wav(wav_bytes)` / `synthesize_wav(text)` — Call Gemini Interactions (`POST /v1beta/interactions`) only when the flag is on and `GEMINI_API_KEY` is in the environment.
+- `transcribe_wav(wav_bytes)` / `synthesize_wav(text)` — Call Gemini Interactions (`POST /v1beta/interactions`) only when the flag is on and a Gemini API key is available from the encrypted environment store or `GEMINI_API_KEY`.
 
 ## `tchiko.live_monitor`
 - `probe_live_requirements(config_data=None, runtime=None)` — Returns the Live Mode requirement rows shown in the Chat monitor.

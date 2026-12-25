@@ -101,8 +101,16 @@ def normalize_tunnel_token(raw: str) -> str:
 
 def resolve_tunnel_token(configured_token: str = "") -> str:
     """Return the Cloudflare Zero Trust tunnel token from config or environment."""
+    stored = ""
+    try:
+        from ..env_store import stored_or_env
+
+        stored = stored_or_env("cloudflare_tunnel_token")
+    except Exception:
+        stored = ""
     for raw in (
         configured_token,
+        stored,
         os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", ""),
         os.environ.get("TCHIKO_CF_TUNNEL_TOKEN", ""),
         os.environ.get("TUNNEL_TOKEN", ""),

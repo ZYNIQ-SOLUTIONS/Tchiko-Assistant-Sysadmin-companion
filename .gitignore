@@ -31,6 +31,10 @@ config/audit_log.jsonl
 config/chat_sessions.db
 config/desktop_macros.json
 config/screencast_token.txt
+config/environment.sqlite
+config/environment.sqlite-wal
+config/environment.sqlite-shm
+config/environment.key
 config/live_telemetry.sqlite
 config/live_semantic.sqlite
 config/chroma_live/

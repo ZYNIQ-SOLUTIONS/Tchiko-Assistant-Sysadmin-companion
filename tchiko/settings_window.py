@@ -78,11 +78,13 @@ class TchikoSettingsWindow(Gtk.Window):
         config: ConfigManager,
         on_test_voice: Optional[Any] = None,
         on_open_remote: Optional[Any] = None,
+        on_open_environment: Optional[Any] = None,
     ) -> None:
         super().__init__(title="Tchiko Settings")
         self.config = config
         self.on_test_voice = on_test_voice
         self.on_open_remote = on_open_remote
+        self.on_open_environment = on_open_environment
         self._updating_ui = False
         self._installing_cf = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
@@ -129,6 +131,11 @@ class TchikoSettingsWindow(Gtk.Window):
         hbar.set_show_close_button(True)
         hbar.set_title("Settings")
         hbar.get_style_context().add_class("tchiko-titlebar")
+        if self.on_open_environment is not None:
+            env_btn = Gtk.Button(label="Environment")
+            env_btn.get_style_context().add_class("tchiko-btn")
+            env_btn.connect("clicked", lambda *_: self.on_open_environment())
+            hbar.pack_end(env_btn)
         self.set_titlebar(hbar)
 
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -706,6 +713,16 @@ class TchikoSettingsWindow(Gtk.Window):
     def _on_save_cf_tunnel(self, *_args: Any) -> None:
         raw_tok = self.cf_token_entry.get_text()
         clean_tok = normalize_tunnel_token(raw_tok)
+        if not clean_tok:
+            existing = str(
+                ((self.config.data.get("remote") or {}).get("cloudflare_tunnel") or {}).get("tunnel_token") or ""
+            ).strip()
+            if not existing:
+                try:
+                    existing = self.config.env_store.get("cloudflare_tunnel_token")
+                except Exception:
+                    existing = ""
+            clean_tok = existing
         pub_url = self.cf_public_url_entry.get_text().strip().rstrip("/")
         if pub_url and not (pub_url.startswith("https://") or pub_url.startswith("http://")):
             pub_url = "https://" + pub_url
@@ -868,9 +885,17 @@ class TchikoSettingsWindow(Gtk.Window):
 
             cf_cfg = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
             saved_tok = str(cf_cfg.get("tunnel_token") or "").strip()
+            if not saved_tok:
+                try:
+                    saved_tok = self.config.env_store.get("cloudflare_tunnel_token")
+                except Exception:
+                    saved_tok = ""
             saved_pub = str(cf_cfg.get("public_url") or "").strip()
-            if self.cf_token_entry.get_text() != saved_tok:
-                self.cf_token_entry.set_text(saved_tok)
+            # Never copy a stored token back into the entry.
+            if not self.cf_token_entry.get_text():
+                self.cf_token_entry.set_placeholder_text(
+                    "Token is set" if saved_tok else "Paste tunnel token (eyJ…) or cloudflared command"
+                )
             if self.cf_public_url_entry.get_text() != saved_pub:
                 self.cf_public_url_entry.set_text(saved_pub)
             cf_ctx = self.cf_hero.get_style_context()

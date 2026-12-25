@@ -40,7 +40,7 @@ still turn them on:
 | `TCHIKO_NOCA_SANDBOX` | Linked sandbox name for `noca task start` |
 | `TCHIKO_NOCA_TASK_TIMEOUT` | Seconds to wait for a started task (default 120) |
 | `TCHIKO_LIVE_GEMINI_SPEECH` | Set to `1` to try Gemini STT/TTS before the current voice path |
-| `GEMINI_API_KEY` | Environment secret for Gemini speech. Do not put the key in the repo |
+| `GEMINI_API_KEY` | Gemini speech key. Can also be saved in the Environment window. Do not put the key in the repo |
 
 When `TCHIKO_LIVE_NOCA` is unset, Live Mode uses the existing matcher,
 Antigravity / engine, STT, and TTS path.
