@@ -103,6 +103,7 @@ class LiveModeController:
         self.on_state_change = on_state_change
 
         self._lock = threading.Lock()
+        self._startup_lock = threading.Lock()
         self._active = False
         self._arm_token = 0
         self._voice_state = "off"
@@ -231,7 +232,10 @@ class LiveModeController:
     def on_vision_state_update(self, active: bool, _detail: str = "") -> None:
         """Bridge LiveScreenStream state updates into the unified Live Mode state."""
         with self._lock:
-            self._vision_active = bool(active)
+            if not self._active:
+                self._vision_active = False
+            else:
+                self._vision_active = bool(active)
         self._emit_unified_state()
 
     def on_desktop_control_update(self, active: bool, detail: str = "") -> None:
@@ -250,6 +254,19 @@ class LiveModeController:
             self._arm_token += 1
             arm_token = self._arm_token
 
+        with self._startup_lock:
+            return self._start_locked(arm_token)
+
+    def _start_locked(self, arm_token: int) -> Tuple[bool, str]:
+        stale = self._startup_interrupted(arm_token)
+        if stale is not None:
+            return stale
+        if self.upgrade is not None:
+            try:
+                self.upgrade.kill.reset()
+            except Exception:
+                _log.debug("live upgrade kill-switch reset failed", exc_info=True)
+
         lm_cfg = self.config.data.setdefault("live_mode", {})
         if not bool(lm_cfg.get("enabled", False)):
             lm_cfg["enabled"] = True
@@ -257,6 +274,9 @@ class LiveModeController:
         if not bool(voice_cfg.get("enabled", False)):
             voice_cfg["enabled"] = True
         self.config.save(notify=False)
+        stale = self._startup_interrupted(arm_token)
+        if stale is not None:
+            return stale
 
         try:
             from .model_probe_cache import invalidate_model_probe_cache
@@ -265,6 +285,9 @@ class LiveModeController:
         except Exception:
             _log.debug("model probe cache reset failed", exc_info=True)
         voice_ok = self.voice_engine.start_live()
+        stale = self._startup_interrupted(arm_token)
+        if stale is not None:
+            return stale
         if self.upgrade is not None:
             try:
                 self.upgrade.start()
@@ -274,6 +297,9 @@ class LiveModeController:
                 self.voice_engine.speech_timer = self.upgrade.speech_timer
             except Exception:
                 _log.warning("live upgrade start failed; continuing without upgrade services", exc_info=True)
+        stale = self._startup_interrupted(arm_token)
+        if stale is not None:
+            return stale
 
         # Arm PipeWire Live Screen Stream + persistent /dev/uinput off-thread so startup is instant.
         def _arm_vision() -> None:
@@ -310,7 +336,18 @@ class LiveModeController:
                 except Exception:
                     _log.debug("vision ring stream handoff failed", exc_info=True)
             with self._lock:
-                self._vision_active = bool(ok or (self.upgrade is not None and self.upgrade.ring.is_running))
+                if not self._active or arm_token != self._arm_token:
+                    publish = False
+                else:
+                    self._vision_active = bool(ok or (self.upgrade is not None and self.upgrade.ring.is_running))
+                    publish = True
+            if not publish:
+                if not self._active:
+                    try:
+                        self.desktop_agent.disarm_live_vision()
+                    except Exception:
+                        _log.debug("late live vision disarm failed", exc_info=True)
+                return
             self._emit_unified_state()
 
         threading.Thread(target=_arm_vision, daemon=True, name="tchiko-live-arm").start()
@@ -320,11 +357,43 @@ class LiveModeController:
             return True, "Live Mode active (Voice + Screen Stream + Desktop Control)"
         return False, "Microphone recorder unavailable; Live Screen & Desktop Control remain ready"
 
+    def _startup_interrupted(self, arm_token: int) -> Optional[Tuple[bool, str]]:
+        """Undo a start that stop() or a newer start invalidated after the lock was released."""
+        with self._lock:
+            if self._active and arm_token == self._arm_token:
+                return None
+            superseded = arm_token != self._arm_token and self._active
+        if superseded:
+            return False, "Live Mode start superseded"
+        try:
+            self.voice_engine.stop_live()
+        except Exception:
+            _log.debug("interrupted Live Mode voice stop failed", exc_info=True)
+        if self.upgrade is not None:
+            try:
+                self.upgrade.stop()
+            except Exception:
+                _log.debug("interrupted Live Mode upgrade stop failed", exc_info=True)
+        try:
+            self.desktop_agent.cancel()
+            self.desktop_agent.disarm_live_vision()
+        except Exception:
+            _log.debug("interrupted Live Mode vision stop failed", exc_info=True)
+        lm_cfg = self.config.data.setdefault("live_mode", {})
+        if bool(lm_cfg.get("enabled", False)):
+            lm_cfg["enabled"] = False
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = False
+        self.config.save(notify=False)
+        return False, "Live Mode stopped during startup"
+
     def stop(self) -> None:
         """Disable unified Live Mode: stop Live Voice, Live Screen Stream, and any desktop control."""
         with self._lock:
             self._active = False
             self._arm_token += 1
+            stop_token = self._arm_token
             self._controlling = False
             self._vision_active = False
             self._voice_state = "off"
@@ -338,23 +407,28 @@ class LiveModeController:
             except Exception:
                 _log.warning("live upgrade kill-switch trip failed", exc_info=True)
 
-        lm_cfg = self.config.data.setdefault("live_mode", {})
-        if bool(lm_cfg.get("enabled", False)):
-            lm_cfg["enabled"] = False
-        voice_cfg = self.config.data.setdefault("voice", {})
-        if bool(voice_cfg.get("enabled", False)):
-            voice_cfg["enabled"] = False
-        self.config.save(notify=False)
+        with self._startup_lock:
+            with self._lock:
+                superseded = self._active or self._arm_token != stop_token
+            if superseded:
+                return
+            lm_cfg = self.config.data.setdefault("live_mode", {})
+            if bool(lm_cfg.get("enabled", False)):
+                lm_cfg["enabled"] = False
+            voice_cfg = self.config.data.setdefault("voice", {})
+            if bool(voice_cfg.get("enabled", False)):
+                voice_cfg["enabled"] = False
+            self.config.save(notify=False)
 
-        if self.upgrade is not None:
-            try:
-                self.upgrade.stop()
-            except Exception:
-                _log.warning("live upgrade stop failed", exc_info=True)
-        self.desktop_agent.cancel()
-        self.desktop_agent.disarm_live_vision()
-        self.voice_engine.stop_live()
-        self._emit_unified_state()
+            if self.upgrade is not None:
+                try:
+                    self.upgrade.stop()
+                except Exception:
+                    _log.warning("live upgrade stop failed", exc_info=True)
+            self.desktop_agent.cancel()
+            self.desktop_agent.disarm_live_vision()
+            self.voice_engine.stop_live()
+            self._emit_unified_state()
 
     def _on_partial_transcript(self, text: str) -> None:
         cleaned = (text or "").strip()

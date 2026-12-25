@@ -1420,7 +1420,7 @@ class DesktopVisionAgent:
         """Allow the next destructive desktop goal after verbal confirmation."""
         self._confirmed_destructive = True
 
-    def _try_hybrid_dom_or_atspi(self, goal: str) -> Optional[ToolResult]:
+    def _try_hybrid_dom_or_atspi(self, goal: str, start_seq: Optional[int] = None) -> Optional[ToolResult]:
         """Optional Playwright DOM click or AT-SPI invoke before pure vision grounding."""
         dc_cfg = self.config.data.get("desktop_control", {})
         if bool(dc_cfg.get("use_playwright", False)):
@@ -1445,6 +1445,13 @@ class DesktopVisionAgent:
                 g = goal.lower()
                 for el in elements:
                     if el.name and el.name.lower() in g and "click" in g:
+                        if self._abort_requested(start_seq):
+                            return ToolResult(
+                                ok=False,
+                                title="Aborted",
+                                output="Stopped desktop control at your request.",
+                                exit_code=130,
+                            )
                         if self.ui_tree.invoke_element_action(el.element_id):
                             return ToolResult(
                                 ok=True,
@@ -1871,9 +1878,10 @@ class DesktopVisionAgent:
 
         # Optional Playwright / AT-SPI shortcut for structured apps
         if not force_visual:
-            hybrid = self._try_hybrid_dom_or_atspi(goal)
+            hybrid = self._try_hybrid_dom_or_atspi(goal, start_seq)
             if hybrid is not None:
-                self._record_upgrade_outcome(goal, "cli_shortcut", [{"action": "hybrid"}], start_t)
+                if hybrid.ok:
+                    self._record_upgrade_outcome(goal, "cli_shortcut", [{"action": "hybrid"}], start_t)
                 return hybrid
 
         # 3-tier router: replay a cached macro on Tier 1 when telemetry says it is reliable
@@ -1887,7 +1895,16 @@ class DesktopVisionAgent:
                             return ToolResult(ok=False, title="Aborted", output="Live mode kill-switch is active.", exit_code=130)
                         if on_step:
                             on_step(1, "replay", f"Tier 1 macro for {goal[:40]}.")
-                        descs = [controller.execute_action(a) for a in saved_macro["actions"]]
+                        descs = []
+                        for action in saved_macro["actions"]:
+                            if self._abort_requested(start_seq):
+                                return ToolResult(
+                                    ok=False,
+                                    title="Aborted",
+                                    output="Stopped desktop control at your request.",
+                                    exit_code=130,
+                                )
+                            descs.append(controller.execute_action(action))
                         elapsed = int((time.monotonic() - start_t) * 1000)
                         self._record_upgrade_outcome(
                             goal, "hotkey", saved_macro["actions"], start_t
@@ -1985,7 +2002,16 @@ class DesktopVisionAgent:
                     upgrade.speech_timer.mark_first_action()
                 except Exception:
                     _log.debug("speech-to-action instant mark failed", exc_info=True)
-            descs = [controller.execute_action(a) for a in acts]
+            descs = []
+            for action in acts:
+                if self._abort_requested(start_seq):
+                    return ToolResult(
+                        ok=False,
+                        title="Aborted",
+                        output="Stopped desktop control at your request.",
+                        exit_code=130,
+                    )
+                descs.append(controller.execute_action(action))
             elapsed = int((time.monotonic() - start_t) * 1000)
             self.toolkit._append_audit_entry("desktop_instant", "; ".join(descs), ok=True, duration_ms=elapsed, risk_tier="MUTATING_LOCAL")
             self._record_upgrade_outcome(goal, "hotkey", acts, start_t)
@@ -2010,6 +2036,13 @@ class DesktopVisionAgent:
                 on_step(1, "replay", f"Replaying saved workflow for {goal[:40]}.")
             descs = []
             for a in saved_macro["actions"]:
+                if self._abort_requested(start_seq):
+                    return ToolResult(
+                        ok=False,
+                        title="Aborted",
+                        output="Stopped desktop control at your request.",
+                        exit_code=130,
+                    )
                 descs.append(controller.execute_action(a))
                 time.sleep(0.06)
             elapsed = int((time.monotonic() - start_t) * 1000)

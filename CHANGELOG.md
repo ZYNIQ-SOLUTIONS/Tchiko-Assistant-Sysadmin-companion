@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack.
 
 ### Fixed
-- **Live Mode hardening**: Settings Live Mode now keeps `live_mode.enabled` aligned with the toggle. Stopping Live Mode no longer loses a race with a late ScreenCast arm. Desktop cancel/kill-switch survives the vision-loop reset. Mic recorder death marks listening inactive. Serve scripts bind loopback by default. Incomplete Hugging Face `config.json` snapshots are not treated as cached, while CosyVoice3 snapshots that use `.pt`/`.onnx` weights and `cosyvoice3.yaml` still count as cached. RC TTS URL writes the key the voice engine actually reads.
+- **Live Mode hardening**: Settings Live Mode now keeps `live_mode.enabled` aligned with the toggle. Stopping Live Mode no longer loses a race with a late ScreenCast arm. Desktop cancel/kill-switch survives the vision-loop reset and stops macro, instant, and AT-SPI actions between steps. A stop during Live Mode startup no longer restarts voice or vision. Mic recorder death marks listening inactive. Serve scripts bind loopback by default. Incomplete Hugging Face `config.json` snapshots are not treated as cached, while CosyVoice3 snapshots that use `.pt`/`.onnx` weights and `cosyvoice3.yaml` still count as cached. RC TTS URL writes the key the voice engine actually reads.
 - **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.
 
 ## [2.1.0] - 2026-12-20

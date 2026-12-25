@@ -211,6 +211,51 @@ class TestMatchedRunGoalGuards(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.exit_code, 130)
 
+    def test_macro_replay_stops_between_actions(self) -> None:
+        calls: list[object] = []
+
+        def _exec(action: object) -> str:
+            calls.append(action)
+            if len(calls) == 1:
+                self.agent.cancel()
+            return "clicked"
+
+        self.agent._controller.execute_action = _exec  # type: ignore[method-assign]
+        self.agent.recorder.record(
+            "click the mystery widget",
+            [{"action": "click", "x": 0.1, "y": 0.1}, {"action": "click", "x": 0.2, "y": 0.2}],
+        )
+        with (
+            patch("tchiko.desktop_agent.try_instant_desktop_action", return_value=None),
+            patch("tchiko.desktop_agent.try_smart_app_or_url_launch", return_value=None),
+        ):
+            res = self.agent.run_goal("click the mystery widget")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 130)
+        self.assertEqual(len(calls), 1)
+
+    def test_atspi_invoke_stops_when_cancelled(self) -> None:
+        self.cfg.data.setdefault("desktop_control", {})["use_atspi_invoke"] = True
+        invoked: list[str] = []
+        element = type("El", (), {"name": "Save", "element_id": "save-1", "role": "button"})()
+
+        def _snapshot(*_a: object, **_k: object) -> tuple[str, list[object]]:
+            self.agent.cancel()
+            return "App", [element]
+
+        self.agent.ui_tree.snapshot_active_window = _snapshot  # type: ignore[method-assign]
+        self.agent.ui_tree.invoke_element_action = lambda element_id: invoked.append(str(element_id)) or True  # type: ignore[method-assign]
+        with (
+            patch("tchiko.desktop_agent.try_instant_desktop_action", return_value=None),
+            patch("tchiko.desktop_agent.try_smart_app_or_url_launch", return_value=None),
+            patch("tchiko.desktop_agent.get_screen_size", return_value=(1920, 1080)),
+            patch.object(self.agent, "_is_remote_mcp_active", return_value=False),
+        ):
+            res = self.agent.run_goal("click Save")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 130)
+        self.assertEqual(invoked, [])
+
     def test_prior_cancel_does_not_block_later_goal(self) -> None:
         self.agent.cancel()
         self.assertTrue(self.agent._cancel_event.is_set())
