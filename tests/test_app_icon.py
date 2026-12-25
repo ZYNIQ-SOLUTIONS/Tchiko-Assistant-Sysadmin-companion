@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,8 +88,8 @@ class TestTchikoAppIcons(unittest.TestCase):
         self.assertTrue(rc_svg_path.is_file())
         official = official_path.read_text(encoding="utf-8")
         rc_svg = rc_svg_path.read_text(encoding="utf-8")
-        # Self-test rewrites only the desktop Cairo SVG, so require the BoopFace
-        # mark rather than a byte-identical copy of a file that can be regenerated.
+        # Require the BoopFace Cairo export rather than a byte-identical copy of
+        # a file self-test can regenerate.
         for label, svg in (("desktop", official), ("rc", rc_svg)):
             self.assertIn('viewBox="0 0 360 340"', svg, label)
             self.assertIn("<svg", svg, label)
@@ -100,12 +102,31 @@ class TestTchikoAppIcons(unittest.TestCase):
         self.assertIn("install-desktop:", makefile)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            icon_dir = home / ".local/share/icons/hicolor/48x48/apps"
-            icon_dir.mkdir(parents=True)
-            src = PROJECT_ROOT / "assets" / "icons" / "tchiko-assistant-48.png"
-            dest = icon_dir / "tchiko-assistant.png"
-            dest.write_bytes(src.read_bytes())
-            self.assertEqual(_png_size(dest), (48, 48))
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            completed = subprocess.run(
+                ["make", "install-desktop"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            for size in DESKTOP_ICON_SIZES:
+                dest = home / f".local/share/icons/hicolor/{size}x{size}/apps/tchiko-assistant.png"
+                self.assertTrue(dest.is_file(), dest)
+                self.assertEqual(_png_size(dest), (size, size), dest.name)
+                src = PROJECT_ROOT / "assets" / "icons" / f"tchiko-assistant-{size}.png"
+                self.assertEqual(dest.read_bytes(), src.read_bytes(), dest.name)
+            svg = home / ".local/share/icons/hicolor/scalable/apps/tchiko-assistant.svg"
+            self.assertTrue(svg.is_file())
+            self.assertEqual(svg.read_bytes(), (PROJECT_ROOT / "assets" / "tchiko-logo.svg").read_bytes())
+            desktop = home / ".local/share/applications/Tchiko-Assistant.desktop"
+            self.assertTrue(desktop.is_file())
+            desktop_text = desktop.read_text(encoding="utf-8")
+            self.assertIn("Icon=tchiko-assistant", desktop_text)
+            self.assertIn(f"Exec={PROJECT_ROOT}/run_tchiko.sh", desktop_text)
 
 
 class TestSettingsLiveModeTab(unittest.TestCase):
@@ -154,6 +175,11 @@ class TestSettingsLiveModeWindow(unittest.TestCase):
         import json
         import tempfile
 
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+
         from tchiko.config_manager import ConfigManager
         from tchiko.settings_window import TchikoSettingsWindow
         from tchiko.ui_theme import APP_ICON_PATH
@@ -175,6 +201,10 @@ class TestSettingsLiveModeWindow(unittest.TestCase):
             window = TchikoSettingsWindow(cfg)
             try:
                 window.show_all()
+                icons = Gtk.Window.get_default_icon_list()
+                self.assertTrue(icons)
+                self.assertEqual(icons[0].get_width(), 512)
+                self.assertEqual(icons[0].get_height(), 512)
                 self.assertIn("live", window._nav_buttons)
                 self.assertIn("companion", window._nav_buttons)
                 window.open_page("live")
