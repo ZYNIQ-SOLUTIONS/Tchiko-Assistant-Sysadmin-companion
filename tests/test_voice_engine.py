@@ -457,6 +457,73 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         engine._deliver_partial("open firefox", 3)
         self.assertEqual(seen, [("open firefox", 3)])
 
+    def test_callback_typeerror_is_not_retried_as_one_argument(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        calls: list[tuple[str, ...]] = []
+
+        def _partial(text: str, generation: int = 0) -> None:
+            calls.append((text, str(generation)))
+            raise TypeError("callback failed after recording the partial")
+
+        engine.on_partial_transcript = _partial
+        with self.assertRaises(TypeError):
+            engine._deliver_partial("open firefox", 4)
+        self.assertEqual(calls, [("open firefox", "4")])
+
+        flushed: list[str] = []
+        engine.on_transcript = flushed.append
+        engine._active = True
+        engine._dispatch_combined_turn("scroll down", 4)
+        self.assertEqual(flushed, ["scroll down"])
+
+    def test_stt_worker_keeps_the_generation_captured_with_the_audio(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        seen: list[int] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda _text, gen=0: seen.append(int(gen)))
+        engine._active = True
+        engine._active_speech_gen = 9
+        engine._stt_sem.acquire()
+
+        def _transcribe(_wav: bytes, on_partial=None) -> str:
+            engine._active_speech_gen = 10
+            return "scroll down"
+
+        with patch.object(engine, "transcribe_wav", side_effect=_transcribe):
+            engine._run_stt_worker(b"\x00\x00" * 1600, utterance_gen=8)
+        self.assertEqual(seen, [8])
+
+    def test_scheduled_partial_keeps_the_generation_of_its_audio(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[tuple[str, int]] = []
+        done = threading.Event()
+
+        def _partial(text: str, generation: int = 0) -> None:
+            seen.append((text, int(generation)))
+            done.set()
+
+        engine.on_partial_transcript = _partial
+        engine._active_speech_gen = 6
+
+        def _transcribe(_wav: bytes, _config: object, timeout: int = 4, on_partial=None) -> str:
+            engine._active_speech_gen = 7
+            if on_partial is not None:
+                on_partial("open firefox")
+            return "open firefox"
+
+        with patch("tchiko.streaming_stt.transcribe_live", side_effect=_transcribe):
+            engine._schedule_partial_transcript(b"\x00\x00" * 16000, utterance_gen=6)
+            self.assertTrue(done.wait(2.0))
+        self.assertTrue(seen)
+        self.assertTrue(all(generation == 6 for _text, generation in seen))
+
 
 if __name__ == "__main__":
     unittest.main()

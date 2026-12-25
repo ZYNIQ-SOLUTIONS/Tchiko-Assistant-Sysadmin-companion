@@ -149,15 +149,41 @@ class LiveUpgradeRuntime:
             self.early.set_utterance_gen(self._utterance_gen)
             return int(self._utterance_gen)
 
+    def _onset_still_live(self) -> bool:
+        """True while Live Mode may still warm vision or show the red cursor."""
+        return bool(self._started) and not bool(self.kill.tripped)
+
+    def _partial_is_current_locked(self, generation: int) -> bool:
+        """True when ``generation`` may still update agreement or launch. Caller holds ``_lock``."""
+        return (
+            bool(self._started)
+            and not bool(self.kill.tripped)
+            and bool(self._partials_open)
+            and int(generation) == int(self._utterance_gen)
+        )
+
+    def _hide_onset_cursor(self) -> None:
+        """Undo a speech-onset cursor show that lost a race with stop."""
+        agent = self.desktop_agent
+        if agent is None:
+            return
+        try:
+            agent._controller.preserve_system_pointer = False
+            agent._controller._emit_cursor("hide", 0.5, 0.5, "")
+        except Exception:
+            _log.debug("speech-onset red cursor hide failed", exc_info=True)
+
     def warm_speech_onset(self) -> None:
         """Warm vision and the red cursor after an utterance has already begun."""
-        if not self._started or self.kill.tripped:
+        if not self._onset_still_live():
             return
         self.reflect.touch()
         try:
             self.ring.latest()
         except Exception:
             _log.debug("speech-onset vision touch failed", exc_info=True)
+        if not self._onset_still_live():
+            return
         if self._on_reticle is not None:
             try:
                 self._on_reticle("listening")
@@ -168,8 +194,15 @@ class LiveUpgradeRuntime:
             (getattr(self.config, "data", {}) or {}).get("desktop_control", {}).get("show_virtual_cursor", False)
         ):
             try:
+                if not self._onset_still_live():
+                    return
                 agent._controller.preserve_system_pointer = True
+                if not self._onset_still_live():
+                    self._hide_onset_cursor()
+                    return
                 agent._controller._emit_cursor("show", 0.5, 0.5, "live")
+                if not self._onset_still_live():
+                    self._hide_onset_cursor()
             except Exception:
                 _log.debug("speech-onset red cursor show failed", exc_info=True)
 
@@ -213,7 +246,27 @@ class LiveUpgradeRuntime:
                         return agent.run_goal(goal, cancel_seq=seq)
 
                     self.early._action_runner = _run_instant
-            plan = self.early.consider(text, generation=bound_gen)
+                # Agreement stays on the state lock so barge-in cannot open the
+                # next utterance between the generation check and this partial.
+                plan = self.early.consider(
+                    text,
+                    generation=bound_gen,
+                    still_current=lambda gen=bound_gen: self._partial_is_current_locked(gen),
+                    defer_launch=True,
+                )
+            if plan is None:
+                return None
+            with self._lock:
+                still_current = self._partial_is_current_locked(bound_gen)
+            if not still_current:
+                self.early.abandon_deferred_launch()
+                return None
+
+            def _still_current(gen: int = bound_gen) -> bool:
+                with self._lock:
+                    return self._partial_is_current_locked(gen)
+
+            plan = self.early.complete_deferred_launch(still_current=_still_current)
             if plan is not None:
                 self.speech_timer.mark_first_action(early_start=True)
             return plan

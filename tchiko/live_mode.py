@@ -297,10 +297,11 @@ class LiveModeController:
             invalidate_model_probe_cache()
         except Exception:
             _log.debug("model probe cache reset failed", exc_info=True)
-        voice_ok = self.voice_engine.start_live()
-        stale = self._startup_interrupted(arm_token)
-        if stale is not None:
-            return stale
+        # Start the upgrade before the microphone. Speech onset binds the
+        # generation from begin_utterance, and that call does not advance the
+        # generation until start() has run. Starting the mic first lets the
+        # first utterance tag partials with the pre-start generation, which
+        # start() then replaces.
         if self.upgrade is not None:
             try:
                 self.upgrade.start()
@@ -310,6 +311,10 @@ class LiveModeController:
                 self.voice_engine.speech_timer = self.upgrade.speech_timer
             except Exception:
                 _log.warning("live upgrade start failed; continuing without upgrade services", exc_info=True)
+        stale = self._startup_interrupted(arm_token)
+        if stale is not None:
+            return stale
+        voice_ok = self.voice_engine.start_live()
         stale = self._startup_interrupted(arm_token)
         if stale is not None:
             return stale

@@ -875,6 +875,96 @@ class TestLiveReviewFixes(unittest.TestCase):
         release.set()
         worker.join(2.0)
 
+    def test_barge_in_before_deferred_launch_does_not_fire_stale_partial(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.begin_utterance()
+        old_gen = runtime.utterance_gen
+        real_complete = runtime.early.complete_deferred_launch
+
+        def _barge_in_then_launch(still_current=None):
+            runtime.begin_utterance()
+            return real_complete(still_current=still_current)
+
+        runtime.early.complete_deferred_launch = _barge_in_then_launch  # type: ignore[method-assign]
+        with (
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", old_gen))
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", old_gen))
+        self.assertFalse(launched)
+
+    def test_new_utterance_does_not_inherit_previous_partial_agreement(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.begin_utterance()
+        with (
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", runtime.utterance_gen))
+            runtime.begin_utterance()
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", runtime.utterance_gen))
+            self.assertFalse(launched)
+            plan = runtime.on_partial_transcript("Open Chrome", runtime.utterance_gen)
+        self.assertIsNotNone(plan)
+        self.assertTrue(launched)
+
+    def test_delayed_onset_does_not_reshow_cursor_after_stop(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        cfg.data.setdefault("desktop_control", {})["show_virtual_cursor"] = True
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        shown: list[str] = []
+
+        class _Controller:
+            preserve_system_pointer = False
+
+            def _emit_cursor(self, action: str, *_args: object, **_kwargs: object) -> None:
+                shown.append(action)
+                if action == "show":
+                    runtime.stop()
+
+        runtime.desktop_agent = type("Agent", (), {"_controller": _Controller()})()
+        runtime.warm_speech_onset()
+        self.assertIn("show", shown)
+        self.assertEqual(shown[-1], "hide")
+        self.assertFalse(runtime.desktop_agent._controller.preserve_system_pointer)
+
     def test_restart_keeps_generation_ahead_of_previous_session(self) -> None:
         from tchiko.live_upgrade import LiveUpgradeRuntime
 
