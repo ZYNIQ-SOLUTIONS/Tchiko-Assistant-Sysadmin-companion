@@ -843,18 +843,97 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
             _live_session=7,
         )
 
-        app._voice_transcript_lock.acquire()
+        class _HandshakeLock:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self.waiting = threading.Event()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                if self._lock.acquire(blocking=False):
+                    return True
+                self.waiting.set()
+                return self._lock.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                self._lock.release()
+
+            def __enter__(self) -> "_HandshakeLock":
+                self.acquire()
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                self.release()
+
+        handshake = _HandshakeLock()
+        app._voice_transcript_lock = handshake
+        handshake.acquire()
         worker = threading.Thread(
             target=app._on_voice_transcript,
             args=("scroll down", 4, 7),
         )
         worker.start()
+        self.assertTrue(handshake.waiting.wait(2.0))
         app.voice_engine._live_session = 9
-        app._voice_transcript_lock.release()
+        handshake.release()
         worker.join(2.0)
         self.assertFalse(worker.is_alive())
         self.assertEqual(seen, [])
         self.assertEqual(app._last_voice_utterance_gen, 0)
+
+    def test_session_invalidate_waits_for_in_flight_transcript(self) -> None:
+        import tempfile
+        import threading
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+        from tchiko.config_manager import ConfigManager
+        from tchiko.voice_engine import TchikoVoiceEngine
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 0
+        app._last_voice_utterance_gen = 0
+        app._voice_transcript_lock = threading.Lock()
+        app._active_voice_stream = None
+        app.live_mode = SimpleNamespace(upgrade=None, is_active=True)
+        entered = threading.Event()
+        release = threading.Event()
+        seen: list[str] = []
+
+        def _log(_kind: str, transcript: str) -> None:
+            seen.append(transcript)
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+
+        app.assistant_win = SimpleNamespace(record_live_log=_log)
+        engine = TchikoVoiceEngine(cfg, on_transcript=app._on_voice_transcript)
+        engine._active = True
+        engine._live_session = 7
+        app.voice_engine = engine
+
+        worker = threading.Thread(target=app._on_voice_transcript, args=("stop talking", 4, 7))
+        worker.start()
+        self.assertTrue(entered.wait(2.0))
+        invalidated = threading.Event()
+
+        def _invalidate() -> None:
+            engine.invalidate_live_session()
+            invalidated.set()
+
+        stopper = threading.Thread(target=_invalidate)
+        stopper.start()
+        self.assertFalse(invalidated.wait(0.2))
+        release.set()
+        worker.join(2.0)
+        stopper.join(2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertEqual(seen, ["stop talking"])
+        self.assertTrue(invalidated.is_set())
+        self.assertNotEqual(engine._live_session, 7)
 
 
 if __name__ == "__main__":
