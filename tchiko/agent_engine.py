@@ -43,6 +43,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import config
+
 from .agent_loop import ResilientAgentLoop
 from .brain import AdaptiveBrain
 from .chat_sessions import CHAT_DB_PATH, PerSessionMem0Store
@@ -223,11 +225,11 @@ class TchikoAgentEngine:
                 gpu = ""
         if gpu:
             lines.append(f"- GPU: {gpu}")
-        shell = os.path.basename(os.environ.get("SHELL", "") or "bash")
-        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
-        session = os.environ.get("XDG_SESSION_TYPE", "")
+        shell = os.path.basename(config.get_env("SHELL", "") or "bash")
+        desktop = config.get_env("XDG_CURRENT_DESKTOP", "") or ""
+        session = config.get_env("XDG_SESSION_TYPE", "") or ""
         lines.append(
-            f"- User `{os.environ.get('USER', '')}`, home `{Path.home()}`, login shell `{shell}` "
+            f"- User `{config.get_env('USER', '')}`, home `{Path.home()}`, login shell `{shell}` "
             f"(rc file `~/.{shell}rc`)" + (f", desktop {desktop} on {session}" if desktop else "")
         )
         present = [
@@ -2394,7 +2396,7 @@ class TchikoAgentEngine:
 
         gemini_key = (
             stored_gemini_api_key()
-            or os.getenv("GEMINI_API_KEY")
+            or config.get_env("GEMINI_API_KEY", "")
             or agent_cfg.get("gemini_api_key", "")
         ).strip()
         has_gemini = bool(gemini_key) and gemini_key != "your_gemini_api_key_here"

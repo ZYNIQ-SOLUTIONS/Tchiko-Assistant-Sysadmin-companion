@@ -21,6 +21,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import config
+
 from .config_manager import PROJECT_ROOT, local_backend_preference, ollama_base_urls, vllm_api_key
 from .live_models import (
     DEFAULT_TTS_MODEL,
@@ -497,7 +499,7 @@ def _resolve_sample_path(config_data: Optional[Dict[str, Any]]) -> Path:
 
 def _silero_fingerprint() -> Tuple[Any, ...]:
     """Cheap stamp of the ONNX file and runtime so the backend cache can refresh."""
-    env = os.environ.get("TCHIKO_SILERO_ONNX", "").strip()
+    env = (config.get_env("TCHIKO_SILERO_ONNX", "") or "").strip()
     candidates = [Path(env)] if env else list(DEFAULT_ONNX_CANDIDATES)
     stamps: List[Tuple[str, bool, int, int]] = []
     for path in candidates:

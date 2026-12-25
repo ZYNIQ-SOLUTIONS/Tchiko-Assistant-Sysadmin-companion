@@ -30,6 +30,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+import config
+
 _log = logging.getLogger("tchiko.noca_live")
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -51,7 +53,7 @@ _OCCUPIED_STATES = {"paused", "interrupted"}
 
 
 def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in _TRUTHY
+    return (config.get_env(name, "") or "").strip().lower() in _TRUTHY
 
 
 def _settings_command_path() -> str:
@@ -77,7 +79,7 @@ def noca_experiment_enabled() -> bool:
 
 def noca_bin() -> Optional[str]:
     """Return the NOCA CLI path from ``TCHIKO_NOCA_BIN`` or ``PATH``."""
-    override = (os.getenv("TCHIKO_NOCA_BIN") or "").strip()
+    override = (config.get_env("TCHIKO_NOCA_BIN", "") or "").strip()
     if override:
         return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
     return shutil.which("noca")
@@ -85,7 +87,7 @@ def noca_bin() -> Optional[str]:
 
 def noca_sandbox() -> str:
     """Return the configured sandbox name, or an empty string."""
-    return (os.getenv("TCHIKO_NOCA_SANDBOX") or "").strip()
+    return (config.get_env("TCHIKO_NOCA_SANDBOX", "") or "").strip()
 
 
 def _docker_host() -> str:
@@ -95,11 +97,11 @@ def _docker_host() -> str:
 
         return docker_host()
     except Exception:
-        return (os.getenv("DOCKER_HOST") or "").strip()
+        return (config.get_env("DOCKER_HOST", "") or "").strip()
 
 
 def _task_timeout_seconds() -> float:
-    raw = (os.getenv("TCHIKO_NOCA_TASK_TIMEOUT") or "120").strip()
+    raw = (config.get_env("TCHIKO_NOCA_TASK_TIMEOUT", "120") or "120").strip()
     try:
         value = float(raw)
     except ValueError:
@@ -200,7 +202,7 @@ def probe_noca_runtime() -> Dict[str, Any]:
 
     cosign_paths = ("/usr/bin/cosign", "/usr/local/bin/cosign", "/opt/homebrew/bin/cosign")
     if not any(os.path.isfile(path) for path in cosign_paths) and not (
-        os.getenv("NOCA_COSIGN_BIN") or ""
+        config.get_env("NOCA_COSIGN_BIN", "") or ""
     ).strip():
         missing.append("cosign at /usr/bin/cosign, /usr/local/bin/cosign, or NOCA_COSIGN_BIN")
 

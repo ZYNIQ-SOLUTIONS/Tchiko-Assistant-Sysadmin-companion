@@ -38,6 +38,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/tchiko \
     USER=tchiko \
     SHELL=/bin/bash \
+    PYTHONPATH=/app \
     TCHIKO_RC_PORT=8765 \
     TCHIKO_RC_TLS=1 \
     TCHIKO_PERMISSIONS=supervised
@@ -52,7 +53,7 @@ RUN apt-get update \
 
 # Native ECDH/AES-GCM and TLS certificate generation (pure-Python fallbacks exist, but are slower
 # and not constant-time). Prebuilt wheels exist for amd64 and arm64.
-RUN pip install "cryptography>=44,<50"
+RUN pip install "cryptography>=44,<50" "python-dotenv>=1.0.0"
 
 RUN groupadd --gid 10001 tchiko \
  && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/tchiko --shell /bin/bash tchiko
@@ -60,7 +61,7 @@ RUN groupadd --gid 10001 tchiko \
 WORKDIR /app
 
 # Code and static assets: root-owned, read-only for the runtime user.
-COPY main.py pyproject.toml LICENSE ./
+COPY config.py main.py pyproject.toml LICENSE ./
 COPY tchiko/ tchiko/
 COPY rc/ rc/
 COPY skills/ skills/

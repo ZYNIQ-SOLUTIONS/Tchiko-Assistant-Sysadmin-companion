@@ -39,6 +39,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+import config
+
 from .config_manager import ConfigManager, PROJECT_ROOT
 from .experiences import (
     ExperienceRegistry,
@@ -1123,9 +1125,9 @@ class AdaptiveBrain:
             except Exception:
                 t = {}
 
-        shell = os.path.basename(os.environ.get("SHELL", "") or "bash")
-        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "") or "headless"
-        session_type = os.environ.get("XDG_SESSION_TYPE", "") or "tty"
+        shell = os.path.basename(config.get_env("SHELL", "") or "bash")
+        desktop = config.get_env("XDG_CURRENT_DESKTOP", "") or "headless"
+        session_type = config.get_env("XDG_SESSION_TYPE", "") or "tty"
         toolchains = [
             n for n in (
                 "apt", "snap", "flatpak", "docker", "podman", "kubectl",

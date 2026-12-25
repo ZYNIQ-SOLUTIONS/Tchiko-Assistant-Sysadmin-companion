@@ -16,10 +16,10 @@ import signal
 import sys
 from typing import Any, Optional
 
-# Ensure XWayland/X11 backend is preferred on Ubuntu GNOME Wayland so that
-# frameless window positioning (`move(x, y)`) and `set_keep_above(True)` work reliably.
-os.environ.setdefault("GDK_BACKEND", "x11,wayland")
-os.environ.setdefault("DISPLAY", ":0")
+import config
+
+# Set the GTK defaults before importing any application modules that may load GTK.
+config.set_defaults()
 
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.config_manager import CONFIG_PATH, ConfigManager, PROJECT_ROOT, supervised_permissions_template
@@ -147,7 +147,7 @@ def run_self_test() -> int:
 
 def run_desktop_smoke(timeout_sec: float = 5.0) -> int:
     """Boot GTK companion briefly for CI/Xvfb smoke (AC-004). Exits cleanly without user interaction."""
-    if not os.environ.get("DISPLAY"):
+    if not config.get_env("DISPLAY"):
         print("❌ Desktop smoke requires DISPLAY (use xvfb-run -a)", file=sys.stderr)
         return 1
 
@@ -1340,7 +1340,7 @@ def main() -> int:
     parser.add_argument(
         "--rc-public-url",
         type=str,
-        default=os.environ.get("TCHIKO_RC_PUBLIC_URL") or None,
+        default=config.get_env("TCHIKO_RC_PUBLIC_URL") or None,
         help="Externally reachable base URL printed in pairing links, e.g. https://host:8765 "
         "(env: TCHIKO_RC_PUBLIC_URL; useful behind NAT, Docker, or a reverse proxy)",
     )
@@ -1358,25 +1358,25 @@ def main() -> int:
     parser.add_argument(
         "--rc-tls-cert",
         type=str,
-        default=os.environ.get("TCHIKO_RC_TLS_CERT") or None,
+        default=config.get_env("TCHIKO_RC_TLS_CERT") or None,
         help="Path to a custom TLS certificate PEM file for Tchiko RC (e.g. Let's Encrypt fullchain.pem)",
     )
     parser.add_argument(
         "--rc-tls-key",
         type=str,
-        default=os.environ.get("TCHIKO_RC_TLS_KEY") or None,
+        default=config.get_env("TCHIKO_RC_TLS_KEY") or None,
         help="Path to a custom TLS private key PEM file for Tchiko RC (e.g. Let's Encrypt privkey.pem)",
     )
     parser.add_argument(
         "--rc-tunnel",
         action="store_true",
-        default=os.environ.get("TCHIKO_RC_TUNNEL", "").strip().lower() in ("1", "true", "yes", "on"),
+        default=(config.get_env("TCHIKO_RC_TUNNEL", "") or "").strip().lower() in ("1", "true", "yes", "on"),
         help="Expose Tchiko RC outside the local network using Cloudflare Tunnel (cloudflared)",
     )
     parser.add_argument(
         "--rc-tunnel-token",
         type=str,
-        default=os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or os.environ.get("TCHIKO_CF_TUNNEL_TOKEN") or None,
+        default=config.get_env("CLOUDFLARE_TUNNEL_TOKEN") or config.get_env("TCHIKO_CF_TUNNEL_TOKEN") or None,
         help="Cloudflare Zero Trust named tunnel token (implies named tunnel mode; env: CLOUDFLARE_TUNNEL_TOKEN)",
     )
     parser.add_argument(
@@ -1409,9 +1409,9 @@ def main() -> int:
         return 0
 
     if args.rc_tls_cert:
-        os.environ["TCHIKO_RC_TLS_CERT"] = args.rc_tls_cert
+        config.set_env("TCHIKO_RC_TLS_CERT", args.rc_tls_cert)
     if args.rc_tls_key:
-        os.environ["TCHIKO_RC_TLS_KEY"] = args.rc_tls_key
+        config.set_env("TCHIKO_RC_TLS_KEY", args.rc_tls_key)
 
     if args.self_test:
         return run_self_test()

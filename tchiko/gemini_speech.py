@@ -20,10 +20,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
+
+import config
 
 _log = logging.getLogger("tchiko.gemini_speech")
 
@@ -44,7 +45,7 @@ _TTS_VOICE = "Kore"
 
 
 def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in _TRUTHY
+    return (config.get_env(name, "") or "").strip().lower() in _TRUTHY
 
 
 def _settings_speech_path() -> str:
@@ -75,7 +76,7 @@ def gemini_api_key() -> str:
 
         key = stored_gemini_api_key()
     except Exception:
-        key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        key = (config.get_env("GEMINI_API_KEY", "") or "").strip()
     if not key or key == "your_gemini_api_key_here":
         return ""
     return key
@@ -205,7 +206,7 @@ def transcribe_wav(wav_bytes: bytes, timeout: float = 30.0) -> Optional[str]:
         _log.info("Gemini STT skipped: Gemini API key is not set")
         return None
     payload = {
-        "model": os.getenv("TCHIKO_GEMINI_STT_MODEL", _STT_MODEL).strip() or _STT_MODEL,
+        "model": (config.get_env("TCHIKO_GEMINI_STT_MODEL", _STT_MODEL) or _STT_MODEL).strip() or _STT_MODEL,
         "store": False,
         "input": [
             {
@@ -240,8 +241,8 @@ def synthesize_wav(text: str, timeout: float = 30.0) -> Optional[bytes]:
     if not gemini_api_key():
         _log.info("Gemini TTS skipped: Gemini API key is not set")
         return None
-    model = os.getenv("TCHIKO_GEMINI_TTS_MODEL", _TTS_MODEL).strip() or _TTS_MODEL
-    voice = os.getenv("TCHIKO_GEMINI_TTS_VOICE", _TTS_VOICE).strip() or _TTS_VOICE
+    model = (config.get_env("TCHIKO_GEMINI_TTS_MODEL", _TTS_MODEL) or _TTS_MODEL).strip() or _TTS_MODEL
+    voice = (config.get_env("TCHIKO_GEMINI_TTS_VOICE", _TTS_VOICE) or _TTS_VOICE).strip() or _TTS_VOICE
     payload = {
         "model": model,
         "store": False,

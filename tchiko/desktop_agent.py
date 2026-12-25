@@ -36,6 +36,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import config
+
 from .config_manager import (
     ConfigManager,
     PROJECT_ROOT,
@@ -69,10 +71,10 @@ DESKTOP_BACKENDS: Tuple[Tuple[str, str], ...] = (
 
 def detect_display_session() -> str:
     """Detect the active Linux desktop display server ('wayland', 'x11', or 'headless')."""
-    sess = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
-    if sess == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
+    sess = (config.get_env("XDG_SESSION_TYPE") or "").strip().lower()
+    if sess == "wayland" or config.get_env("WAYLAND_DISPLAY"):
         return "wayland"
-    if sess == "x11" or os.environ.get("DISPLAY"):
+    if sess == "x11" or config.get_env("DISPLAY"):
         return "x11"
     return "headless"
 
@@ -1291,7 +1293,7 @@ def _capture_ffmpeg_x11_jpeg(max_width: int = 960) -> Optional[bytes]:
     if not shutil.which("ffmpeg"):
         return None
     try:
-        disp = os.environ.get("DISPLAY", ":0")
+        disp = config.get_env("DISPLAY", ":0") or ":0"
         r = subprocess.run(
             [
                 "ffmpeg", "-y", "-loglevel", "error",

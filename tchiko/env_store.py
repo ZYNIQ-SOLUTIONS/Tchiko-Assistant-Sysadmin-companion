@@ -652,14 +652,30 @@ class EnvStore:
                 return None
         if not row:
             return ""
-        secret, payload = int(row[0]), str(row[1] or "")
+        return self._decode_value(field, int(row[0]), str(row[1] or ""))
+
+    def _decode_value(self, field: EnvField, secret: int, payload: str) -> Optional[str]:
         if secret or field.kind in SECRET_KINDS:
-            decrypted = self._decrypt(name, payload)
+            decrypted = self._decrypt(field.name, payload)
             if not decrypted and payload:
                 # A stored secret that cannot be decrypted is not an empty slot.
                 return None
             return decrypted
         return payload
+
+    def _config_values(
+        self, conn: sqlite3.Connection, *, include_secrets: bool = True
+    ) -> Dict[str, Optional[str]]:
+        """Read the settings overlay in one query, preserving unreadable rows as None."""
+        values = {}
+        for name, secret, payload in conn.execute("SELECT name, secret, payload FROM entries"):
+            field = FIELDS_BY_NAME.get(name)
+            if not field or not field.config_path:
+                continue
+            if not include_secrets and field.kind in SECRET_KINDS:
+                continue
+            values[name] = self._decode_value(field, int(secret), str(payload or ""))
+        return values
 
     def _write_row(self, conn: sqlite3.Connection, name: str, value: str) -> None:
         field = self._require_field(name)
@@ -741,15 +757,22 @@ class EnvStore:
 
     def overlay_config(self, config_data: Dict[str, Any]) -> None:
         """Write stored values into an in-memory settings dict for existing readers."""
-        if not isinstance(config_data, dict):
+        if not isinstance(config_data, dict) or not self._prepare_read():
             return
-        for field in ENV_FIELDS:
-            if not field.config_path or not self.has(field.name):
-                continue
-            value = self.get(field.name)
+        try:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    values = self._config_values(conn)
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error):
+            return
+        for name, value in values.items():
             if not value:
                 # An empty stored URL must not hide settings or environment fallbacks.
                 continue
+            field = FIELDS_BY_NAME[name]
             _nested_set(config_data, field.config_path, value)
             if field.name == "vllm_tts_base_url":
                 voice = config_data.setdefault("voice", {})
@@ -810,9 +833,6 @@ class EnvStore:
                 if isinstance(voice, dict):
                     voice["vllm_tts_url"] = value
 
-    def _secret_undecryptable(self, name: str) -> bool:
-        return self.has(name) and not self.get(name)
-
     def capture_config(self, config_data: Dict[str, Any], include_secrets: bool = True) -> None:
         """Persist URL and secret fields from an in-memory settings dict."""
         if not isinstance(config_data, dict):
@@ -841,10 +861,6 @@ class EnvStore:
                 if cleaned:
                     pending.append((field.name, cleaned))
                 elif value == "":
-                    if self._secret_undecryptable(field.name):
-                        # Keep ciphertext that cannot be decrypted. An empty in-memory
-                        # value is not an explicit clear when the key or payload failed.
-                        continue
                     pending.append((field.name, None))
             elif value and value != defaults.get(field.name, ""):
                 pending.append((field.name, value))
@@ -857,10 +873,18 @@ class EnvStore:
             self._prepare_write()
             conn = self._connect(write=True)
             try:
+                # GTK saves switches immediately. Don't acquire SQLite's writer
+                # lock (or re-encrypt tokens) for an unrelated settings change.
+                current = self._config_values(conn, include_secrets=include_secrets)
                 for name, value in pending:
                     if value is None:
+                        if name not in current:
+                            continue
+                        if FIELDS_BY_NAME[name].kind in SECRET_KINDS and not current[name]:
+                            # An empty setting must not erase unreadable ciphertext.
+                            continue
                         conn.execute("DELETE FROM entries WHERE name = ?", (name,))
-                    else:
+                    elif value != current.get(name):
                         self._write_row(conn, name, value)
                 conn.commit()
             except Exception:

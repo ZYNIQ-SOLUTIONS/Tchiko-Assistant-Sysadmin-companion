@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+import config
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_HTTP_HEADER_BYTES = 16 * 1024
 MAX_WS_MESSAGE_BYTES = 5 * 1024 * 1024  # 5 MiB
@@ -85,7 +87,7 @@ CERT_RENEW_AFTER_SEC = 300 * 86400  # renew well before the 365-day expiry
 
 def _explicit_sans() -> List[str]:
     """Extra SANs from `TCHIKO_RC_SANS` (comma-separated IPs and/or DNS names)."""
-    raw = os.environ.get("TCHIKO_RC_SANS", "")
+    raw = config.get_env("TCHIKO_RC_SANS", "") or ""
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
@@ -127,8 +129,10 @@ def ensure_tls_cert(
     Supports custom or Let's Encrypt certificates via `custom_cert`/`custom_key` or the
     `TCHIKO_RC_TLS_CERT` and `TCHIKO_RC_TLS_KEY` environment variables.
     """
-    env_cert = custom_cert or (Path(os.environ["TCHIKO_RC_TLS_CERT"]) if os.environ.get("TCHIKO_RC_TLS_CERT") else None)
-    env_key = custom_key or (Path(os.environ["TCHIKO_RC_TLS_KEY"]) if os.environ.get("TCHIKO_RC_TLS_KEY") else None)
+    cert_value = config.get_env("TCHIKO_RC_TLS_CERT")
+    key_value = config.get_env("TCHIKO_RC_TLS_KEY")
+    env_cert = custom_cert or (Path(cert_value) if cert_value else None)
+    env_key = custom_key or (Path(key_value) if key_value else None)
     if env_cert or env_key:
         if env_cert and env_key and env_cert.exists() and env_key.exists():
             return env_cert, env_key

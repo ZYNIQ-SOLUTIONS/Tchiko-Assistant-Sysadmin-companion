@@ -7,9 +7,10 @@ none are reachable the caller falls back to the existing PCM/WAV path.
 from __future__ import annotations
 
 import json
-import os
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+import config
 
 from .config_manager import PROJECT_ROOT, vllm_api_key
 from .live_models import (
@@ -32,7 +33,7 @@ def default_voice_sample_path(config_data: Optional[Dict[str, Any]] = None) -> s
     raw = str(voice.get("clone_sample_wav") or "").strip()
     if raw:
         return raw
-    env = os.environ.get("TCHIKO_VOICE_SAMPLE", "").strip()
+    env = (config.get_env("TCHIKO_VOICE_SAMPLE", "") or "").strip()
     if env:
         return env
     return str(PROJECT_ROOT / "config" / "voice_sample.wav")
@@ -86,7 +87,7 @@ def tts_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     except Exception:
         stored = ""
         stored_vllm_tts = ""
-    env = os.environ.get("TCHIKO_TTS_URL", "").strip()
+    env = (config.get_env("TCHIKO_TTS_URL", "") or "").strip()
     for candidate in (stored, stored_vllm_tts, env):
         normalized = _normalize_tts_url(candidate)
         if normalized and normalized not in urls:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -573,6 +574,41 @@ class TestEnvStore(unittest.TestCase):
         self.cfg.env_store.overlay_config(self.cfg.data)
         self.cfg.save(notify=False)
 
+    def test_unrelated_save_does_not_need_the_environment_writer_lock(self) -> None:
+        self._store_secret_and_url()
+        store = self.cfg.env_store
+        notifications = []
+        self.cfg.subscribe(lambda data: notifications.append(data["ghost_widget"]["size"]))
+        connect = store._connect
+
+        def no_wait(**kwargs):
+            conn = connect(**kwargs)
+            conn.execute("PRAGMA busy_timeout=0")
+            return conn
+
+        # A second process can reserve the writer while readers still work.
+        writer = sqlite3.connect(store.db_path)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch.object(store, "_connect", side_effect=no_wait):
+                self.cfg.data["ghost_widget"]["size"] = 123
+                self.cfg.save()
+                self.assertTrue(self.cfg.secrets_captured())
+                self.assertTrue(self.cfg.urls_stored())
+        finally:
+            writer.close()
+        self.assertEqual(notifications, [123])
+        self.assertEqual(json.loads(self.cfg_path.read_text())["ghost_widget"]["size"], 123)
+
+    def test_url_edit_does_not_reencrypt_unchanged_secrets(self) -> None:
+        self._store_secret_and_url()
+        store = self.cfg.env_store
+        before = store.ciphertext_for("gemini_api_key")
+        self.cfg.data["voice"]["stt_base_url"] = "http://edited-stt.test"
+        self.cfg.save(notify=False)
+        self.assertEqual(store.get("stt_base_url"), "http://edited-stt.test")
+        self.assertEqual(store.ciphertext_for("gemini_api_key"), before)
+
     def test_failed_capture_does_not_restore_a_cleared_secret(self) -> None:
         self.cfg_path.write_text(
             json.dumps({"agent": {"gemini_api_key": "legacy-plain-gemini"}}),
@@ -673,6 +709,7 @@ class TestEnvStore(unittest.TestCase):
         self.assertNotIn("stored-gemini-key", disk)
         self.assertEqual(cfg.env_store.get("gemini_api_key"), "stored-gemini-key")
 
+    @patch.dict(os.environ, {"GEMINI_API_KEY": ""})
     def test_secret_lookup_does_not_recreate_a_deleted_directory(self) -> None:
         import shutil
 
@@ -700,6 +737,46 @@ def _gtk_ready() -> bool:
 
 @unittest.skipUnless(_gtk_ready(), "GTK display is required")
 class TestEnvironmentWindow(unittest.TestCase):
+    def test_immediate_settings_actions_consume_pending_edits(self) -> None:
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            win = TchikoSettingsWindow(cfg)
+            try:
+                for action in (
+                    win._on_save_cf_tunnel,
+                    win._on_clear_cf_tunnel,
+                    lambda: win.master_switch.set_active(not win.master_switch.get_active()),
+                ):
+                    with self.subTest(action=action), patch.object(cfg, "save", wraps=cfg.save) as save:
+                        win.size_scale.set_value(win.size_scale.get_value() + 1)
+                        self.assertTrue(win._save_timer_id)
+                        action()
+                        self.assertFalse(win._save_timer_id)
+                        save.assert_called_once_with(notify=True)
+            finally:
+                win.destroy()
+
+    def test_settings_close_flushes_only_a_pending_edit_and_cancels_timer(self) -> None:
+        from gi.repository import GLib
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            win = TchikoSettingsWindow(cfg)
+            try:
+                with patch.object(cfg, "save", wraps=cfg.save) as save:
+                    win.vllm_model_entry.set_text("pending-edit")
+                    timer = win._save_timer_id
+                    self.assertTrue(timer)
+                    win._on_delete_event(win, None)
+                    self.assertIsNone(GLib.MainContext.default().find_source_by_id(timer))
+                    win._on_delete_event(win, None)
+                    save.assert_called_once_with(notify=True)
+            finally:
+                win.destroy()
+
     def test_window_has_three_tabs_and_hides_secrets(self) -> None:
         from tchiko.env_window import TchikoEnvironmentWindow
 
@@ -779,6 +856,7 @@ class TestEnvironmentWindow(unittest.TestCase):
             finally:
                 win.destroy()
 
+    @patch.dict(os.environ, {"GEMINI_API_KEY": ""})
     def test_environment_clear_does_not_say_retained_when_the_secret_is_gone(self) -> None:
         from tchiko.env_window import TchikoEnvironmentWindow
 

@@ -106,19 +106,22 @@ class TchikoSettingsWindow(Gtk.Window):
         self._sync_from_config(self.config.data)
 
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
-        self._flush_config_save()
+        if self._save_timer_id:
+            self._persist_config_now()
         self.hide()
         return True
 
-    def _schedule_config_save(self) -> None:
-        if self._save_timer_id:
-            GLib.source_remove(self._save_timer_id)
-        self._save_timer_id = GLib.timeout_add(self._save_debounce_ms, self._flush_config_save)
-
-    def _persist_config_now(self) -> None:
+    def _cancel_config_save(self) -> None:
         if self._save_timer_id:
             GLib.source_remove(self._save_timer_id)
             self._save_timer_id = 0
+
+    def _schedule_config_save(self) -> None:
+        self._cancel_config_save()
+        self._save_timer_id = GLib.timeout_add(self._save_debounce_ms, self._flush_config_save)
+
+    def _persist_config_now(self) -> None:
+        self._cancel_config_save()
         self.config.save(notify=True)
         self._note_url_save_result()
 
@@ -750,8 +753,7 @@ class TchikoSettingsWindow(Gtk.Window):
         else:
             cf["enabled"] = False
             cf["mode"] = "quick"
-        self.config.save(notify=True)
-        self._note_url_save_result()
+        self._persist_config_now()
 
         if clean_tok and not self.config.secret_is_stored("cloudflare_tunnel_token", clean_tok):
             self.cf_save_btn.set_label("Not saved")
@@ -773,7 +775,7 @@ class TchikoSettingsWindow(Gtk.Window):
         cf["public_url"] = ""
         cf["enabled"] = False
         cf["mode"] = "quick"
-        self.config.save(notify=True)
+        self._persist_config_now()
         stored = self.config.stored_text("cloudflare_tunnel_token")
         if stored is None or stored:
             self.cf_feedback_lbl.set_text(
@@ -1024,12 +1026,14 @@ class TchikoSettingsWindow(Gtk.Window):
         ghost_cfg = self.config.data.setdefault("ghost_widget", {})
         ghost_cfg["position_x"] = max(24, sw - size - 36)
         ghost_cfg["position_y"] = max(48, sh - size - 64)
-        self.config.save(notify=True)
+        self._persist_config_now()
 
     def _on_master_switch_toggled(self, switch: Gtk.Switch, _gparam: Any) -> None:
         if self._updating_ui:
             return
+        self._cancel_config_save()
         self.config.set_all_permissions(switch.get_active())
+        self._note_url_save_result()
 
     def _on_field_changed(self, widget: Any, *_args: Any) -> None:
         if self._updating_ui:

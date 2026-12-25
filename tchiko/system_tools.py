@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import config
+
 from .config_manager import (
     ConfigManager,
     PROJECT_ROOT,
@@ -1418,7 +1420,7 @@ class LinuxSystemToolkit:
             elif shutil.which("scrot"):
                 subprocess.run(["scrot", "-o", str(tmp_path)], timeout=8, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif shutil.which("ffmpeg"):
-                disp = os.environ.get("DISPLAY", ":0")
+                disp = config.get_env("DISPLAY", ":0") or ":0"
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-loglevel", "error",
@@ -1714,6 +1716,4 @@ class PackageManager:
         if not cmd:
             return ToolResult(ok=False, title="Unknown Package Manager", output="No supported package manager detected.", exit_code=127)
         return self.toolkit.run_shell_command(cmd, timeout=90, read_only=dry_run)
-
-
 

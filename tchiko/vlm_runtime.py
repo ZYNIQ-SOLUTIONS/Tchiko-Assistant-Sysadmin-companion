@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
+
+import config
 
 from .action_schema import ActionSchemaError, parse_action_batch
 from .config_manager import vllm_api_key, vllm_base_urls
@@ -61,7 +62,7 @@ def vlm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         stored = stored_or_env("vlm_base_url")
     except Exception:
         stored = ""
-    env = os.environ.get("TCHIKO_VLM_URL", "").strip()
+    env = (config.get_env("TCHIKO_VLM_URL", "") or "").strip()
     for candidate in (stored, env):
         normalized = _normalize_vlm_url(candidate)
         if normalized and normalized not in urls:

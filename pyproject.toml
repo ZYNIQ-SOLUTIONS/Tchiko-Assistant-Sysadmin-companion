@@ -32,7 +32,9 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
 ]
-dependencies = []
+dependencies = [
+  "python-dotenv>=1.0.0",
+]
 
 [project.optional-dependencies]
 desktop = [
@@ -66,7 +68,7 @@ tchiko = "main:main"
 tchiko-desktop-mcp = "tchiko.desktop_mcp:main"
 
 [tool.setuptools]
-py-modules = ["main"]
+py-modules = ["config", "main"]
 packages = ["tchiko", "tchiko.remote"]
 
 [tool.ruff]

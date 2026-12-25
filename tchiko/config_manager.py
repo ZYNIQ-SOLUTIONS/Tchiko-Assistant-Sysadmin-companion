@@ -17,6 +17,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+import config
+
 _log = logging.getLogger("tchiko.config")
 
 # Regex patterns that are ALWAYS blocked regardless of allowlist to prevent catastrophic host damage.
@@ -55,9 +57,9 @@ def ollama_base_urls() -> List[str]:
 
         raw = stored_or_env("ollama_host")
     except Exception:
-        raw = os.environ.get("OLLAMA_HOST", "").strip()
+        raw = (config.get_env("OLLAMA_HOST", "") or "").strip()
     if not raw:
-        raw = os.environ.get("OLLAMA_HOST", "").strip()
+        raw = (config.get_env("OLLAMA_HOST", "") or "").strip()
     if not raw:
         return defaults
     scheme, sep, rest = raw.partition("://")
@@ -127,7 +129,7 @@ def vllm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         _log.warning("Could not read stored vLLM URL (%s); using environment fallback.", type(exc).__name__)
 
     for env_key in ("VLLM_BASE_URL", "OPENAI_BASE_URL"):
-        env_url = _norm(os.environ.get(env_key, ""))
+        env_url = _norm(config.get_env(env_key, "") or "")
         if env_url and env_url not in candidates:
             candidates.append(env_url)
 
@@ -151,7 +153,7 @@ def vllm_api_key(config_data: Optional[Dict[str, Any]] = None) -> str:
             return stored
     except Exception as exc:
         _log.warning("Could not read stored vLLM API key (%s); using environment fallback.", type(exc).__name__)
-    return os.environ.get("VLLM_API_KEY", "").strip()
+    return (config.get_env("VLLM_API_KEY", "") or "").strip()
 
 
 def local_backend_preference(config_data: Optional[Dict[str, Any]] = None) -> str:

@@ -31,6 +31,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+import config
+
 from ..agent_engine import TchikoAgentEngine
 from ..config_manager import (
     ConfigManager,
@@ -419,7 +421,7 @@ class RemoteControlService:
             self.tunnel.public_url,
             self._tunnel_public_url_override or "",
             str(self._tunnel_config().get("public_url") or ""),
-            os.environ.get("TCHIKO_RC_PUBLIC_URL", ""),
+            config.get_env("TCHIKO_RC_PUBLIC_URL", "") or "",
             _stored_rc_public_url(),
         ):
             u = url.strip().rstrip("/")

@@ -92,9 +92,10 @@ Adjacent midpoints are interpolated with closed cubic Bézier curves (`ctx.curve
 
 ## 4. X11 / XWayland Compositing & Input-Shape Hitmasking (`tchiko/ghost_widget.py`)
 
-To ensure reliable frameless window positioning (`Gtk.Window.move(x, y)`) and always-on-top stacking (`set_keep_above(True)`) on Ubuntu GNOME Wayland sessions, `main.py` initializes:
+The root `config.py` loads the project `.env` without overriding values already set by the process environment, exposes shared environment settings, and applies desktop defaults from `main.py` before GTK modules load. To ensure reliable frameless window positioning (`Gtk.Window.move(x, y)`) and always-on-top stacking (`set_keep_above(True)`) on Ubuntu GNOME Wayland sessions, it initializes:
 ```python
 os.environ.setdefault("GDK_BACKEND", "x11,wayland")
+os.environ.setdefault("DISPLAY", ":0")
 ```
 `FloatingGhostWidget` requests an RGBA visual (`screen.get_rgba_visual()`) with `set_app_paintable(True)` so the background around Tchiko's silhouette is 100% transparent, while the interactive event boxes capture middle-click, left-click, drag, hover-petting, and scroll-wheel events.
 

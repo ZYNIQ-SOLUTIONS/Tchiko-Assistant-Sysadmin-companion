@@ -6,11 +6,12 @@ The port and TLS mode are read from the live `main.py --remote` process argument
 defaults are only a fallback when the process is not found.
 """
 
-import os
 import ssl
 import sys
 import urllib.request
 from pathlib import Path
+
+from config import get_env
 
 
 def server_args() -> list:
@@ -28,8 +29,8 @@ def server_args() -> list:
 
 
 def effective_endpoint() -> tuple:
-    port = os.environ.get("TCHIKO_RC_PORT", "8765")
-    tls = os.environ.get("TCHIKO_RC_TLS", "1") != "0"
+    port = get_env("TCHIKO_RC_PORT", "8765") or "8765"
+    tls = (get_env("TCHIKO_RC_TLS", "1") or "1") != "0"
     args = server_args()
     for i, arg in enumerate(args):
         if arg == "--rc-port" and i + 1 < len(args):

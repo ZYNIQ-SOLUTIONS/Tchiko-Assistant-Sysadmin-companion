@@ -1,0 +1,73 @@
+services:
+  mongodb:
+    image: mongo:8.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - tchiko-network
+
+  chromadb:
+    image: chromadb/chroma:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - chromadb_data:/chroma/chroma
+    networks:
+      - tchiko-network
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mem0_app
+      POSTGRES_USER: mem0
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mem0 -d mem0_app"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - tchiko-network
+
+  mem0:
+    build:
+      context: https://github.com/mem0ai/mem0.git#01e71093f862b7a76d83384433f7be3a955da06e:server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: mem0
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_COLLECTION_NAME: memories
+      APP_DB_NAME: mem0_app
+      JWT_SECRET: ${MEM0_JWT_SECRET:?Set MEM0_JWT_SECRET in .env}
+      AUTH_DISABLED: "false"
+      MEM0_TELEMETRY: ${MEM0_TELEMETRY:-false}
+    ports:
+      - "127.0.0.1:8888:8000"
+    networks:
+      - tchiko-network
+
+volumes:
+  mongodb_data:
+  chromadb_data:
+  postgres_data:
+
+networks:
+  tchiko-network:
+    name: tchiko-network
+    driver: bridge

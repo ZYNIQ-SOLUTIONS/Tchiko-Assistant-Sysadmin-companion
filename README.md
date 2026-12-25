@@ -379,6 +379,8 @@ docker logs -f tchiko   # copy the "One-Step Link" into your browser
 
 Or use the bundled [`compose.yaml`](compose.yaml): `docker compose up -d && docker compose logs -f tchiko`. To build locally, run `make docker-build && make docker-run`. `docker-run` passes `TCHIKO_RC_PUBLIC_URL`, `GEMINI_API_KEY` and `OLLAMA_HOST` through from your shell, so export them first.
 
+The optional database and memory services are defined in [`db.docker-compose.yaml`](db.docker-compose.yaml). Set `POSTGRES_PASSWORD`, `MEM0_JWT_SECRET` and `OPENAI_API_KEY` in your environment or `.env`, then run `docker compose -f db.docker-compose.yaml up -d`. MongoDB, ChromaDB, PostgreSQL and Mem0 are connected to the `tchiko-network` bridge; their host ports are bound to localhost (`27017`, `8000`, `5432` and `8888`, respectively). Mem0 uses PostgreSQL/pgvector as its backend; MongoDB and ChromaDB are available as separate services.
+
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `TCHIKO_RC_PUBLIC_URL` | auto-detected | Base URL printed in pairing links. Inside a container the detected address is the bridge IP, so set this to the host address your device uses. |

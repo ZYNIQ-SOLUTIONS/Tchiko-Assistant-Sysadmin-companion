@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import struct
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
+
+import config
 
 _log = logging.getLogger("tchiko.silero_vad")
 
@@ -74,7 +75,7 @@ class SileroVAD:
     def _try_load_onnx(self, onnx_path: Optional[Path]) -> None:
         path = onnx_path
         if path is None:
-            env = os.environ.get("TCHIKO_SILERO_ONNX", "").strip()
+            env = (config.get_env("TCHIKO_SILERO_ONNX", "") or "").strip()
             if env:
                 path = Path(env)
             else:

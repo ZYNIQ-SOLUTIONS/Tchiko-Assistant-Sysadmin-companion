@@ -28,6 +28,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+import config
+
 VALID_TUNNEL_MODES = ("quick", "named")
 VALID_TUNNEL_PROTOCOLS = ("auto", "http2", "quic")
 
@@ -60,7 +62,7 @@ def find_cloudflared(custom_path: Optional[str] = None) -> Optional[str]:
     """Locate the `cloudflared` executable on this machine."""
     candidates: List[Optional[str]] = [
         custom_path,
-        os.environ.get("CLOUDFLARED_BIN"),
+        config.get_env("CLOUDFLARED_BIN"),
         shutil.which("cloudflared"),
         str(LOCAL_CLOUDFLARED_PATH),
         "/usr/local/bin/cloudflared",
@@ -111,9 +113,9 @@ def resolve_tunnel_token(configured_token: str = "") -> str:
     for raw in (
         configured_token,
         stored,
-        os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", ""),
-        os.environ.get("TCHIKO_CF_TUNNEL_TOKEN", ""),
-        os.environ.get("TUNNEL_TOKEN", ""),
+        config.get_env("CLOUDFLARE_TUNNEL_TOKEN", "") or "",
+        config.get_env("TCHIKO_CF_TUNNEL_TOKEN", "") or "",
+        config.get_env("TUNNEL_TOKEN", "") or "",
     ):
         tok = normalize_tunnel_token(raw)
         if tok:
@@ -350,7 +352,7 @@ class CloudflareTunnelManager:
 
     # ── Subprocess management ────────────────────────────────────────────────
     def _build_command_and_env(self, bin_path: str) -> Tuple[List[str], Dict[str, str]]:
-        env = os.environ.copy()
+        env = config.copy_env()
         if self._mode == "named":
             cmd = [bin_path, "tunnel", "--no-autoupdate"]
             if self._protocol in ("http2", "quic"):

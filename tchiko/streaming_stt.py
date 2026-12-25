@@ -18,6 +18,8 @@ import urllib.request
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
+import config
+
 from .config_manager import vllm_api_key, vllm_base_urls
 from .model_probe_cache import get_cached_models, invalidate_model_probe_cache, store_cached_models
 from .live_models import (
@@ -60,7 +62,7 @@ def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         stored = stored_or_env("stt_base_url")
     except Exception:
         stored = ""
-    env = os.environ.get("TCHIKO_STT_URL", "").strip()
+    env = (config.get_env("TCHIKO_STT_URL", "") or "").strip()
     for candidate in (stored, env):
         normalized = _normalize_stt_url(candidate)
         if normalized and normalized not in urls:
@@ -76,7 +78,7 @@ def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         except Exception:
             speaches = ""
     if not speaches:
-        speaches = os.environ.get("TCHIKO_SPEACHES_URL", "").strip().rstrip("/")
+        speaches = (config.get_env("TCHIKO_SPEACHES_URL", "") or "").strip().rstrip("/")
     if speaches:
         if speaches.endswith("/v1"):
             speaches = speaches[:-3].rstrip("/")
@@ -96,7 +98,7 @@ def sherpa_model_dir(config_data: Optional[Dict[str, Any]] = None) -> str:
     raw = str(voice.get("sherpa_model_dir") or "").strip()
     if raw:
         return raw
-    return os.environ.get("TCHIKO_SHERPA_MODEL_DIR", "").strip()
+    return (config.get_env("TCHIKO_SHERPA_MODEL_DIR", "") or "").strip()
 
 
 def transcribe_sherpa_onnx(
