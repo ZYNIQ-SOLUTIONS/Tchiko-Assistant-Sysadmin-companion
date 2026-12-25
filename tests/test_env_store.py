@@ -566,6 +566,102 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(store.get("gemini_api_key"), "fresh-gemini-key")
         self.assertEqual(len(key_path.read_bytes()), 32)
 
+    def _store_secret_and_url(self) -> None:
+        self.cfg.env_store.set("cloudflare_tunnel_token", "stored-tunnel-token")
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
+        self.cfg.env_store.overlay_config(self.cfg.data)
+        self.cfg.save(notify=False)
+
+    def test_failed_capture_does_not_restore_a_cleared_secret(self) -> None:
+        self.cfg_path.write_text(
+            json.dumps({"agent": {"gemini_api_key": "legacy-plain-gemini"}}),
+            encoding="utf-8",
+        )
+        self.cfg.env_store.clear("gemini_api_key")
+        self.cfg.data.setdefault("agent", {})["gemini_api_key"] = ""
+        continued = False
+        with patch.object(self.cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+            self.cfg.save(notify=False)
+            continued = True
+        self.assertTrue(continued)
+        self.assertFalse(self.cfg.secrets_captured())
+        disk = self.cfg_path.read_text(encoding="utf-8")
+        self.assertNotIn("legacy-plain-gemini", disk)
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertNotEqual(reloaded.env_store.get("gemini_api_key"), "legacy-plain-gemini")
+        self.assertNotIn("legacy-plain-gemini", self.cfg_path.read_text(encoding="utf-8"))
+
+    def test_recovery_save_does_not_undo_a_secret_clear(self) -> None:
+        self._store_secret_and_url()
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+            self.assertEqual(
+                reloaded.data.get("remote", {}).get("cloudflare_tunnel", {}).get("tunnel_token"),
+                "",
+            )
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.note_secret_cleared("cloudflare_tunnel_token")
+        reloaded.data.setdefault("remote", {}).setdefault("cloudflare_tunnel", {})["tunnel_token"] = ""
+        reloaded.save(notify=False)
+        self.assertTrue(reloaded.secrets_captured())
+        self.assertEqual(reloaded.env_store.get("cloudflare_tunnel_token"), "")
+        self.assertEqual(
+            reloaded.data.get("remote", {}).get("cloudflare_tunnel", {}).get("tunnel_token"),
+            "",
+        )
+        self.assertEqual(reloaded.env_store.get("gemini_api_key"), "stored-gemini-key")
+
+    def test_recovery_save_keeps_a_stored_custom_url(self) -> None:
+        self._store_secret_and_url()
+        payload = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        payload.setdefault("voice", {})["stt_base_url"] = "http://settings-stt.test"
+        self.cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+            self.assertEqual(reloaded.data.get("voice", {}).get("stt_base_url"), "http://settings-stt.test")
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.data.setdefault("permissions", {})["tool_execution_policy"] = "strict"
+        reloaded.save(notify=False)
+        self.assertTrue(reloaded.secrets_captured())
+        self.assertEqual(reloaded.env_store.get("stt_base_url"), "http://stored-stt.test")
+        self.assertEqual(reloaded.data.get("voice", {}).get("stt_base_url"), "http://stored-stt.test")
+
+    def test_recovery_save_does_not_overwrite_a_stored_secret(self) -> None:
+        self._store_secret_and_url()
+        self.cfg_path.write_text(
+            json.dumps({"agent": {"gemini_api_key": "other-plain-gemini"}}),
+            encoding="utf-8",
+        )
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+            self.assertEqual(reloaded.data.get("agent", {}).get("gemini_api_key"), "other-plain-gemini")
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.data.setdefault("permissions", {})["tool_execution_policy"] = "strict"
+        reloaded.save(notify=False)
+        self.assertTrue(reloaded.secrets_captured())
+        self.assertEqual(reloaded.env_store.get("gemini_api_key"), "stored-gemini-key")
+        self.assertEqual(reloaded.env_store.get("cloudflare_tunnel_token"), "stored-tunnel-token")
+        disk = self.cfg_path.read_text(encoding="utf-8")
+        self.assertNotIn("other-plain-gemini", disk)
+        self.assertNotIn("stored-gemini-key", disk)
+
     def test_mismatched_legacy_secret_is_stripped_without_replacing_store(self) -> None:
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
         payload = {"agent": {"gemini_api_key": "other-plain-gemini"}}
