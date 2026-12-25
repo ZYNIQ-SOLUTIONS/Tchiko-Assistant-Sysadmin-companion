@@ -69,10 +69,8 @@ def _invoke_transcript_callback(
     try:
         signature = inspect.signature(callback)
     except (TypeError, ValueError):
-        if session is None:
-            callback(text, generation)
-        else:
-            callback(text, generation, session)
+        # Keep the legacy two-argument contract when the callback cannot be inspected.
+        callback(text, generation)
         return
     positional = 0
     accepts_varargs = False
@@ -81,8 +79,15 @@ def _invoke_transcript_callback(
             accepts_varargs = True
         elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
             positional += 1
+    session_param = signature.parameters.get("session")
+    accepts_session_kw = session_param is not None and session_param.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
     if session is not None and (accepts_varargs or positional >= 3):
         callback(text, generation, int(session))
+    elif session is not None and accepts_session_kw and (accepts_varargs or positional >= 2):
+        callback(text, generation, session=int(session))
     elif accepts_varargs or positional >= 2:
         callback(text, generation)
     else:
@@ -391,9 +396,17 @@ class UtteranceTurnCoalescer:
         with self._lock:
             self._user_speaking = False
             if seg and not is_bare_wake_phrase(seg):
+                incoming_session = int(session)
+                if self._segment_sessions and int(self._segment_sessions[-1]) != incoming_session:
+                    buffered_session = int(self._segment_sessions[-1])
+                    if incoming_session < buffered_session:
+                        return
+                    self._segments.clear()
+                    self._segment_gens.clear()
+                    self._segment_sessions.clear()
                 self._segments.append(seg)
                 self._segment_gens.append(int(generation))
-                self._segment_sessions.append(int(session))
+                self._segment_sessions.append(incoming_session)
             if not self._segments:
                 return
             combined = combine_utterance_segments(self._segments)
@@ -1273,6 +1286,12 @@ class TchikoVoiceEngine:
         except Exception:
             pass
 
+    def invalidate_live_session(self) -> None:
+        """Drop in-flight transcripts before Live Mode teardown can block."""
+        self._active = False
+        self._live_session += 1
+        self._turn_coalescer.clear()
+
     def stop_live(self) -> None:
         """Stop live voice listening and cancel any active playback."""
         was_active = self._active
@@ -1610,7 +1629,9 @@ class TchikoVoiceEngine:
         callback = self.on_partial_transcript
         if callback is None:
             return
-        _invoke_transcript_callback(callback, text, generation)
+        if not self._session_is_current(session):
+            return
+        _invoke_transcript_callback(callback, text, generation, session)
 
     def _schedule_partial_transcript(
         self, pcm_bytes: bytes, utterance_gen: int = 0, session: Optional[int] = None
@@ -1745,8 +1766,10 @@ class TchikoVoiceEngine:
         callback = self.on_transcript
         if callback is None:
             return
+        if not self._session_is_current(session):
+            return
         try:
-            _invoke_transcript_callback(callback, combined_text, int(utterance_gen))
+            _invoke_transcript_callback(callback, combined_text, int(utterance_gen), session)
         except Exception:
             pass
 
@@ -1818,10 +1841,16 @@ class TchikoVoiceEngine:
 
         # Instant voice controls ("stop talking", "stop desktop control", "repeat that") execute immediately
         if detect_instant_voice_control(text) is not None:
+            if not self._session_is_current(finished_session):
+                return
             self._turn_coalescer.clear()
             self._dispatch_combined_turn(text, finished_gen, finished_session)
             return
 
+        # Recheck before mutating the coalescer. A restart can clear the buffer
+        # after the earlier session check and before this segment is stored.
+        if not self._session_is_current(finished_session):
+            return
         # Buffer first so a trailing fragment can still join an unfinished turn.
         self._turn_coalescer.add_segment(text, finished_gen, finished_session)
         pending = self._turn_coalescer.pending_text

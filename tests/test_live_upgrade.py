@@ -955,6 +955,80 @@ class TestLiveReviewFixes(unittest.TestCase):
         self.assertIn("scroll down", newer_key)
         self.assertEqual(runtime.early._pending_key, newer_key)
 
+    def test_older_partial_waits_out_newer_classification(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.begin_utterance()
+        old_entered = threading.Event()
+        old_release = threading.Event()
+        new_entered = threading.Event()
+        new_release = threading.Event()
+        real_classify = __import__("tchiko.early_start", fromlist=["classify_early_start"]).classify_early_start
+
+        def _classify(text: str) -> object:
+            if text == "Open Chrome":
+                old_entered.set()
+                self.assertTrue(old_release.wait(2.0))
+            if text == "scroll down":
+                new_entered.set()
+                self.assertTrue(new_release.wait(2.0))
+            return real_classify(text)
+
+        with (
+            patch("tchiko.live_upgrade.classify_early_start", side_effect=_classify),
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            older = threading.Thread(
+                target=runtime.on_partial_transcript,
+                args=("Open Chrome", runtime.utterance_gen),
+            )
+            older.start()
+            self.assertTrue(old_entered.wait(2.0))
+            newer = threading.Thread(
+                target=runtime.on_partial_transcript,
+                args=("scroll down", runtime.utterance_gen),
+            )
+            newer.start()
+            self.assertTrue(new_entered.wait(2.0))
+            old_release.set()
+            older.join(2.0)
+            self.assertNotIn("Open Chrome", runtime.early._pending_key or "")
+            new_release.set()
+            newer.join(2.0)
+        self.assertFalse(older.is_alive())
+        self.assertFalse(newer.is_alive())
+        self.assertIn("scroll down", runtime.early._pending_key)
+
+    def test_kill_hotkey_does_not_freeze_utterance_generation(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        first = runtime.begin_utterance()
+        runtime.kill.trip("hotkey")
+        second = runtime.begin_utterance()
+        self.assertGreater(second, first)
+        self.assertFalse(runtime._partials_open)
+
     def test_barge_in_before_deferred_launch_does_not_fire_stale_partial(self) -> None:
         from tchiko.live_upgrade import LiveUpgradeRuntime
 
