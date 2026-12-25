@@ -106,6 +106,13 @@ memory go through secret redaction, including standalone JWTs. Screenshots are
 used for verification in memory and are not written into the telemetry table.
 The table has no automatic retention window.
 
+## Optional NOCA experiment
+
+Unmatched Live Mode tasks can be handed to NVIDIA NOCA when
+`TCHIKO_LIVE_NOCA=1` and a linked sandbox is configured. The default path is
+unchanged when that flag is off. NOCA does not provide STT or TTS. See
+[`NOCA_LIVE_MODE.md`](NOCA_LIVE_MODE.md).
+
 ## Fast path for matched voice commands
 
 When Live Mode is on, a finished transcript that already matches

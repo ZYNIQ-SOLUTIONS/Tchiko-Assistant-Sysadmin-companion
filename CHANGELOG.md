@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Optional Live Mode NOCA experiment behind `TCHIKO_LIVE_NOCA`, with the current command path unchanged when the flag is off. Gemini STT/TTS helpers stay behind `TCHIKO_LIVE_GEMINI_SPEECH` and skip the API when `GEMINI_API_KEY` is missing. See `docs/NOCA_LIVE_MODE.md`.
+
 ## [2.1.1] - 2026-12-24
 
 Patch release since v2.1.0. Spec latency figures remain unmeasured targets until a local machine run.

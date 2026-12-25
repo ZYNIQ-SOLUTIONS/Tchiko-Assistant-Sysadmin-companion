@@ -1,0 +1,305 @@
+"""Optional NVIDIA NOCA path for unmatched Live Mode commands.
+
+NOCA (NVIDIA Open Computer Agent) is a computer-use CLI and sandboxed agent.
+It does not provide speech-to-text, text-to-speech, or a Live Mode voice loop.
+
+This module talks only to documented ``noca`` commands. The experiment stays
+off unless ``TCHIKO_LIVE_NOCA`` is truthy. When the flag is off, or when NOCA
+cannot run a task, callers keep the existing Antigravity / engine path.
+
+Environment (never read from ``config/settings.json``):
+
+- ``TCHIKO_LIVE_NOCA`` — enable the experiment (``1``, ``true``, ``yes``, ``on``)
+- ``TCHIKO_NOCA_BIN`` — optional path to the ``noca`` executable
+- ``TCHIKO_NOCA_SANDBOX`` — linked sandbox name required by ``noca task start``
+- ``TCHIKO_NOCA_TASK_TIMEOUT`` — seconds to wait for a started task (default 120)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence
+
+_log = logging.getLogger("tchiko.noca_live")
+
+_TRUTHY = {"1", "true", "yes", "on"}
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_DOCUMENTED_COMMANDS = (
+    "noca version",
+    "noca gateway start",
+    "noca gateway status",
+    "noca sandbox list",
+    "noca task start <sandbox> --task-id <id> --query <text>",
+    "noca task status <sandbox> --task-id <id>",
+    "noca task result <sandbox> --task-id <id>",
+    "noca task events <sandbox> --task-id <id>",
+)
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in _TRUTHY
+
+
+def noca_experiment_enabled() -> bool:
+    """Return True when the Live Mode NOCA experiment flag is on."""
+    return _env_flag("TCHIKO_LIVE_NOCA")
+
+
+def noca_bin() -> Optional[str]:
+    """Return the NOCA CLI path from ``TCHIKO_NOCA_BIN`` or ``PATH``."""
+    override = (os.getenv("TCHIKO_NOCA_BIN") or "").strip()
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    return shutil.which("noca")
+
+
+def noca_sandbox() -> str:
+    """Return the configured sandbox name, or an empty string."""
+    return (os.getenv("TCHIKO_NOCA_SANDBOX") or "").strip()
+
+
+def _task_timeout_seconds() -> float:
+    raw = (os.getenv("TCHIKO_NOCA_TASK_TIMEOUT") or "120").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 120.0
+    return max(5.0, min(value, 600.0))
+
+
+def _run_noca(args: Sequence[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    binary = noca_bin()
+    if not binary:
+        raise FileNotFoundError("noca CLI is not installed")
+    return subprocess.run(
+        [binary, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def probe_noca_runtime() -> Dict[str, Any]:
+    """Inspect whether this host can run documented NOCA commands.
+
+    Does not start a gateway, create a VM, or call a model provider.
+    """
+    missing: List[str] = []
+    binary = noca_bin()
+    version = ""
+    if not binary:
+        missing.append("noca CLI (install from NVIDIA/NOCA releases)")
+    else:
+        try:
+            proc = _run_noca(["version"], timeout=10.0)
+            version = (proc.stdout or proc.stderr or "").strip()
+            if proc.returncode != 0:
+                missing.append("noca version failed")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            missing.append(f"noca version failed: {exc}")
+
+    if shutil.which("docker") is None:
+        missing.append("docker CLI and a reachable Linux Docker engine")
+    elif not os.path.exists("/var/run/docker.sock") and not (os.getenv("DOCKER_HOST") or "").startswith(
+        "unix://"
+    ):
+        missing.append("Docker Unix socket (NOCA gateway requires an absolute unix:// endpoint)")
+
+    cosign_paths = ("/usr/bin/cosign", "/usr/local/bin/cosign", "/opt/homebrew/bin/cosign")
+    if not any(os.path.isfile(path) for path in cosign_paths) and not (
+        os.getenv("NOCA_COSIGN_BIN") or ""
+    ).strip():
+        missing.append("cosign at /usr/bin/cosign, /usr/local/bin/cosign, or NOCA_COSIGN_BIN")
+
+    sandbox = noca_sandbox()
+    if not sandbox:
+        missing.append("TCHIKO_NOCA_SANDBOX (linked sandbox name for noca task start)")
+
+    gateway_status = ""
+    if binary:
+        try:
+            proc = _run_noca(["gateway", "status"], timeout=10.0)
+            gateway_status = (proc.stdout or proc.stderr or "").strip()
+            if proc.returncode != 0 or "connected" not in gateway_status.lower():
+                missing.append("NOCA OpenShell gateway is not connected (`noca gateway start`)")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            missing.append(f"noca gateway status failed: {exc}")
+
+    return {
+        "enabled": noca_experiment_enabled(),
+        "cli": binary or "",
+        "version": version,
+        "sandbox": sandbox,
+        "gateway_status": gateway_status,
+        "ready": noca_experiment_enabled() and not missing,
+        "missing": missing,
+        "documented_commands": list(_DOCUMENTED_COMMANDS),
+        "speech": "NOCA has no STT or TTS API",
+    }
+
+
+@dataclass
+class NocaTaskOutcome:
+    """Result of an optional NOCA handoff for one Live Mode transcript."""
+
+    handled: bool
+    output: str = ""
+    reason: str = ""
+    task_id: str = ""
+    missing: List[str] = field(default_factory=list)
+
+
+def _new_task_id() -> str:
+    task_id = f"tchiko-{uuid.uuid4().hex[:16]}"
+    if not _TASK_ID_RE.match(task_id):
+        return "tchiko-live"
+    return task_id
+
+
+def _parse_cli_payload(text: str) -> Dict[str, Any]:
+    blob = (text or "").strip()
+    if not blob:
+        return {}
+    try:
+        data = json.loads(blob)
+        return data if isinstance(data, dict) else {"text": blob}
+    except json.JSONDecodeError:
+        return {"text": blob}
+
+
+def _task_state(payload: Dict[str, Any], raw: str) -> str:
+    for key in ("state", "status", "cli_state"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("state", "status", "cli_state"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().lower()
+    lowered = (raw or "").lower()
+    for token in ("completed", "succeeded", "failed", "stopped", "waiting"):
+        if token in lowered:
+            return token
+    return ""
+
+
+def _result_text(payload: Dict[str, Any], raw: str) -> str:
+    for key in ("result", "output", "answer", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("result", "output", "answer", "text"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return (raw or "").strip()
+
+
+def try_noca_live_command(query: str) -> NocaTaskOutcome:
+    """Run one unmatched Live Mode command through documented NOCA task commands.
+
+    Returns ``handled=False`` when the flag is off or NOCA cannot take the
+    command, so the existing Live Mode path can continue unchanged.
+    """
+    text = (query or "").strip()
+    if not noca_experiment_enabled():
+        return NocaTaskOutcome(handled=False, reason="TCHIKO_LIVE_NOCA is off")
+    if not text:
+        return NocaTaskOutcome(handled=False, reason="empty query")
+
+    probe = probe_noca_runtime()
+    if probe["missing"]:
+        _log.info("NOCA experiment unavailable: %s", "; ".join(probe["missing"]))
+        return NocaTaskOutcome(
+            handled=False,
+            reason="NOCA cannot run on this host",
+            missing=list(probe["missing"]),
+        )
+
+    sandbox = noca_sandbox()
+    task_id = _new_task_id()
+    try:
+        start = _run_noca(
+            ["task", "start", sandbox, "--task-id", task_id, "--query", text],
+            timeout=30.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return NocaTaskOutcome(handled=False, reason=f"noca task start failed: {exc}", task_id=task_id)
+
+    if start.returncode != 0:
+        detail = (start.stderr or start.stdout or "noca task start failed").strip()
+        return NocaTaskOutcome(handled=False, reason=detail, task_id=task_id)
+
+    deadline = time.monotonic() + _task_timeout_seconds()
+    last_status = ""
+    while time.monotonic() < deadline:
+        try:
+            status_proc = _run_noca(
+                ["-o", "json", "task", "status", sandbox, "--task-id", task_id],
+                timeout=15.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return NocaTaskOutcome(
+                handled=False,
+                reason=f"noca task status failed: {exc}",
+                task_id=task_id,
+            )
+        raw_status = (status_proc.stdout or status_proc.stderr or "").strip()
+        payload = _parse_cli_payload(raw_status)
+        last_status = _task_state(payload, raw_status)
+        if last_status in {"completed", "succeeded", "failed", "stopped"}:
+            break
+        if last_status in {"waiting", "requires_action"}:
+            return NocaTaskOutcome(
+                handled=True,
+                output="NOCA is waiting for a tool approval or input. Use `noca task respond`.",
+                reason="noca task waiting",
+                task_id=task_id,
+            )
+        time.sleep(1.0)
+    else:
+        return NocaTaskOutcome(
+            handled=False,
+            reason=f"noca task timed out in state {last_status or 'unknown'}",
+            task_id=task_id,
+        )
+
+    try:
+        result_proc = _run_noca(
+            ["-o", "json", "task", "result", sandbox, "--task-id", task_id],
+            timeout=15.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return NocaTaskOutcome(
+            handled=False,
+            reason=f"noca task result failed: {exc}",
+            task_id=task_id,
+        )
+    raw_result = (result_proc.stdout or result_proc.stderr or "").strip()
+    output = _result_text(_parse_cli_payload(raw_result), raw_result) or last_status or "Done."
+    if last_status in {"failed", "stopped"}:
+        return NocaTaskOutcome(handled=True, output=output, reason=last_status, task_id=task_id)
+    return NocaTaskOutcome(handled=True, output=output, reason="completed", task_id=task_id)
+
+
+def main() -> int:
+    """Print a JSON probe of the optional NOCA Live Mode path."""
+    print(json.dumps(probe_noca_runtime(), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
