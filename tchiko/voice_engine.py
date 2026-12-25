@@ -55,8 +55,13 @@ from .live_models import DEFAULT_STT_MODEL, VOICE_MODELS as LIVE_VOICE_MODELS
 _log = logging.getLogger("tchiko.voice_engine")
 
 
-def _invoke_transcript_callback(callback: Callable[..., Any], text: str, generation: int) -> None:
-    """Call a transcript callback, passing generation only when the callback accepts it.
+def _invoke_transcript_callback(
+    callback: Callable[..., Any],
+    text: str,
+    generation: int,
+    session: Optional[int] = None,
+) -> None:
+    """Call a transcript callback, passing generation and session only when accepted.
 
     Arity is decided before the call. A ``TypeError`` raised inside the callback
     is not treated as an argument-count mismatch, so the callback is not invoked twice.
@@ -64,7 +69,10 @@ def _invoke_transcript_callback(callback: Callable[..., Any], text: str, generat
     try:
         signature = inspect.signature(callback)
     except (TypeError, ValueError):
-        callback(text, generation)
+        if session is None:
+            callback(text, generation)
+        else:
+            callback(text, generation, session)
         return
     positional = 0
     accepts_varargs = False
@@ -73,7 +81,9 @@ def _invoke_transcript_callback(callback: Callable[..., Any], text: str, generat
             accepts_varargs = True
         elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
             positional += 1
-    if accepts_varargs or positional >= 2:
+    if session is not None and (accepts_varargs or positional >= 3):
+        callback(text, generation, int(session))
+    elif accepts_varargs or positional >= 2:
         callback(text, generation)
     else:
         callback(text)
@@ -347,6 +357,7 @@ class UtteranceTurnCoalescer:
         self._lock = threading.Lock()
         self._segments: List[str] = []
         self._segment_gens: List[int] = []
+        self._segment_sessions: List[int] = []
         self._timer: Optional[threading.Timer] = None
         self._user_speaking = False
         self._gen = 0
@@ -374,7 +385,7 @@ class UtteranceTurnCoalescer:
             if self._segments:
                 self._schedule_timer_locked()
 
-    def add_segment(self, text: str, generation: int = 0) -> None:
+    def add_segment(self, text: str, generation: int = 0, session: int = 0) -> None:
         """Add a newly transcribed segment and schedule (or extend) the turn completion timer."""
         seg = (text or "").strip()
         with self._lock:
@@ -382,6 +393,7 @@ class UtteranceTurnCoalescer:
             if seg and not is_bare_wake_phrase(seg):
                 self._segments.append(seg)
                 self._segment_gens.append(int(generation))
+                self._segment_sessions.append(int(session))
             if not self._segments:
                 return
             combined = combine_utterance_segments(self._segments)
@@ -402,10 +414,12 @@ class UtteranceTurnCoalescer:
                 return None
             combined = combine_utterance_segments(self._segments)
             generation = int(self._segment_gens[-1]) if self._segment_gens else 0
+            session = int(self._segment_sessions[-1]) if self._segment_sessions else 0
             self._segments.clear()
             self._segment_gens.clear()
+            self._segment_sessions.clear()
         if combined:
-            self._emit_flush(combined, generation)
+            self._emit_flush(combined, generation, session)
         return combined or None
 
     def clear(self) -> None:
@@ -415,6 +429,7 @@ class UtteranceTurnCoalescer:
             self._gen += 1
             self._segments.clear()
             self._segment_gens.clear()
+            self._segment_sessions.clear()
             self._user_speaking = False
 
     def _cancel_timer_locked(self) -> None:
@@ -441,19 +456,21 @@ class UtteranceTurnCoalescer:
                 return
             combined = combine_utterance_segments(self._segments)
             generation = int(self._segment_gens[-1]) if self._segment_gens else 0
+            session = int(self._segment_sessions[-1]) if self._segment_sessions else 0
             self._segments.clear()
             self._segment_gens.clear()
+            self._segment_sessions.clear()
             self._timer = None
         if combined:
             try:
-                self._emit_flush(combined, generation)
+                self._emit_flush(combined, generation, session)
             except Exception:
                 pass
 
-    def _emit_flush(self, combined: str, generation: int) -> None:
-        """Deliver a flushed turn, including its generation when the callback accepts it."""
+    def _emit_flush(self, combined: str, generation: int, session: int = 0) -> None:
+        """Deliver a flushed turn, including its generation and session when accepted."""
         callback = self._on_flush
-        _invoke_transcript_callback(callback, combined, generation)
+        _invoke_transcript_callback(callback, combined, generation, session)
 
 
 def is_stt_hallucination(text: str) -> bool:
@@ -1011,6 +1028,7 @@ class TchikoVoiceEngine:
         self.live_upgrade = None
         self.speech_timer = None
         self._active_speech_gen = 0
+        self._live_session = 0
         self._partial_stt_lock = threading.Lock()
         self._silero = None
         self._barge_detector = None
@@ -1200,6 +1218,7 @@ class TchikoVoiceEngine:
 
         self._listen_gen += 1
         listen_gen = self._listen_gen
+        self._live_session += 1
         self._active = True
         self._stop_event.clear()
         voice_cfg = self.config.data.setdefault("voice", {})
@@ -1258,6 +1277,7 @@ class TchikoVoiceEngine:
         """Stop live voice listening and cancel any active playback."""
         was_active = self._active
         self._active = False
+        self._live_session += 1
         self._stop_event.set()
         self._turn_coalescer.clear()
         self._active_speech_gen = 0
@@ -1526,6 +1546,7 @@ class TchikoVoiceEngine:
                             self._schedule_partial_transcript(
                                 b"".join(speech_frames),
                                 utterance_gen=int(self._active_speech_gen),
+                                session=int(self._live_session),
                             )
                     except Exception:
                         _log.debug("mid-utterance partial STT schedule failed", exc_info=True)
@@ -1558,9 +1579,10 @@ class TchikoVoiceEngine:
                             # Dispatch STT off-thread so the mic pipe is continuously drained with zero lag.
                             if self._stt_sem.acquire(blocking=False):
                                 finished_gen = int(self._active_speech_gen)
+                                finished_session = int(self._live_session)
                                 threading.Thread(
                                     target=self._run_stt_worker,
-                                    args=(captured, trim_thresh, finished_gen),
+                                    args=(captured, trim_thresh, finished_gen, finished_session),
                                     daemon=True,
                                     name="tchiko-stt",
                                 ).start()
@@ -1575,14 +1597,24 @@ class TchikoVoiceEngine:
             if listen_gen == self._listen_gen and not self._stop_event.is_set():
                 self._active = False
 
-    def _deliver_partial(self, text: str, generation: int) -> None:
+    def _session_is_current(self, session: Optional[int]) -> bool:
+        """True when ``session`` is absent or still the active Live Mode session."""
+        if session is None:
+            return True
+        return int(session) == int(self._live_session)
+
+    def _deliver_partial(self, text: str, generation: int, session: Optional[int] = None) -> None:
         """Send a partial transcript tagged with the utterance that produced its audio."""
+        if not self._session_is_current(session):
+            return
         callback = self.on_partial_transcript
         if callback is None:
             return
         _invoke_transcript_callback(callback, text, generation)
 
-    def _schedule_partial_transcript(self, pcm_bytes: bytes, utterance_gen: int = 0) -> None:
+    def _schedule_partial_transcript(
+        self, pcm_bytes: bytes, utterance_gen: int = 0, session: Optional[int] = None
+    ) -> None:
         """Transcribe a growing utterance prefix without waiting for end-of-turn."""
         if self.on_partial_transcript is None or self._legacy_ollama_voice():
             return
@@ -1591,6 +1623,7 @@ class TchikoVoiceEngine:
         if not self._partial_stt_lock.acquire(blocking=False):
             return
         bound_gen = int(utterance_gen)
+        bound_session = int(self._live_session if session is None else session)
 
         def _worker() -> None:
             try:
@@ -1603,14 +1636,16 @@ class TchikoVoiceEngine:
                         wav_bytes,
                         self.config.data,
                         timeout=4,
-                        on_partial=lambda partial, gen=bound_gen: self._deliver_partial(partial, gen),
+                        on_partial=lambda partial, gen=bound_gen, sess=bound_session: self._deliver_partial(
+                            partial, gen, sess
+                        ),
                     ) or ""
                 except Exception:
                     _log.debug("partial STT failed", exc_info=True)
                 text = (text or "").strip()
                 if text:
                     try:
-                        self._deliver_partial(text, bound_gen)
+                        self._deliver_partial(text, bound_gen, bound_session)
                     except Exception:
                         _log.debug("partial transcript callback failed", exc_info=True)
             finally:
@@ -1619,10 +1654,19 @@ class TchikoVoiceEngine:
         threading.Thread(target=_worker, daemon=True, name="tchiko-partial-stt").start()
 
     def _run_stt_worker(
-        self, pcm_bytes: bytes, trim_thresh: float = 220.0, utterance_gen: int = 0
+        self,
+        pcm_bytes: bytes,
+        trim_thresh: float = 220.0,
+        utterance_gen: int = 0,
+        session: Optional[int] = None,
     ) -> None:
         try:
-            self._handle_captured_pcm(pcm_bytes, trim_thresh=trim_thresh, utterance_gen=utterance_gen)
+            self._handle_captured_pcm(
+                pcm_bytes,
+                trim_thresh=trim_thresh,
+                utterance_gen=utterance_gen,
+                session=session,
+            )
         finally:
             self._stt_sem.release()
             if self._active and not self._stop_event.is_set() and not self._is_speaking:
@@ -1683,9 +1727,13 @@ class TchikoVoiceEngine:
 
         threading.Thread(target=_warm, daemon=True, name="tchiko-speech-onset").start()
 
-    def _dispatch_combined_turn(self, combined_text: str, utterance_gen: int = 0) -> None:
+    def _dispatch_combined_turn(
+        self, combined_text: str, utterance_gen: int = 0, session: Optional[int] = None
+    ) -> None:
         """Deliver a complete, coalesced user turn to `on_transcript`."""
         if not combined_text or not self._active:
+            return
+        if not self._session_is_current(session):
             return
         timer = getattr(self, "speech_timer", None)
         if timer is not None:
@@ -1707,16 +1755,20 @@ class TchikoVoiceEngine:
         pcm_bytes: bytes,
         trim_thresh: float = 220.0,
         utterance_gen: Optional[int] = None,
+        session: Optional[int] = None,
     ) -> None:
         self._emit_state("transcribing", "Understanding…")
-        # Bind the generation to the captured audio before any blocking STT work.
+        # Bind the generation and session to the captured audio before any blocking STT work.
         finished_gen = int(self._active_speech_gen if utterance_gen is None else utterance_gen)
+        finished_session = int(self._live_session if session is None else session)
         trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=self.SAMPLE_RATE, threshold=trim_thresh, pad_ms=120)
         wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=self.SAMPLE_RATE, channels=1)
         raw_text = (
             self.transcribe_wav(
                 wav_bytes,
-                on_partial=lambda partial, gen=finished_gen: self._deliver_partial(partial, gen),
+                on_partial=lambda partial, gen=finished_gen, sess=finished_session: self._deliver_partial(
+                    partial, gen, sess
+                ),
             )
             or ""
         )
@@ -1726,6 +1778,8 @@ class TchikoVoiceEngine:
                 timer.mark_final_stt()
             except Exception:
                 pass
+        if not self._session_is_current(finished_session):
+            return
         if not raw_text.strip():
             self._turn_coalescer.notify_speech_ended_no_text()
             return
@@ -1747,7 +1801,7 @@ class TchikoVoiceEngine:
         text = normalize_transcript(raw_text)
         if text and self.on_partial_transcript is not None:
             try:
-                self._deliver_partial(text, finished_gen)
+                self._deliver_partial(text, finished_gen, finished_session)
             except Exception:
                 _log.debug("partial transcript callback failed", exc_info=True)
         if not text or len(text) < 2 or is_stt_hallucination(text):
@@ -1765,11 +1819,11 @@ class TchikoVoiceEngine:
         # Instant voice controls ("stop talking", "stop desktop control", "repeat that") execute immediately
         if detect_instant_voice_control(text) is not None:
             self._turn_coalescer.clear()
-            self._dispatch_combined_turn(text, finished_gen)
+            self._dispatch_combined_turn(text, finished_gen, finished_session)
             return
 
         # Buffer first so a trailing fragment can still join an unfinished turn.
-        self._turn_coalescer.add_segment(text, finished_gen)
+        self._turn_coalescer.add_segment(text, finished_gen, finished_session)
         pending = self._turn_coalescer.pending_text
         if pending and is_complete_actionable_live_transcript(pending):
             # Complete actionable commands skip the 650 ms coalescer grace.

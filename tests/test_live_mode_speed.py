@@ -761,6 +761,68 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         self.assertFalse(app._voice_transcript_is_stale(4))
         self.assertEqual(app._last_voice_utterance_gen, 3)
 
+    def test_repeated_transcript_generation_is_rejected(self) -> None:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app._last_voice_utterance_gen = 4
+        app._active_voice_stream = None
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(utterance_gen=6), is_active=True)
+        app.assistant_win = SimpleNamespace(record_live_log=lambda *_args, **_kwargs: None)
+        stopped: list[str] = []
+        app.voice_engine = SimpleNamespace(
+            stop_speaking=lambda: stopped.append("stop"),
+            is_active=False,
+        )
+
+        app._on_voice_transcript("stop talking", 5)
+        app._on_voice_transcript("stop talking", 5)
+        self.assertEqual(stopped, ["stop"])
+        self.assertEqual(app._last_voice_utterance_gen, 5)
+
+    def test_older_transcript_cannot_overwrite_newer_turn(self) -> None:
+        import threading
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 0
+        app._last_voice_utterance_gen = 3
+        app._voice_transcript_lock = threading.Lock()
+        app._active_voice_stream = None
+        app.live_mode = SimpleNamespace(upgrade=None, is_active=True)
+        entered = threading.Event()
+        release = threading.Event()
+        seen: list[str] = []
+
+        def _log(_kind: str, transcript: str) -> None:
+            seen.append(transcript)
+            if transcript == "stop talking":
+                entered.set()
+                self.assertTrue(release.wait(2.0))
+
+        app.assistant_win = SimpleNamespace(record_live_log=_log)
+        app.voice_engine = SimpleNamespace(stop_speaking=lambda: None, is_active=False)
+
+        older = threading.Thread(target=app._on_voice_transcript, args=("stop talking", 4))
+        older.start()
+        self.assertTrue(entered.wait(2.0))
+        newer = threading.Thread(target=app._on_voice_transcript, args=("stop talking", 5))
+        newer.start()
+        newer.join(0.2)
+        self.assertEqual(app._last_voice_utterance_gen, 4)
+        release.set()
+        older.join(2.0)
+        newer.join(2.0)
+        self.assertFalse(older.is_alive())
+        self.assertFalse(newer.is_alive())
+        self.assertEqual(seen, ["stop talking", "stop talking"])
+        self.assertEqual(app._last_voice_utterance_gen, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

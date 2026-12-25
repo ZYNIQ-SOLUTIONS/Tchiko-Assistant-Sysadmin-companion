@@ -63,6 +63,9 @@ class LiveUpgradeRuntime:
         self._started = False
         self._partials_open = True
         self._utterance_gen = 0
+        self._partial_seq = 0
+        self._applied_partial_seq = 0
+        self._applied_partial_gen = 0
         self._lock = threading.Lock()
         # Held across early-start launches. The microphone loop must not wait on it.
         self._launch_lock = threading.Lock()
@@ -90,6 +93,9 @@ class LiveUpgradeRuntime:
             # Generations stay monotonic across restarts. A stale release from the
             # previous session must not treat the new session's plan as older.
             self._utterance_gen += 1
+            self._partial_seq = 0
+            self._applied_partial_seq = 0
+            self._applied_partial_gen = int(self._utterance_gen)
             self.early.set_utterance_gen(self._utterance_gen)
         self.kill.reset()
         self.ring.start()
@@ -146,6 +152,9 @@ class LiveUpgradeRuntime:
                 return int(self._utterance_gen)
             self._utterance_gen += 1
             self._partials_open = True
+            self._partial_seq = 0
+            self._applied_partial_seq = 0
+            self._applied_partial_gen = int(self._utterance_gen)
             self.early.set_utterance_gen(self._utterance_gen)
             return int(self._utterance_gen)
 
@@ -224,6 +233,20 @@ class LiveUpgradeRuntime:
         if not self._desktop_automation_allowed():
             return None
         self.reflect.touch()
+        # Stamp arrival order before classification. Classification stays off the
+        # state lock, and a slower older partial must not apply after a newer one.
+        with self._lock:
+            if not self._started or self.kill.tripped:
+                return None
+            if not bool(self._live_cfg().get("early_start", True)):
+                return None
+            if not self._partials_open:
+                return None
+            if generation is not None and int(generation) != int(self._utterance_gen):
+                return None
+            self._partial_seq += 1
+            partial_seq = int(self._partial_seq)
+            partial_gen = int(self._utterance_gen if generation is None else generation)
         # Classify before the state lock. Executable lookup can stall, and the
         # microphone loop must still be able to bind the next utterance.
         classified = classify_early_start(text)
@@ -240,7 +263,14 @@ class LiveUpgradeRuntime:
                     return None
                 if generation is not None and int(generation) != int(self._utterance_gen):
                     return None
-                bound_gen = int(self._utterance_gen if generation is None else generation)
+                if partial_gen != int(self._utterance_gen):
+                    return None
+                if (
+                    int(self._applied_partial_gen) == int(partial_gen)
+                    and partial_seq <= int(self._applied_partial_seq)
+                ):
+                    return None
+                bound_gen = int(partial_gen)
                 if self.desktop_agent is not None:
                     agent = self.desktop_agent
                     accepted_seq = agent._cancel_seq
@@ -259,6 +289,8 @@ class LiveUpgradeRuntime:
                     plan=classified,
                     plan_ready=True,
                 )
+                self._applied_partial_seq = partial_seq
+                self._applied_partial_gen = int(bound_gen)
             if plan is None:
                 return None
             with self._lock:
