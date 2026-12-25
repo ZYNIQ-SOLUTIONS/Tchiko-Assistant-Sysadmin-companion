@@ -58,7 +58,14 @@ _SITE = {
 
 _AGREE_NEEDED = 2
 _INCOMPLETE_CLICK_RE = re.compile(
-    r"\b(?:click|double\s+click|right\s+click)(?:\s+on)?(?:\s+the)?\s*$",
+    r"(?:"
+    r"\b(?:click|double\s+click|right\s+click)(?:\s+on)?(?:\s+the)?\s*$"
+    r"|\b(?:click|double\s+click|right\s+click)\s+(?:on\s+)?(?:the\s+|a\s+|an\s+)?\S+\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_TRAILING_FUNCTION_WORD_RE = re.compile(
+    r"\b(?:the|a|an|on|to|of|and|or|with|my|this|that|please)\s*$",
     re.IGNORECASE,
 )
 
@@ -84,14 +91,16 @@ def classify_early_start(partial: str) -> Optional[Dict[str, Any]]:
         try_smart_app_or_url_launch = None  # type: ignore[assignment]
         detect_execution_mode = None  # type: ignore[assignment]
     if detect_execution_mode is not None and detect_execution_mode(text) == "mouse":
-        if _INCOMPLETE_CLICK_RE.search(text):
+        # Warm vision/cursor during speech, but never fire a vision click from a
+        # partial. Instant matchers below may still early-start complete phrases.
+        try:
+            from .voice_engine import is_utterance_incomplete
+        except Exception:
+            is_utterance_incomplete = None  # type: ignore[assignment]
+        if _INCOMPLETE_CLICK_RE.search(text) or _TRAILING_FUNCTION_WORD_RE.search(text):
             return None
-        return {
-            "kind": "desktop_goal",
-            "goal": text,
-            "narration": text,
-            "intent": text,
-        }
+        if is_utterance_incomplete is not None and is_utterance_incomplete(text):
+            return None
     if try_instant_desktop_action is not None:
         instant = try_instant_desktop_action(text)
         if instant is not None:

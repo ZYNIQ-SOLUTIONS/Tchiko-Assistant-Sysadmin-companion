@@ -605,6 +605,13 @@ class TchikoApplication:
         from tchiko.voice_engine import matched_live_desktop_command
 
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
+            upgrade_rt = getattr(self.live_mode, "upgrade", None)
+            if upgrade_rt is not None:
+                try:
+                    if upgrade_rt.early.covers(transcript):
+                        return
+                except Exception:
+                    _log.debug("early-start covers check before matched desktop failed", exc_info=True)
             cancel_seq = self.engine.desktop_agent._cancel_seq
             threading.Thread(
                 target=self._run_matched_live_desktop,
@@ -699,8 +706,9 @@ class TchikoApplication:
         upgrade = getattr(self.live_mode, "upgrade", None)
         if upgrade is not None:
             try:
-                if not upgrade.early.covers(transcript):
-                    upgrade.early.cancel_fired()
+                if upgrade.early.covers(transcript):
+                    return
+                upgrade.early.cancel_fired()
             except Exception:
                 _log.debug("early-start cancel before matched run_goal failed", exc_info=True)
         self.voice_engine.set_agent_busy(True)
