@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import struct
 import tempfile
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -51,6 +52,33 @@ class TestVoiceEngineUnit(unittest.TestCase):
     def tearDown(self) -> None:
         self.engine.stop_live()
         self.tmp.cleanup()
+
+    def test_vllm_tts_url_keeps_legacy_only_when_base_key_absent(self) -> None:
+        self.cfg.data.setdefault("voice", {})["vllm_tts_url"] = "http://127.0.0.1:8123"
+        self.cfg.data["voice"].pop("vllm_tts_base_url", None)
+        self.assertEqual(self.engine._vllm_tts_url(), "http://127.0.0.1:8123")
+        self.cfg.data["voice"]["vllm_tts_base_url"] = ""
+        self.assertIsNone(self.engine._vllm_tts_url())
+
+    def test_start_live_does_not_revive_a_stuck_listen_thread(self) -> None:
+        stuck = threading.Event()
+        started = threading.Event()
+
+        def _stuck_loop(_listen_gen: int = 0) -> None:
+            started.set()
+            stuck.wait(8.0)
+
+        self.engine._listen_loop = _stuck_loop  # type: ignore[method-assign]
+        with patch("tchiko.voice_engine.shutil.which", return_value="/usr/bin/pw-record"):
+            self.assertTrue(self.engine.start_live())
+            self.assertTrue(started.wait(1.0))
+            self.engine.stop_live()
+            self.assertTrue(self.engine._listen_thread is not None and self.engine._listen_thread.is_alive())
+            self.assertFalse(self.engine.start_live())
+            self.assertFalse(self.engine.is_active)
+        stuck.set()
+        if self.engine._listen_thread is not None:
+            self.engine._listen_thread.join(timeout=1.0)
 
     def test_prepare_speech_text_cleans_markdown_and_code(self) -> None:
         raw = "### ✅ Done!\nInstalled **Obsidian** from https://obsidian.md\n```bash\nsnap install obsidian\n```\nReady to launch."

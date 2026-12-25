@@ -945,6 +945,7 @@ class TchikoVoiceEngine:
         self._live_log_session = False
         self._stop_event = threading.Event()
         self._listen_thread: Optional[threading.Thread] = None
+        self._listen_gen = 0
         self._record_proc: Optional[subprocess.Popen[bytes]] = None
         self._play_proc: Optional[subprocess.Popen[bytes]] = None
         self._active_player: Optional[_PersistentPCMPlayer] = None
@@ -1033,8 +1034,9 @@ class TchikoVoiceEngine:
         return self._voice_backend() == "ollama" or model in ("lfm3-audio:2b", "lfm3-omni:2b")
 
     def _vllm_tts_url(self) -> Optional[str]:
-        cfg = self._voice_cfg()
-        raw = str(cfg.get("vllm_tts_base_url") or cfg.get("vllm_tts_url") or "").strip().rstrip("/")
+        from .tts_runtime import configured_vllm_tts_url
+
+        raw = configured_vllm_tts_url(self._voice_cfg())
         if not raw:
             return None
         if raw.endswith("/v1"):
@@ -1141,6 +1143,17 @@ class TchikoVoiceEngine:
             self._live_log_session = False
             return False
 
+        previous = self._listen_thread
+        if previous is not None and previous.is_alive() and previous is not threading.current_thread():
+            self._stop_event.set()
+            previous.join(timeout=1.5)
+            if previous.is_alive():
+                self._emit_state("error", "Microphone listener is still stopping")
+                self._live_log_session = False
+                return False
+
+        self._listen_gen += 1
+        listen_gen = self._listen_gen
         self._active = True
         self._stop_event.clear()
         voice_cfg = self.config.data.setdefault("voice", {})
@@ -1149,7 +1162,7 @@ class TchikoVoiceEngine:
             self.config.save(notify=True)
 
         self._listen_thread = threading.Thread(
-            target=self._listen_loop, daemon=True, name="tchiko-live-voice"
+            target=self._listen_loop, args=(listen_gen,), daemon=True, name="tchiko-live-voice"
         )
         self._listen_thread.start()
         threading.Thread(target=self._warm_up_model, daemon=True, name="tchiko-voice-warmup").start()
@@ -1203,10 +1216,12 @@ class TchikoVoiceEngine:
         self._turn_coalescer.clear()
         self._terminate_recorder()
         self.stop_speaking()
+        self._listen_gen += 1
         listen_thread = self._listen_thread
-        self._listen_thread = None
         if listen_thread is not None and listen_thread.is_alive() and listen_thread is not threading.current_thread():
             listen_thread.join(timeout=1.5)
+        if listen_thread is None or not listen_thread.is_alive():
+            self._listen_thread = None
         if was_active:
             voice_cfg = self.config.data.setdefault("voice", {})
             if bool(voice_cfg.get("enabled", False)):
@@ -1277,12 +1292,13 @@ class TchikoVoiceEngine:
             target_ms = base_ms
         return max(14, int(target_ms / self.CHUNK_MS))
 
-    def _listen_loop(self) -> None:
+    def _listen_loop(self, listen_gen: int = 0) -> None:
         """Continuously stream 20ms mic PCM, run RMS+ZCR adaptive VAD, and transcribe off-thread."""
         proc = self._spawn_recorder()
         if proc is None or proc.stdout is None:
-            self._active = False
-            self._emit_state("error", "Could not open microphone")
+            if listen_gen == self._listen_gen:
+                self._active = False
+                self._emit_state("error", "Could not open microphone")
             return
         self._record_proc = proc
 
@@ -1303,7 +1319,7 @@ class TchikoVoiceEngine:
         partial_ms = 0
 
         try:
-            while not self._stop_event.is_set() and self._active:
+            while listen_gen == self._listen_gen and not self._stop_event.is_set() and self._active:
                 chunk = proc.stdout.read(self.CHUNK_BYTES)
                 if not chunk:
                     if proc.poll() is not None:
@@ -1319,8 +1335,9 @@ class TchikoVoiceEngine:
                                 pre_buf.clear()
                                 partial_ms = 0
                                 continue
-                        self._active = False
-                        self._emit_state("error", "Microphone recorder exited unexpectedly")
+                        if listen_gen == self._listen_gen:
+                            self._active = False
+                            self._emit_state("error", "Microphone recorder exited unexpectedly")
                         break
                     time.sleep(0.01)
                     continue
@@ -1468,13 +1485,14 @@ class TchikoVoiceEngine:
                         elif self._active and not self._stop_event.is_set():
                             self._emit_state("listening", "Listening…")
         except Exception as exc:
-            if self._active:
+            if listen_gen == self._listen_gen and self._active:
                 self._active = False
                 self._emit_state("error", f"Mic stream error: {exc}")
         finally:
-            self._terminate_recorder()
-            if not self._stop_event.is_set():
-                self._active = False
+            if listen_gen == self._listen_gen:
+                self._terminate_recorder()
+                if not self._stop_event.is_set():
+                    self._active = False
 
     def _schedule_partial_transcript(self, pcm_bytes: bytes) -> None:
         """Transcribe a growing utterance prefix without waiting for end-of-turn."""

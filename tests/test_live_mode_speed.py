@@ -211,6 +211,20 @@ class TestMatchedRunGoalGuards(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.exit_code, 130)
 
+    def test_prior_cancel_does_not_block_later_goal(self) -> None:
+        self.agent.cancel()
+        self.assertTrue(self.agent._cancel_event.is_set())
+        with (
+            patch("tchiko.desktop_agent.try_instant_desktop_action", return_value=None),
+            patch("tchiko.desktop_agent.try_smart_app_or_url_launch", return_value=None),
+            patch.object(self.agent.ui_tree, "snapshot_active_window", return_value=("App", [])),
+            patch.object(self.agent, "_capture_frame", return_value=b"jpeg"),
+            patch.object(self.agent, "_query_vision_step", return_value={"action": "done", "done": True}),
+        ):
+            res = self.agent.run_goal("click the mystery widget")
+        self.assertTrue(res.ok)
+        self.assertNotEqual(res.exit_code, 130)
+
     def test_verbal_confirmation_still_required_for_destructive_goal(self) -> None:
         runtime = LiveUpgradeRuntime(
             self.cfg,

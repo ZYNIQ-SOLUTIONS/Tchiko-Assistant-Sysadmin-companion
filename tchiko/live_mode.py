@@ -290,7 +290,15 @@ class LiveModeController:
                 _log.warning("live vision arm failed", exc_info=True)
                 ok = False
             # Stop can land while ScreenCast is still waiting on the portal.
-            if not self._active or arm_token != self._arm_token:
+            # A newer start owns the stream; only disarm if Live Mode is still off.
+            if arm_token != self._arm_token:
+                if not self._active:
+                    try:
+                        self.desktop_agent.disarm_live_vision()
+                    except Exception:
+                        _log.debug("late live vision disarm failed", exc_info=True)
+                return
+            if not self._active:
                 try:
                     self.desktop_agent.disarm_live_vision()
                 except Exception:

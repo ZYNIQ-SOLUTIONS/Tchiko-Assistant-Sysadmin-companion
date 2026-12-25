@@ -163,6 +163,39 @@ class TestLiveModeController(unittest.TestCase):
         self.assertFalse(self.desktop.is_live_vision_running)
         self.assertGreaterEqual(self.desktop.disarm_live_vision.call_count, 2)
 
+    def test_stale_arm_does_not_stop_newer_live_session(self) -> None:
+        first_started = threading.Event()
+        release_first = threading.Event()
+        first_finished = threading.Event()
+        arm_calls = {"n": 0}
+
+        def _arm() -> tuple[bool, str]:
+            arm_calls["n"] += 1
+            if arm_calls["n"] == 1:
+                first_started.set()
+                release_first.wait(2.0)
+                first_finished.set()
+            self.desktop.is_live_vision_running = True
+            return True, "armed"
+
+        def _disarm() -> None:
+            self.desktop.is_live_vision_running = False
+
+        self.desktop.arm_live_vision.side_effect = _arm
+        self.desktop.disarm_live_vision.side_effect = _disarm
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(first_started.wait(1.0))
+        self.ctrl.stop()
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        release_first.set()
+        self.assertTrue(first_finished.wait(1.0))
+        time.sleep(0.05)
+        self.assertTrue(self.ctrl.is_active)
+        self.assertTrue(self.desktop.is_live_vision_running)
+        self.ctrl.stop()
+
     def test_arm_live_vision_accepts_bool_and_logs_failures(self) -> None:
         self.desktop.arm_live_vision.return_value = True
         ok, _msg = self.ctrl.start()

@@ -1804,6 +1804,9 @@ class DesktopVisionAgent:
     ) -> ToolResult:
         """Execute a desktop goal using the 3-tier hierarchy: Instant -> AT-SPI -> Live Vision."""
         start_seq = self._cancel_seq
+        # A previous cancel must not abort this new goal. A cancel during this
+        # goal still increments _cancel_seq and sets the event again.
+        self._cancel_event.clear()
         if not self.config.can_execute_capability("desktop_automation"):
             return ToolResult(
                 ok=False,
