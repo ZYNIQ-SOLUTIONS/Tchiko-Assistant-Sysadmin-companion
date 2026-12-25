@@ -10,6 +10,7 @@ in ``environment.key`` (mode 0600). Neither file belongs in git.
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import sqlite3
@@ -17,6 +18,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 from .remote.crypto import CryptoError, make_aead
 
@@ -31,9 +33,12 @@ SECRET_KINDS = frozenset({KIND_TOKEN, KIND_API_KEY})
 
 DB_NAME = "environment.sqlite"
 KEY_NAME = "environment.key"
+KEY_LOCK_NAME = "environment.key.lock"
 
 _NONCE_LEN = 12
 _KEY_LEN = 32
+_GEMINI_DEFAULT_HOST = "https://generativelanguage.googleapis.com"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,7 @@ _PLACEHOLDER_SECRETS = frozenset({"", "your_gemini_api_key_here"})
 _lock = threading.RLock()
 _stores: Dict[str, "EnvStore"] = {}
 _active_dir: Path = PROJECT_ROOT / "config"
+_default_urls: Optional[Dict[str, str]] = None
 
 
 def fields_for_kind(kind: str) -> List[EnvField]:
@@ -255,6 +261,46 @@ def _clean_secret(value: str) -> str:
     return text
 
 
+def _shipped_default_urls() -> Dict[str, str]:
+    """Return built-in URL defaults so an unchanged default is not treated as stored."""
+    global _default_urls
+    if _default_urls is not None:
+        return _default_urls
+    defaults: Dict[str, str] = {}
+    try:
+        from .config_manager import DEFAULT_SETTINGS
+    except Exception:
+        _default_urls = defaults
+        return defaults
+    for field in ENV_FIELDS:
+        if field.kind != KIND_URL or not field.config_path:
+            continue
+        defaults[field.name] = _nested_get(DEFAULT_SETTINGS, field.config_path)
+    _default_urls = defaults
+    return defaults
+
+
+def normalize_service_url(raw: str) -> str:
+    """Add a scheme and drop a trailing slash or ``/v1`` suffix."""
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if text.endswith("/v1"):
+        text = text[:-3].rstrip("/")
+    if not (text.startswith("http://") or text.startswith("https://")):
+        text = "http://" + text
+    return text
+
+
+def gemini_host_allowed(url: str) -> bool:
+    """Return True when a Gemini host may receive the API key."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return True
+    return parsed.scheme == "http" and host in _LOOPBACK_HOSTS
+
+
 class EnvStore:
     """SQLite-backed environment values with AES-256-GCM secrets."""
 
@@ -263,8 +309,17 @@ class EnvStore:
         self.db_path = self.directory / DB_NAME
         self.key_path = self.directory / KEY_NAME
         self._lock = threading.RLock()
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        self._schema_ready = False
+        self._unavailable = False
+
+    def ensure_ready(self) -> None:
+        """Create the database schema when the config directory already exists."""
+        if not self.directory.is_dir():
+            return
+        try:
+            self._ensure_schema()
+        except (OSError, sqlite3.Error):
+            return
 
     def _connect(self, *, write: bool = False, create: bool = False) -> sqlite3.Connection:
         # Readers must not recreate a deleted database or config directory.
@@ -286,7 +341,7 @@ class EnvStore:
         return conn
 
     def _restrict_owner_only(self, path: Path) -> None:
-        """Best-effort 0600. Log a permission failure without naming stored values."""
+        """Restrict a key or database file to the owner. Raise if it stays readable."""
         try:
             os.chmod(path, 0o600)
         except OSError as exc:
@@ -295,63 +350,130 @@ class EnvStore:
                 path.name,
                 type(exc).__name__,
             )
+        try:
+            mode = path.stat().st_mode
+        except OSError as exc:
+            raise OSError("environment file permissions are unreadable") from exc
+        if mode & 0o077:
+            raise OSError("environment file is readable by group or others")
+
+    def _ensure_directory(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
 
     def _ensure_schema(self) -> None:
+        if self._unavailable:
+            raise sqlite3.DatabaseError("environment database is unavailable")
+        if self._schema_ready and self.db_path.exists():
+            return
         with self._lock:
-            conn = self._connect(create=True)
+            if self._unavailable:
+                raise sqlite3.DatabaseError("environment database is unavailable")
+            if self._schema_ready and self.db_path.exists():
+                return
             try:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS entries (
-                        name TEXT PRIMARY KEY,
-                        kind TEXT NOT NULL,
-                        secret INTEGER NOT NULL,
-                        payload TEXT NOT NULL,
-                        updated_at REAL NOT NULL
+                conn = self._connect(create=True)
+                try:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS entries (
+                            name TEXT PRIMARY KEY,
+                            kind TEXT NOT NULL,
+                            secret INTEGER NOT NULL,
+                            payload TEXT NOT NULL,
+                            updated_at REAL NOT NULL
+                        )
+                        """
                     )
-                    """
-                )
-                conn.commit()
-            finally:
-                conn.close()
-            self._restrict_owner_only(self.db_path)
+                    conn.commit()
+                finally:
+                    conn.close()
+                self._restrict_owner_only(self.db_path)
+            except (OSError, sqlite3.Error) as exc:
+                self._unavailable = True
+                _log.warning("Environment database is unavailable (%s).", type(exc).__name__)
+                raise
+            self._schema_ready = True
+
+    def _prepare_read(self) -> bool:
+        """Return True when the database can be read. Never creates a missing directory."""
+        if self._unavailable or not self.directory.is_dir() or not self.db_path.exists():
+            return False
+        try:
+            self._ensure_schema()
+        except (OSError, sqlite3.Error):
+            return False
+        return not self._unavailable
+
+    def _prepare_write(self) -> None:
+        self._ensure_directory()
+        self._unavailable = False
+        self._ensure_schema()
 
     def _has_encrypted_rows(self) -> bool:
-        if not self.db_path.exists():
+        if not self._prepare_read():
             return False
         try:
             conn = self._connect()
-        except OSError:
+        except (OSError, sqlite3.Error):
             return False
         try:
             row = conn.execute("SELECT 1 FROM entries WHERE secret = 1 LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return False
         finally:
             conn.close()
         return row is not None
 
+    def _read_key_file(self) -> Optional[bytes]:
+        if not self.key_path.exists():
+            return None
+        raw = self.key_path.read_bytes()
+        if len(raw) != _KEY_LEN:
+            return None
+        self._restrict_owner_only(self.key_path)
+        return raw
+
     def _load_or_create_key(self) -> bytes:
         if not self.directory.is_dir():
-            raise FileNotFoundError(f"Environment store directory is missing: {self.directory}")
-        if self.key_path.exists():
-            raw = self.key_path.read_bytes()
-            if len(raw) == _KEY_LEN:
-                return raw
-            if self._has_encrypted_rows():
-                _log.warning(
-                    "Environment key file is unreadable; stored secrets were left unchanged."
-                )
-                raise OSError("environment key is unreadable")
-            _log.warning("Environment key file is unreadable; generating a new key.")
-        elif self._has_encrypted_rows():
-            _log.warning("Environment key file is missing; stored secrets were left unchanged.")
-            raise OSError("environment key is missing")
-        key = os.urandom(_KEY_LEN)
-        tmp = self.key_path.with_name(f".{self.key_path.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(key)
-        self._restrict_owner_only(tmp)
-        os.replace(tmp, self.key_path)
-        self._restrict_owner_only(self.key_path)
-        return key
+            self._ensure_directory()
+        lock_path = self.directory / KEY_LOCK_NAME
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            self._restrict_owner_only(lock_path)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            existing = self._read_key_file()
+            if existing is not None:
+                return existing
+            if self.key_path.exists():
+                if self._has_encrypted_rows():
+                    _log.warning(
+                        "Environment key file is unreadable; stored secrets were left unchanged."
+                    )
+                    raise OSError("environment key is unreadable")
+                _log.warning("Environment key file is unreadable; generating a new key.")
+            elif self._has_encrypted_rows():
+                _log.warning("Environment key file is missing; stored secrets were left unchanged.")
+                raise OSError("environment key is missing")
+            key = os.urandom(_KEY_LEN)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            try:
+                key_fd = os.open(str(self.key_path), flags, 0o600)
+            except FileExistsError:
+                existing = self._read_key_file()
+                if existing is None:
+                    raise OSError("environment key is unreadable") from None
+                return existing
+            try:
+                os.write(key_fd, key)
+            finally:
+                os.close(key_fd)
+            self._restrict_owner_only(self.key_path)
+            return key
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _encrypt(self, name: str, plaintext: str) -> str:
         import base64
@@ -386,14 +508,25 @@ class EnvStore:
             _log.warning("Stored environment value %s is not valid text.", name)
             return ""
 
+    def _require_field(self, name: str) -> EnvField:
+        field = FIELDS_BY_NAME.get(name)
+        if field is None:
+            raise ValueError(f"Unknown environment field: {name}")
+        return field
+
     def has(self, name: str) -> bool:
         """Return True when the store has a row for ``name`` (including empty)."""
+        if name not in FIELDS_BY_NAME or not self._prepare_read():
+            return False
         with self._lock:
-            conn = self._connect()
             try:
-                row = conn.execute("SELECT 1 FROM entries WHERE name = ?", (name,)).fetchone()
-            finally:
-                conn.close()
+                conn = self._connect()
+                try:
+                    row = conn.execute("SELECT 1 FROM entries WHERE name = ?", (name,)).fetchone()
+                finally:
+                    conn.close()
+            except (OSError, sqlite3.Error):
+                return False
         return row is not None
 
     def is_set(self, name: str) -> bool:
@@ -403,53 +536,66 @@ class EnvStore:
     def get(self, name: str) -> str:
         """Return the decrypted value, or an empty string when unset."""
         field = FIELDS_BY_NAME.get(name)
+        if field is None or not self._prepare_read():
+            return ""
         with self._lock:
-            conn = self._connect()
             try:
-                row = conn.execute(
-                    "SELECT secret, payload FROM entries WHERE name = ?",
-                    (name,),
-                ).fetchone()
-            finally:
-                conn.close()
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT secret, payload FROM entries WHERE name = ?",
+                        (name,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            except (OSError, sqlite3.Error):
+                return ""
         if not row:
             return ""
         secret, payload = int(row[0]), str(row[1] or "")
-        if secret or (field is not None and field.kind in SECRET_KINDS):
+        if secret or field.kind in SECRET_KINDS:
             return self._decrypt(name, payload)
         return payload
 
-    def set(self, name: str, value: str) -> None:
-        """Store ``value``. Secrets are encrypted; empty string clears the row payload."""
-        field = FIELDS_BY_NAME.get(name)
-        kind = field.kind if field is not None else KIND_URL
-        secret = kind in SECRET_KINDS
+    def _write_row(self, conn: sqlite3.Connection, name: str, value: str) -> None:
+        field = self._require_field(name)
+        secret = field.kind in SECRET_KINDS
         text = _clean_secret(value) if secret else (value or "").strip()
         payload = self._encrypt(name, text) if secret else text
         import time
 
+        conn.execute(
+            """
+            INSERT INTO entries (name, kind, secret, payload, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                kind = excluded.kind,
+                secret = excluded.secret,
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            """,
+            (name, field.kind, 1 if secret else 0, payload, time.time()),
+        )
+
+    def set(self, name: str, value: str) -> None:
+        """Store ``value``. Secrets are encrypted; empty string clears the row payload."""
+        self._require_field(name)
         with self._lock:
+            self._prepare_write()
             conn = self._connect(write=True)
             try:
-                conn.execute(
-                    """
-                    INSERT INTO entries (name, kind, secret, payload, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(name) DO UPDATE SET
-                        kind = excluded.kind,
-                        secret = excluded.secret,
-                        payload = excluded.payload,
-                        updated_at = excluded.updated_at
-                    """,
-                    (name, kind, 1 if secret else 0, payload, time.time()),
-                )
+                self._write_row(conn, name, value)
                 conn.commit()
             finally:
                 conn.close()
 
     def clear(self, name: str) -> None:
         """Remove a stored value."""
+        self._require_field(name)
+        if not self.directory.is_dir() or not self.db_path.exists():
+            return
         with self._lock:
+            self._prepare_write()
             conn = self._connect(write=True)
             try:
                 conn.execute("DELETE FROM entries WHERE name = ?", (name,))
@@ -459,6 +605,8 @@ class EnvStore:
 
     def ciphertext_for(self, name: str) -> str:
         """Return the raw DB payload for tests. Secrets must not be plaintext."""
+        if not self._prepare_read():
+            return ""
         with self._lock:
             conn = self._connect()
             try:
@@ -470,6 +618,7 @@ class EnvStore:
     def import_legacy(self, config_data: Optional[Dict[str, Any]] = None) -> None:
         """Copy missing keys from settings.json. Environment variables stay a runtime fallback."""
         data = config_data if isinstance(config_data, dict) else {}
+        defaults = _shipped_default_urls()
         for field in ENV_FIELDS:
             if self.has(field.name):
                 continue
@@ -481,6 +630,8 @@ class EnvStore:
                 value = str((voice or {}).get("vllm_tts_url") or "").strip()
             if field.kind in SECRET_KINDS:
                 value = _clean_secret(value)
+            elif value and value == defaults.get(field.name, ""):
+                continue
             if value:
                 self.set(field.name, value)
 
@@ -501,10 +652,15 @@ class EnvStore:
                 if isinstance(voice, dict):
                     voice["vllm_tts_url"] = value
 
+    def _secret_undecryptable(self, name: str) -> bool:
+        return self.has(name) and not self.get(name)
+
     def capture_config(self, config_data: Dict[str, Any]) -> None:
         """Persist URL and secret fields from an in-memory settings dict."""
         if not isinstance(config_data, dict):
             return
+        defaults = _shipped_default_urls()
+        pending: List[Tuple[str, Optional[str]]] = []
         for field in ENV_FIELDS:
             if not field.config_path or not _nested_has(config_data, field.config_path):
                 if field.name == "vllm_tts_base_url":
@@ -521,16 +677,35 @@ class EnvStore:
             if field.kind in SECRET_KINDS:
                 cleaned = _clean_secret(value)
                 if cleaned:
-                    self.set(field.name, cleaned)
+                    pending.append((field.name, cleaned))
                 elif value == "":
-                    # Overlay puts stored secrets back into memory. An empty value on
-                    # save is an explicit clear from Settings or the Environment window.
-                    self.clear(field.name)
-            elif value:
-                self.set(field.name, value)
+                    if self._secret_undecryptable(field.name):
+                        # Keep ciphertext that cannot be decrypted. An empty in-memory
+                        # value is not an explicit clear when the key or payload failed.
+                        continue
+                    pending.append((field.name, None))
+            elif value and value != defaults.get(field.name, ""):
+                pending.append((field.name, value))
             else:
-                # Empty URLs are not authoritative. Clearing the row lets env fallbacks apply.
-                self.clear(field.name)
+                # Empty URLs and unchanged shipped defaults are not authoritative.
+                pending.append((field.name, None))
+        if not pending:
+            return
+        with self._lock:
+            self._prepare_write()
+            conn = self._connect(write=True)
+            try:
+                for name, value in pending:
+                    if value is None:
+                        conn.execute("DELETE FROM entries WHERE name = ?", (name,))
+                    else:
+                        self._write_row(conn, name, value)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def drop_from_config(self, config_data: Dict[str, Any], name: str) -> None:
         """Blank a catalog field in an in-memory settings dict after a store clear."""
@@ -550,6 +725,18 @@ class EnvStore:
         for field in ENV_FIELDS:
             if field.kind in SECRET_KINDS and field.config_path:
                 _nested_set(config_data, field.config_path, "")
+
+    def disk_has_plaintext_secrets(self, config_data: Dict[str, Any]) -> bool:
+        """Return True when settings still contain a secret that the store already holds."""
+        if not isinstance(config_data, dict):
+            return False
+        for field in ENV_FIELDS:
+            if field.kind not in SECRET_KINDS or not field.config_path:
+                continue
+            disk_value = _clean_secret(_nested_get(config_data, field.config_path))
+            if disk_value and self.get(field.name) == disk_value:
+                return True
+        return False
 
 
 def stored_or_env(name: str, extra_env: Iterable[str] = ()) -> str:
@@ -589,7 +776,12 @@ def gemini_api_key() -> str:
 def gemini_base_url() -> str:
     """Gemini REST host. Defaults to the public Generative Language API."""
     value = stored_or_env("gemini_base_url").rstrip("/")
-    return value or "https://generativelanguage.googleapis.com"
+    if not value:
+        return _GEMINI_DEFAULT_HOST
+    if gemini_host_allowed(value):
+        return value
+    _log.warning("Ignoring a Gemini API URL that is not HTTPS or local loopback.")
+    return _GEMINI_DEFAULT_HOST
 
 
 def docker_host() -> str:

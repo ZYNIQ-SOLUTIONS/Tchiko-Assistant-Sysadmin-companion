@@ -18,10 +18,12 @@ from tchiko.env_store import (
     bind_store_dir,
     fields_for_kind,
     gemini_api_key,
+    gemini_base_url,
     get_store,
     reset_store_cache,
     stored_or_env,
 )
+from tchiko.streaming_stt import stt_base_urls
 from tchiko.gemini_speech import gemini_api_key as speech_gemini_api_key
 from tchiko.remote.tunnel import resolve_tunnel_token
 
@@ -129,8 +131,9 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(get_store(self.root).get("mcp_server_url"), "http://127.0.0.1:7860/mcp")
 
     def test_empty_stored_url_does_not_block_environment_fallback(self) -> None:
-        self.cfg.save(notify=False)
-        self.assertFalse(self.cfg.env_store.has("rc_public_url"))
+        self.cfg.env_store.set("rc_public_url", "")
+        self.assertTrue(self.cfg.env_store.has("rc_public_url"))
+        self.assertEqual(self.cfg.env_store.get("rc_public_url"), "")
         with patch.dict(os.environ, {"TCHIKO_RC_PUBLIC_URL": "https://rc.example.test"}):
             self.assertEqual(stored_or_env("rc_public_url"), "https://rc.example.test")
 
@@ -160,7 +163,96 @@ class TestEnvStore(unittest.TestCase):
         shutil.rmtree(self.root)
         self.assertEqual(stored_or_env("ollama_host"), "")
         self.assertFalse(self.root.exists())
+        reset_store_cache()
+        self.assertEqual(stored_or_env("ollama_host"), "")
+        self.assertFalse(self.root.exists())
         self.root.mkdir()
+
+    def test_save_does_not_delete_an_undecryptable_secret(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.env_store.key_path.write_bytes(b"short")
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(reloaded.env_store.get("gemini_api_key"), "")
+        self.assertTrue(reloaded.env_store.has("gemini_api_key"))
+        reloaded.save(notify=False)
+        self.assertTrue(reloaded.env_store.has("gemini_api_key"))
+        self.assertTrue(reloaded.env_store.ciphertext_for("gemini_api_key"))
+
+    def test_legacy_secrets_are_stripped_from_settings_on_load(self) -> None:
+        payload = {"agent": {"gemini_api_key": "legacy-plain-gemini"}}
+        self.cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        reset_store_cache()
+        cfg = ConfigManager(config_path=self.cfg_path)
+        disk = self.cfg_path.read_text(encoding="utf-8")
+        self.assertNotIn("legacy-plain-gemini", disk)
+        self.assertEqual(cfg.env_store.get("gemini_api_key"), "legacy-plain-gemini")
+
+    def test_corrupt_database_does_not_block_startup(self) -> None:
+        self.cfg.env_store.db_path.write_bytes(b"not a database")
+        reset_store_cache()
+        cfg = ConfigManager(config_path=self.cfg_path)
+        self.assertIsInstance(cfg.data, dict)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "env-gemini-key"}):
+            self.assertEqual(gemini_api_key(), "env-gemini-key")
+
+    def test_unknown_field_names_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.cfg.env_store.set("custom_api_key", "plain-secret-value")
+        raw = self.cfg.env_store.db_path.read_bytes()
+        self.assertNotIn(b"plain-secret-value", raw)
+
+    def test_existing_key_is_restricted_to_owner(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        os.chmod(self.cfg.env_store.key_path, 0o644)
+        reset_store_cache()
+        store = get_store(self.root)
+        self.assertEqual(store.get("gemini_api_key"), "stored-gemini-key")
+        self.assertEqual(store.key_path.stat().st_mode & 0o777, 0o600)
+
+    def test_concurrent_first_secret_writes_share_one_key(self) -> None:
+        import threading
+
+        if self.cfg.env_store.key_path.exists():
+            self.cfg.env_store.key_path.unlink()
+        errors: list[str] = []
+
+        def _write(field: str, value: str) -> None:
+            try:
+                get_store(self.root).set(field, value)
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+
+        threads = [
+            threading.Thread(target=_write, args=("gemini_api_key", "gemini-secret")),
+            threading.Thread(target=_write, args=("vllm_api_key", "vllm-secret")),
+            threading.Thread(target=_write, args=("cloudflare_tunnel_token", "tunnel-secret")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        store = get_store(self.root)
+        self.assertEqual(store.get("gemini_api_key"), "gemini-secret")
+        self.assertEqual(store.get("vllm_api_key"), "vllm-secret")
+        self.assertEqual(store.get("cloudflare_tunnel_token"), "tunnel-secret")
+
+    def test_shipped_default_urls_do_not_hide_environment_overrides(self) -> None:
+        self.cfg.save(notify=False)
+        self.assertFalse(self.cfg.env_store.has("stt_base_url"))
+        with patch.dict(os.environ, {"TCHIKO_STT_URL": "http://env-stt.test"}):
+            self.assertEqual(stored_or_env("stt_base_url"), "http://env-stt.test")
+
+    def test_stored_stt_url_is_normalized(self) -> None:
+        self.cfg.env_store.set("stt_base_url", "127.0.0.1:8002/v1")
+        self.assertEqual(stt_base_urls(None)[0], "http://127.0.0.1:8002")
+
+    def test_gemini_http_host_is_rejected_unless_loopback(self) -> None:
+        self.cfg.env_store.set("gemini_base_url", "http://gemini.example.test")
+        self.assertEqual(gemini_base_url(), "https://generativelanguage.googleapis.com")
+        self.cfg.env_store.set("gemini_base_url", "http://127.0.0.1:8080")
+        self.assertEqual(gemini_base_url(), "http://127.0.0.1:8080")
 
 
 def _gtk_ready() -> bool:

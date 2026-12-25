@@ -2809,7 +2809,7 @@ class TchikoAgentEngine:
         """Call Gemini REST `streamGenerateContent` with native function calling support."""
         from .env_store import gemini_base_url
 
-        url = f"{gemini_base_url()}/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key={api_key}"
+        url = f"{gemini_base_url()}/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         payload: Dict[str, Any] = {
             "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": [
@@ -2823,7 +2823,7 @@ class TchikoAgentEngine:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST",
             )
             out_parts: List[str] = []

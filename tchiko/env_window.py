@@ -191,8 +191,9 @@ class TchikoEnvironmentWindow(Gtk.Window):
         if not raw.strip():
             self.refresh()
             return
-        self.config.env_store.set(name, raw)
-        self._apply_store_to_config()
+        with self.config._lock:
+            self.config.env_store.set(name, raw)
+            self._apply_store_to_config()
         self.refresh()
 
     def _save_url(self, name: str) -> None:
@@ -200,16 +201,18 @@ class TchikoEnvironmentWindow(Gtk.Window):
         if not value:
             self._clear_value(name)
             return
-        self.config.env_store.set(name, value)
-        self._apply_store_to_config()
+        with self.config._lock:
+            self.config.env_store.set(name, value)
+            self._apply_store_to_config()
         self.refresh()
 
     def _clear_value(self, name: str) -> None:
-        self.config.env_store.clear(name)
-        field_kind_secret = name in self._secret_entries
-        if field_kind_secret:
-            self._secret_entries[name].set_text("")
-        self._apply_store_to_config(cleared=name)
+        with self.config._lock:
+            self.config.env_store.clear(name)
+            field_kind_secret = name in self._secret_entries
+            if field_kind_secret:
+                self._secret_entries[name].set_text("")
+            self._apply_store_to_config(cleared=name)
         self.refresh()
 
     def _apply_store_to_config(self, cleared: Optional[str] = None) -> None:

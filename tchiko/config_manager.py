@@ -319,12 +319,17 @@ class ConfigManager:
         bind_store_dir(self.config_path.parent)
         self.env_store = get_store(self.config_path.parent)
         self.load()
+        self._sanitize_legacy_secrets()
         self._note_config_mtime()
 
     def load(self) -> Dict[str, Any]:
         """Load configuration from disk, merging missing keys with defaults and migrating versions."""
         with self._lock:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.env_store.ensure_ready()
+            except Exception as exc:
+                _log.warning("Environment store is unavailable (%s).", type(exc).__name__)
             if self.config_path.exists():
                 try:
                     loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -346,6 +351,19 @@ class ConfigManager:
                 self.save(notify=False)
             self._sync_env_store()
             return self.data
+
+    def _sanitize_legacy_secrets(self) -> None:
+        """Rewrite settings.json after legacy secrets have been copied into the store."""
+        if not self.config_path.exists():
+            return
+        try:
+            loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(loaded, dict):
+            return
+        if self.env_store.disk_has_plaintext_secrets(loaded):
+            self.save(notify=False)
 
     def _sync_env_store(self) -> None:
         """Import legacy settings values, then overlay the encrypted store into memory."""
@@ -484,8 +502,14 @@ class ConfigManager:
                 f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
             disk_payload = copy.deepcopy(self.data)
-            self.env_store.capture_config(disk_payload)
-            self.env_store.strip_secrets(disk_payload)
+            captured = True
+            try:
+                self.env_store.capture_config(disk_payload)
+            except Exception as exc:
+                captured = False
+                _log.warning("Environment store capture failed (%s).", type(exc).__name__)
+            if captured:
+                self.env_store.strip_secrets(disk_payload)
             tmp_path.write_text(
                 json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",

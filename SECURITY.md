@@ -23,7 +23,7 @@
 4. **Atomic `.bak` Backups**:
    File mutations via `patch_file_content()` and `write_file_content()` create `<filename>.bak` backups before writing changes.
 5. **Encrypted environment secrets**:
-   Tokens and API keys saved from the Environment window are stored with AES-256-GCM in `config/environment.sqlite`. `config/settings.json` does not keep those secret values after a save. The window reports that a secret is set and does not print it.
+   Tokens and API keys saved from the Environment window are stored with AES-256-GCM in `config/environment.sqlite`. On startup, legacy secrets in `config/settings.json` are copied into that store and then stripped from the settings file. The window reports that a secret is set and does not print it. `environment.key` is owner-readable only.
 6. **Prompt & `<think>` Sanitization**:
    `TchikoAgentEngine._strip_think_blocks()` strips internal `<think>...</think>` reasoning blocks before tool extraction so model reasoning examples never execute as host commands.
 

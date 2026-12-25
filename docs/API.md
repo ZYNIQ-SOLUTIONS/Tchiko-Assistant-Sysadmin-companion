@@ -1,9 +1,9 @@
 # Tchiko Assistant — Python API Reference
 
 ## `tchiko.env_store`
-- `EnvStore(directory)` — SQLite store at `environment.sqlite`. Tokens and API keys are encrypted with AES-256-GCM.
+- `EnvStore(directory)` — SQLite store at `environment.sqlite`. Tokens and API keys are encrypted with AES-256-GCM. Lookups do not create a missing config directory. Unknown field names are rejected.
 - `stored_or_env(name)` — Stored value, then the matching process environment variable. An empty stored value does not hide the environment fallback. Does not log secrets.
-- `gemini_api_key()` / `gemini_base_url()` — Gemini credentials and host used by chat and Gemini speech.
+- `gemini_api_key()` / `gemini_base_url()` — Gemini credentials and host used by chat and Gemini speech. A Gemini host must be HTTPS, or HTTP on loopback. Chat sends the key in a request header, not the URL.
 
 ## `tchiko.config_manager`
 - `ConfigManager(config_path=CONFIG_PATH)`: Thread-safe loader/saver with atomic replacement, schema validation (`validate_config()`), and version migration (`migrate_config()`).

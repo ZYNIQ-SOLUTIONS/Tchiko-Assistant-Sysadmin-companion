@@ -120,6 +120,10 @@ def _run_noca(
     if not binary:
         raise FileNotFoundError("noca CLI is not installed")
     command = [binary, *args]
+    child_env = os.environ.copy()
+    docker_endpoint = _docker_host()
+    if docker_endpoint:
+        child_env["DOCKER_HOST"] = docker_endpoint
     if should_continue is None:
         return subprocess.run(
             command,
@@ -127,6 +131,7 @@ def _run_noca(
             text=True,
             timeout=timeout,
             check=False,
+            env=child_env,
         )
 
     proc = subprocess.Popen(
@@ -135,6 +140,7 @@ def _run_noca(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        env=child_env,
     )
 
     def _kill_group() -> None:
