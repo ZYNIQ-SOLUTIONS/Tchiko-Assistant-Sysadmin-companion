@@ -573,6 +573,61 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(flushed, [])
 
+    def test_prior_session_callback_receives_session(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        seen: list[tuple[str, int, int]] = []
+        engine = TchikoVoiceEngine(
+            cfg,
+            on_transcript=lambda text, gen=0, session=0: seen.append((text, int(gen), int(session))),
+        )
+        engine._active = True
+        engine._live_session = 4
+        engine._dispatch_combined_turn("scroll down", 2, session=4)
+        self.assertEqual(seen, [("scroll down", 2, 4)])
+
+    def test_old_session_segment_does_not_join_new_session(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda text, gen=0: flushed.append(text))
+        engine._active = True
+        engine._live_session = 1
+        entered = threading.Event()
+        release = threading.Event()
+        original_add = engine._turn_coalescer.add_segment
+
+        def _paused_add(text: str, generation: int = 0, session: int = 0) -> None:
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+            original_add(text, generation, session)
+
+        engine._turn_coalescer.add_segment = _paused_add  # type: ignore[method-assign]
+
+        def _transcribe(_wav: bytes, on_partial=None) -> str:
+            return "open the settings panel"
+
+        with patch.object(engine, "transcribe_wav", side_effect=_transcribe):
+            worker = threading.Thread(
+                target=engine._handle_captured_pcm,
+                args=(b"\x00\x00" * 1600,),
+                kwargs={"utterance_gen": 4, "session": 1},
+            )
+            worker.start()
+            self.assertTrue(entered.wait(2.0))
+            engine.invalidate_live_session()
+            engine._active = True
+            engine._live_session = 3
+            release.set()
+            worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        engine._turn_coalescer.add_segment = original_add  # type: ignore[method-assign]
+        engine._turn_coalescer.add_segment("scroll down", 1, 3)
+        engine._turn_coalescer.flush_now()
+        self.assertEqual(flushed, ["scroll down"])
+
 
 if __name__ == "__main__":
     unittest.main()

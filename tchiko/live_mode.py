@@ -434,6 +434,12 @@ class LiveModeController:
                 self.upgrade.kill.trip("live-mode-stop")
             except Exception:
                 _log.warning("live upgrade kill-switch trip failed", exc_info=True)
+        invalidate = getattr(self.voice_engine, "invalidate_live_session", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:
+                _log.debug("live session invalidate failed", exc_info=True)
 
         with self._startup_lock:
             self._startup_owner = threading.get_ident()

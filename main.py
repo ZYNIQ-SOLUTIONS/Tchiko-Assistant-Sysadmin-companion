@@ -571,9 +571,28 @@ class TchikoApplication:
             self._voice_transcript_lock = lock
         return lock
 
-    def _on_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
+    def _voice_session_is_current(self, session: Optional[int]) -> bool:
+        """True when ``session`` is absent or still the active Live Mode session."""
+        if session is None:
+            return True
+        engine = getattr(self, "voice_engine", None)
+        current = getattr(engine, "_live_session", None) if engine is not None else None
+        if current is None:
+            return True
+        return int(session) == int(current)
+
+    def _on_voice_transcript(
+        self,
+        transcript: str,
+        utterance_gen: Optional[int] = None,
+        session: Optional[int] = None,
+    ) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         with self._voice_transcript_guard():
+            # Recheck under the lock. A restart can land after the engine's
+            # session check and while this callback is waiting to accept the turn.
+            if not self._voice_session_is_current(session):
+                return
             self._route_voice_transcript(transcript, utterance_gen)
 
     def _route_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:

@@ -823,6 +823,39 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         self.assertEqual(seen, ["stop talking", "stop talking"])
         self.assertEqual(app._last_voice_utterance_gen, 5)
 
+    def test_prior_session_callback_is_dropped_after_restart(self) -> None:
+        import threading
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 0
+        app._last_voice_utterance_gen = 0
+        app._voice_transcript_lock = threading.Lock()
+        app._active_voice_stream = None
+        app.live_mode = SimpleNamespace(upgrade=None, is_active=True)
+        seen: list[str] = []
+        app.assistant_win = SimpleNamespace(record_live_log=lambda _kind, transcript: seen.append(transcript))
+        app.voice_engine = SimpleNamespace(
+            stop_speaking=lambda: None,
+            is_active=True,
+            _live_session=7,
+        )
+
+        app._voice_transcript_lock.acquire()
+        worker = threading.Thread(
+            target=app._on_voice_transcript,
+            args=("scroll down", 4, 7),
+        )
+        worker.start()
+        app.voice_engine._live_session = 9
+        app._voice_transcript_lock.release()
+        worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(seen, [])
+        self.assertEqual(app._last_voice_utterance_gen, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

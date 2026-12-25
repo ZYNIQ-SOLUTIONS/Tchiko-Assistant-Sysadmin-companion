@@ -148,10 +148,13 @@ class LiveUpgradeRuntime:
         new utterance without waiting for an in-flight early-start action.
         """
         with self._lock:
-            if not self._started or self.kill.tripped:
+            if not self._started:
                 return int(self._utterance_gen)
+            # Advance even after the kill hotkey. Listening can continue, and a
+            # frozen generation would make the next distinct command look like a
+            # duplicate of the last accepted transcript.
             self._utterance_gen += 1
-            self._partials_open = True
+            self._partials_open = not bool(self.kill.tripped)
             self._partial_seq = 0
             self._applied_partial_seq = 0
             self._applied_partial_gen = int(self._utterance_gen)
@@ -264,6 +267,10 @@ class LiveUpgradeRuntime:
                 if generation is not None and int(generation) != int(self._utterance_gen):
                     return None
                 if partial_gen != int(self._utterance_gen):
+                    return None
+                # A newer partial may still be classifying. Arrival order, not
+                # classification finish order, decides which partial may apply.
+                if partial_seq != int(self._partial_seq):
                     return None
                 if (
                     int(self._applied_partial_gen) == int(partial_gen)
