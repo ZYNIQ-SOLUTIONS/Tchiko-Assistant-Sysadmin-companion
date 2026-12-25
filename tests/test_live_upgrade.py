@@ -875,6 +875,43 @@ class TestLiveReviewFixes(unittest.TestCase):
         release.set()
         worker.join(2.0)
 
+    def test_slow_classify_does_not_block_begin_utterance(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.begin_utterance()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_classify(_text: str) -> None:
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+            return None
+
+        with patch("tchiko.live_upgrade.classify_early_start", side_effect=_slow_classify):
+            worker = threading.Thread(
+                target=runtime.on_partial_transcript,
+                args=("Open Chrome", runtime.utterance_gen),
+            )
+            worker.start()
+            self.assertTrue(entered.wait(2.0))
+            started = time.monotonic()
+            new_gen = runtime.begin_utterance()
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertGreater(new_gen, 0)
+            release.set()
+            worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+
     def test_barge_in_before_deferred_launch_does_not_fire_stale_partial(self) -> None:
         from tchiko.live_upgrade import LiveUpgradeRuntime
 

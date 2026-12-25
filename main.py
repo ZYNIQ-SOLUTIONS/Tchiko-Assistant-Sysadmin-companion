@@ -546,18 +546,19 @@ class TchikoApplication:
             self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
 
     def _voice_transcript_is_stale(self, utterance_gen: Optional[int]) -> bool:
-        """True when a delayed transcript belongs to an utterance that is no longer current."""
+        """True when a newer transcript has already been accepted.
+
+        Speech onset advances the upgrade generation before the previous final
+        transcript arrives. That onset alone must not drop the finished command,
+        including a buffered command whose later speech burst produced no text.
+        """
         if utterance_gen is None:
             return False
         gen = int(utterance_gen)
         if gen <= 0:
             return False
         last = int(getattr(self, "_last_voice_utterance_gen", 0) or 0)
-        if last and gen < last:
-            return True
-        upgrade = getattr(getattr(self, "live_mode", None), "upgrade", None)
-        current = int(getattr(upgrade, "utterance_gen", 0) or 0) if upgrade is not None else 0
-        return bool(current and gen < current)
+        return bool(last and gen < last)
 
     def _on_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""

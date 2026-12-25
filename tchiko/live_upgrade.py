@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Optional
 
 _log = logging.getLogger("tchiko.live_upgrade")
 
-from .early_start import EarlyStartController
+from .early_start import EarlyStartController, classify_early_start
 from .live_action_timer import SpeechToActionTimer
 from .live_guardrails import KillSwitch, VerbalConfirmGate, bind_kill_hotkey, enable_pyautogui_failsafe, guard_action
 from .model_probe_cache import invalidate_model_probe_cache
@@ -224,6 +224,9 @@ class LiveUpgradeRuntime:
         if not self._desktop_automation_allowed():
             return None
         self.reflect.touch()
+        # Classify before the state lock. Executable lookup can stall, and the
+        # microphone loop must still be able to bind the next utterance.
+        classified = classify_early_start(text)
         # Launch lock is separate from the state lock so speech onset can bind a
         # new utterance while an early action is still running. stop() takes the
         # launch lock before returning, so a launch cannot land after stop.
@@ -253,6 +256,8 @@ class LiveUpgradeRuntime:
                     generation=bound_gen,
                     still_current=lambda gen=bound_gen: self._partial_is_current_locked(gen),
                     defer_launch=True,
+                    plan=classified,
+                    plan_ready=True,
                 )
             if plan is None:
                 return None

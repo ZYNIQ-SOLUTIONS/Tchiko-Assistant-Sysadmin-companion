@@ -264,10 +264,13 @@ class EarlyStartController:
         *,
         still_current: Optional[Callable[[], bool]] = None,
         defer_launch: bool = False,
+        plan: Optional[Dict[str, Any]] = None,
+        plan_ready: bool = False,
     ) -> Optional[Dict[str, Any]]:
         if still_current is not None and not still_current():
             return None
-        plan = classify_early_start(partial)
+        if not plan_ready:
+            plan = classify_early_start(partial)
         if plan is None:
             self._pending_key = ""
             self._agree = 0
