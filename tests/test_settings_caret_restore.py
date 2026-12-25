@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import unittest
 
-from tchiko.settings_window import _entry_selection
+
+def _gtk_importable() -> bool:
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa: F401
+
+        return True
+    except Exception:
+        return False
 
 
 def _gtk_ready() -> bool:
@@ -19,8 +29,11 @@ def _gtk_ready() -> bool:
         return False
 
 
+@unittest.skipUnless(_gtk_importable(), "PyGObject GTK is required")
 class TestEntrySelectionBounds(unittest.TestCase):
     def test_documented_and_pair_bounds(self) -> None:
+        from tchiko.settings_window import _entry_selection
+
         self.assertIsNone(_entry_selection(()))
         self.assertIsNone(_entry_selection((False, 6, 6)))
         self.assertEqual(_entry_selection((True, 2, 6)), (2, 6))
