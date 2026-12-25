@@ -627,6 +627,46 @@ class ConfigManager:
         """Return True when the last save wrote service URLs to the store."""
         return self._urls_stored
 
+    def service_urls_survive_restart(self) -> bool:
+        """Return True when each in-memory service URL is what the next load would restore."""
+        from .env_store import (
+            ENV_FIELDS,
+            KIND_URL,
+            _nested_has,
+            _shipped_default_urls,
+        )
+
+        disk: Dict[str, Any] = {}
+        if self._settings_file_state() == "present":
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+            if isinstance(loaded, dict):
+                disk = loaded
+        defaults = _shipped_default_urls()
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            intended = self._catalog_url(self.data, field)
+            stored = self.stored_text(field.name)
+            if stored:
+                kept = stored
+            elif disk and (
+                _nested_has(disk, field.config_path)
+                or (
+                    field.name == "vllm_tts_base_url"
+                    and isinstance(disk.get("voice"), dict)
+                    and "vllm_tts_url" in disk["voice"]
+                )
+            ):
+                kept = self._catalog_url(disk, field)
+            else:
+                kept = defaults.get(field.name, "")
+            if intended != kept:
+                return False
+        return True
+
     def stored_text(self, name: str) -> Optional[str]:
         """Return a stored value, or None when the encrypted store cannot be read."""
         try:
@@ -634,9 +674,39 @@ class ConfigManager:
         except Exception:
             return None
 
+    @staticmethod
+    def _catalog_url(data: Dict[str, Any], field: Any) -> str:
+        """Return a catalog URL, including the legacy vLLM TTS alias."""
+        from .env_store import _nested_get, _shipped_default_urls
+
+        if not isinstance(data, dict) or not field.config_path:
+            return ""
+        value = _nested_get(data, field.config_path)
+        if field.name != "vllm_tts_base_url":
+            return value
+        voice = data.get("voice") if isinstance(data.get("voice"), dict) else {}
+        alias = str((voice or {}).get("vllm_tts_url") or "").strip()
+        default = _shipped_default_urls().get(field.name, "")
+        if value and value != default:
+            return value
+        if alias:
+            return alias
+        return value
+
+    @staticmethod
+    def _write_catalog_url(data: Dict[str, Any], field: Any, value: str) -> None:
+        """Write a catalog URL and keep the legacy vLLM TTS alias in step."""
+        from .env_store import _nested_set
+
+        _nested_set(data, field.config_path, value)
+        if field.name == "vllm_tts_base_url":
+            voice = data.setdefault("voice", {})
+            if isinstance(voice, dict):
+                voice["vllm_tts_url"] = value
+
     def _keep_stored_urls_on_disk(self, disk_payload: Dict[str, Any]) -> None:
         """Keep settings.json URLs aligned with the store when a URL edit was not saved."""
-        from .env_store import ENV_FIELDS, KIND_URL, _nested_get, _nested_set
+        from .env_store import ENV_FIELDS, KIND_URL
 
         previous: Dict[str, Any] = {}
         if self._settings_file_state() == "present":
@@ -651,18 +721,16 @@ class ConfigManager:
                 continue
             stored = self.stored_text(field.name)
             if stored:
-                _nested_set(disk_payload, field.config_path, stored)
-                if field.name == "vllm_tts_base_url":
-                    voice = disk_payload.setdefault("voice", {})
-                    if isinstance(voice, dict):
-                        voice["vllm_tts_url"] = stored
+                self._write_catalog_url(disk_payload, field, stored)
                 continue
-            previous_value = _nested_get(previous, field.config_path) if previous else ""
-            _nested_set(disk_payload, field.config_path, previous_value)
-            if field.name == "vllm_tts_base_url":
-                voice = disk_payload.setdefault("voice", {})
-                if isinstance(voice, dict):
-                    voice["vllm_tts_url"] = previous_value
+            current = self._catalog_url(disk_payload, field)
+            if stored == "" and not current:
+                # The store is readable and has no row. An Environment clear already
+                # deleted that row, so the previous settings URL must stay cleared.
+                self._write_catalog_url(disk_payload, field, "")
+                continue
+            previous_value = self._catalog_url(previous, field) if previous else ""
+            self._write_catalog_url(disk_payload, field, previous_value)
 
     def secret_is_stored(self, name: str, value: str) -> bool:
         """Return True when the encrypted store holds this exact secret."""

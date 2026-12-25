@@ -773,7 +773,7 @@ class TchikoSettingsWindow(Gtk.Window):
             self.cf_feedback_lbl.set_text("")
 
     def _note_url_save_result(self) -> None:
-        if self.config.urls_stored():
+        if self.config.urls_stored() or self.config.service_urls_survive_restart():
             self.status_lbl.set_markup(
                 f"<span size='small' foreground='{ui.TEXT_MUTED}'>Changes save automatically</span>"
             )
