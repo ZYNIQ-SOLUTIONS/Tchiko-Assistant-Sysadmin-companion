@@ -164,7 +164,9 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
         self.assertIsNotNone(fired)
         self.assertEqual(ran, ["scroll down"])
         self.assertTrue(ctl.covers("scroll down"))
+        self.assertGreater(ctl.fired_seq, 0)
         ctl.reset()
+        self.assertEqual(ctl.fired_seq, 0)
         self.assertFalse(ctl.covers("scroll down"))
         self.assertIsNone(ctl.consider("scroll down"))
         fired_again = ctl.consider("scroll down")
@@ -443,6 +445,7 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         app = TchikoApplication.__new__(TchikoApplication)
         app._live_voice_turn = 4
         app._early_owner_turn = 4
+        app._early_owner_seq = 0
         app.engine = SimpleNamespace(desktop_agent=SimpleNamespace(_cancel_seq=7))
         app.live_mode = SimpleNamespace(upgrade=None)
         app.voice_engine = SimpleNamespace(set_agent_busy=lambda *_a, **_k: None)
@@ -509,7 +512,9 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
             "url": "",
             "argv": [],
         }
+        early._fired_seq = 1
         app = self._app()
+        app._early_owner_seq = 1
         app._live_voice_turn = 5
         upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
         app.live_mode = SimpleNamespace(upgrade=upgrade)
@@ -530,14 +535,80 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
             "url": "",
             "argv": [],
         }
+        early._fired_seq = 1
         app = self._app()
         app._live_voice_turn = 5
         app._early_owner_turn = 5
+        app._early_owner_seq = 1
         upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
         app.live_mode = SimpleNamespace(upgrade=upgrade)
 
         app._run_matched_live_desktop("scroll down", 7, 4)
         self.assertTrue(early.covers("scroll down"))
+
+    def test_abandoned_planner_claim_releases_leftover_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 3
+        app = self._app()
+        app._early_owner_seq = 3
+        upgrade = SimpleNamespace(
+            early=early,
+            finish_speech_timer=lambda: None,
+            speech_timer=SimpleNamespace(mark_planner=lambda: None),
+        )
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+        app._live_voice_turn = 5
+
+        app._claim_early_owner(5, upgrade)
+        app._live_voice_turn = 6
+        app._release_unowned_early_start(upgrade, 5)
+        self.assertFalse(early.covers("scroll down"))
+        self.assertIsNone(app._early_owner_turn)
+
+    def test_superseded_cleanup_keeps_newer_partial_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        early._plan_seq = 1
+        app = self._app()
+        app._early_owner_seq = 1
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "open firefox",
+            "app": "firefox",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 2
+        app._live_voice_turn = 5
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertTrue(early.covers("open firefox"))
+        self.assertEqual(early.fired_seq, 2)
 
     def test_matched_run_stops_when_settle_is_superseded(self) -> None:
         from types import SimpleNamespace

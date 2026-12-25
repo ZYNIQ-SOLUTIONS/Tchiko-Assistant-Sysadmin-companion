@@ -201,6 +201,7 @@ class TchikoApplication:
         self.engine = TchikoAgentEngine(self.config, self.toolkit)
         self._live_voice_turn = 0
         self._early_owner_turn: Optional[int] = None
+        self._early_owner_seq = 0
 
         self.remote_service = RemoteControlService(
             config=self.config,
@@ -610,8 +611,8 @@ class TchikoApplication:
 
         turn_id = self._bump_live_voice_turn()
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
-            self._claim_early_owner(turn_id)
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
+            self._claim_early_owner(turn_id, upgrade_rt)
             if upgrade_rt is not None:
                 try:
                     if upgrade_rt.early.covers(transcript):
@@ -681,7 +682,7 @@ class TchikoApplication:
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
             if upgrade_rt is not None:
                 try:
-                    self._claim_early_owner(turn_id)
+                    self._claim_early_owner(turn_id, upgrade_rt)
                     upgrade_rt.speech_timer.mark_planner()
                     if upgrade_rt.early.covers(transcript):
                         # Wait off the STT worker; retry the full goal if the early run failed.
@@ -692,10 +693,10 @@ class TchikoApplication:
                         if not self._live_turn_is_current(turn_id):
                             self._release_unowned_early_start(upgrade_rt, turn_id)
                             return
-                    if self._live_turn_is_current(turn_id):
-                        upgrade_rt.early.reset()
+                    self._release_unowned_early_start(upgrade_rt, turn_id)
                 except Exception:
                     _log.debug("speech-to-action planner mark failed", exc_info=True)
+                    self._release_unowned_early_start(upgrade_rt, turn_id)
             if not self._live_turn_is_current(turn_id):
                 return
             self.voice_engine.set_agent_busy(True)
@@ -741,22 +742,31 @@ class TchikoApplication:
             return True
         return int(self.engine.desktop_agent._cancel_seq) == int(cancel_seq)
 
-    def _claim_early_owner(self, turn_id: Optional[int]) -> None:
+    def _claim_early_owner(self, turn_id: Optional[int], upgrade: object = None) -> None:
         """Mark this desktop turn as the owner of the early-start fired plan."""
         if turn_id is None:
             return
         self._early_owner_turn = int(turn_id)
+        early = getattr(upgrade, "early", None) if upgrade is not None else None
+        self._early_owner_seq = int(getattr(early, "fired_seq", 0) or 0)
 
     def _release_unowned_early_start(self, upgrade: object, turn_id: Optional[int]) -> None:
         """Clear a leftover fired plan unless a newer desktop turn already owns it.
 
         Casual talk does not claim the plan. A superseded desktop run can therefore
         drop the old plan so a later identical command is not treated as covered.
+        A newer partial may already have fired the next plan before that turn claims
+        ownership, so a superseded cleanup leaves a newer fired sequence alone.
         """
         if upgrade is None:
             return
         owner = getattr(self, "_early_owner_turn", None)
         if turn_id is not None and owner is not None and int(owner) != int(turn_id):
+            return
+        early = getattr(upgrade, "early", None)
+        current_seq = int(getattr(early, "fired_seq", 0) or 0)
+        owned_seq = int(getattr(self, "_early_owner_seq", 0) or 0)
+        if current_seq and current_seq != owned_seq:
             return
         try:
             upgrade.early.reset()
@@ -764,6 +774,7 @@ class TchikoApplication:
             _log.debug("early-start reset failed", exc_info=True)
         if owner is None or turn_id is None or int(owner) == int(turn_id):
             self._early_owner_turn = None
+            self._early_owner_seq = 0
 
     def _settle_covered_early_start(
         self,

@@ -162,8 +162,15 @@ class EarlyStartController:
         self._runner_done = threading.Event()
         self._runner_done.set()
         self._in_flight_key = ""
+        self._plan_seq = 0
+        self._fired_seq = 0
         self.last_result: Any = None
         self.last_narration = ""
+
+    @property
+    def fired_seq(self) -> int:
+        """Sequence of the plan that is currently fired, or 0 when none is."""
+        return int(self._fired_seq)
 
     def reset(self) -> None:
         self.wait_for_runner()
@@ -172,6 +179,7 @@ class EarlyStartController:
             self._pending_key = ""
             self._agree = 0
             self._fired_plan = None
+            self._fired_seq = 0
             self._proc = None
             self._in_flight_key = ""
             self.last_result = None
@@ -208,6 +216,7 @@ class EarlyStartController:
         proc = self._proc
         self._proc = None
         self._fired_plan = None
+        self._fired_seq = 0
         self._fired.clear()
         if proc is None:
             return
@@ -250,6 +259,8 @@ class EarlyStartController:
         # instead of starting a second desktop action.
         self._fired.add(key)
         self._fired_plan = plan
+        self._plan_seq += 1
+        self._fired_seq = self._plan_seq
         self._in_flight_key = key
         self._runner_done.clear()
         result: Any = None
@@ -283,6 +294,7 @@ class EarlyStartController:
     def _clear_failed_fire(self, key: str) -> None:
         self._fired.discard(key)
         self._fired_plan = None
+        self._fired_seq = 0
         self._proc = None
 
 
