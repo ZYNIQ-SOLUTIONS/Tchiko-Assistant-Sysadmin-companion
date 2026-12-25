@@ -105,6 +105,30 @@ class TestLiveModeController(unittest.TestCase):
         self.voice.stop_live.assert_called_once()
         self.assertEqual(self.states[-1], ("off", "Live Mode off"))
 
+    def test_upgrade_starts_before_the_microphone(self) -> None:
+        order: list[str] = []
+        assert self.ctrl.upgrade is not None
+        real_start = self.ctrl.upgrade.start
+
+        def _upgrade_start() -> None:
+            order.append("upgrade")
+            real_start()
+
+        def _voice_start() -> bool:
+            order.append("voice")
+            self.assertTrue(self.ctrl.upgrade._started)
+            bound = self.ctrl.upgrade.begin_utterance()
+            self.assertEqual(bound, self.ctrl.upgrade.utterance_gen)
+            self.assertGreater(bound, 0)
+            return True
+
+        self.ctrl.upgrade.start = _upgrade_start  # type: ignore[method-assign]
+        self.voice.start_live.side_effect = _voice_start
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertEqual(order, ["upgrade", "voice"])
+        self.ctrl.stop()
+
     def test_live_mode_wires_upgrade_partials_and_early_start(self) -> None:
         self.assertIsNotNone(self.ctrl.upgrade)
         self.assertEqual(self.voice.on_partial_transcript, self.ctrl._on_partial_transcript)

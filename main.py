@@ -200,6 +200,7 @@ class TchikoApplication:
         self.toolkit = LinuxSystemToolkit(self.config)
         self.engine = TchikoAgentEngine(self.config, self.toolkit)
         self._live_voice_turn = 0
+        self._last_voice_utterance_gen = 0
         self._early_owner_turn: Optional[int] = None
         self._early_owner_seq = 0
         self._early_owner_gen = 0
@@ -544,10 +545,29 @@ class TchikoApplication:
         if hasattr(self, "assistant_win"):
             self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
 
+    def _voice_transcript_is_stale(self, utterance_gen: Optional[int]) -> bool:
+        """True when a delayed transcript belongs to an utterance that is no longer current."""
+        if utterance_gen is None:
+            return False
+        gen = int(utterance_gen)
+        if gen <= 0:
+            return False
+        last = int(getattr(self, "_last_voice_utterance_gen", 0) or 0)
+        if last and gen < last:
+            return True
+        upgrade = getattr(getattr(self, "live_mode", None), "upgrade", None)
+        current = int(getattr(upgrade, "utterance_gen", 0) or 0) if upgrade is not None else 0
+        return bool(current and gen < current)
+
     def _on_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         import threading
         from tchiko.voice_engine import detect_instant_voice_control
+
+        if self._voice_transcript_is_stale(utterance_gen):
+            return
+        if utterance_gen is not None and int(utterance_gen) > 0:
+            self._last_voice_utterance_gen = int(utterance_gen)
 
         if hasattr(self, "assistant_win"):
             self.assistant_win.record_live_log("STT", transcript)

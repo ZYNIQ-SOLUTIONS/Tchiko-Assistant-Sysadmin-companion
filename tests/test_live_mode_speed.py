@@ -696,6 +696,24 @@ class TestSupersededEarlyStartSettle(unittest.TestCase):
         self.assertEqual(ran, [])
         self.assertEqual(cancelled, [])
 
+    def test_delayed_older_transcript_does_not_supersede_newer_turn(self) -> None:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app._last_voice_utterance_gen = 5
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(utterance_gen=6))
+        app.assistant_win = None
+        seen: list[str] = []
+        app._bump_live_voice_turn = lambda: seen.append("bump") or 5  # type: ignore[method-assign]
+
+        app._on_voice_transcript("open firefox", 4)
+        self.assertEqual(seen, [])
+        self.assertEqual(app._live_voice_turn, 4)
+        self.assertEqual(app._last_voice_utterance_gen, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import inspect
 import urllib.request
 import wave
 from pathlib import Path
@@ -52,6 +53,30 @@ from .config_manager import (
 from .live_models import DEFAULT_STT_MODEL, VOICE_MODELS as LIVE_VOICE_MODELS
 
 _log = logging.getLogger("tchiko.voice_engine")
+
+
+def _invoke_transcript_callback(callback: Callable[..., Any], text: str, generation: int) -> None:
+    """Call a transcript callback, passing generation only when the callback accepts it.
+
+    Arity is decided before the call. A ``TypeError`` raised inside the callback
+    is not treated as an argument-count mismatch, so the callback is not invoked twice.
+    """
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        callback(text, generation)
+        return
+    positional = 0
+    accepts_varargs = False
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            accepts_varargs = True
+        elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+    if accepts_varargs or positional >= 2:
+        callback(text, generation)
+    else:
+        callback(text)
 
 VOICE_CHOICES = (
     ("female-american-english", "Female — American English"),
@@ -428,10 +453,7 @@ class UtteranceTurnCoalescer:
     def _emit_flush(self, combined: str, generation: int) -> None:
         """Deliver a flushed turn, including its generation when the callback accepts it."""
         callback = self._on_flush
-        try:
-            callback(combined, generation)  # type: ignore[misc, call-arg]
-        except TypeError:
-            callback(combined)
+        _invoke_transcript_callback(callback, combined, generation)
 
 
 def is_stt_hallucination(text: str) -> bool:
@@ -1558,10 +1580,7 @@ class TchikoVoiceEngine:
         callback = self.on_partial_transcript
         if callback is None:
             return
-        try:
-            callback(text, generation)  # type: ignore[misc, call-arg]
-        except TypeError:
-            callback(text)
+        _invoke_transcript_callback(callback, text, generation)
 
     def _schedule_partial_transcript(self, pcm_bytes: bytes, utterance_gen: int = 0) -> None:
         """Transcribe a growing utterance prefix without waiting for end-of-turn."""
@@ -1679,12 +1698,7 @@ class TchikoVoiceEngine:
         if callback is None:
             return
         try:
-            callback(combined_text, int(utterance_gen))  # type: ignore[misc, call-arg]
-        except TypeError:
-            try:
-                callback(combined_text)
-            except Exception:
-                pass
+            _invoke_transcript_callback(callback, combined_text, int(utterance_gen))
         except Exception:
             pass
 

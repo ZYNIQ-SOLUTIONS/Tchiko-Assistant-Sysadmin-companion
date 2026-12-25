@@ -166,6 +166,9 @@ class EarlyStartController:
         self._fired_seq = 0
         self._fired_gen = 0
         self._utterance_gen = 0
+        self._deferred_plan: Optional[Dict[str, Any]] = None
+        self._deferred_partial = ""
+        self._deferred_key = ""
         self.last_result: Any = None
         self.last_narration = ""
 
@@ -180,8 +183,14 @@ class EarlyStartController:
         return int(self._fired_gen)
 
     def set_utterance_gen(self, generation: int) -> None:
-        """Record which spoken utterance later fires should be stamped with."""
+        """Record which spoken utterance later fires should be stamped with.
+
+        A new utterance starts its own partial agreement. An in-flight launch
+        from the previous utterance is left alone so barge-in does not wait.
+        """
         self._utterance_gen = int(generation)
+        self._pending_key = ""
+        self._agree = 0
 
     def reset(self) -> None:
         self.wait_for_runner()
@@ -194,6 +203,9 @@ class EarlyStartController:
             self._fired_gen = 0
             self._proc = None
             self._in_flight_key = ""
+            self._deferred_plan = None
+            self._deferred_partial = ""
+            self._deferred_key = ""
             self.last_result = None
             self.last_narration = ""
 
@@ -245,7 +257,16 @@ class EarlyStartController:
         except Exception:
             _log.debug("early-start process terminate failed", exc_info=True)
 
-    def consider(self, partial: str, generation: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    def consider(
+        self,
+        partial: str,
+        generation: Optional[int] = None,
+        *,
+        still_current: Optional[Callable[[], bool]] = None,
+        defer_launch: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if still_current is not None and not still_current():
+            return None
         plan = classify_early_start(partial)
         if plan is None:
             self._pending_key = ""
@@ -263,6 +284,10 @@ class EarlyStartController:
             self._agree = 1
         if self._agree < _AGREE_NEEDED:
             return None
+        if still_current is not None and not still_current():
+            self._pending_key = ""
+            self._agree = 0
+            return None
         if self._on_reticle is not None:
             try:
                 self._on_reticle(str(plan.get("app") or plan.get("goal") or "target")[:40])
@@ -277,6 +302,47 @@ class EarlyStartController:
         self._fired_gen = int(self._utterance_gen if generation is None else generation)
         self._in_flight_key = key
         self._runner_done.clear()
+        if defer_launch:
+            self._deferred_plan = plan
+            self._deferred_partial = partial
+            self._deferred_key = key
+            return plan
+        return self._launch_published_plan(plan, partial, key)
+
+    def complete_deferred_launch(
+        self, still_current: Optional[Callable[[], bool]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Launch a plan that ``consider(..., defer_launch=True)`` already published."""
+        plan = self._deferred_plan
+        partial = self._deferred_partial
+        key = self._deferred_key
+        self._deferred_plan = None
+        self._deferred_partial = ""
+        self._deferred_key = ""
+        if plan is None or not key:
+            return None
+        if still_current is not None and not still_current():
+            self._abandon_published_plan(key)
+            return None
+        return self._launch_published_plan(plan, partial, key)
+
+    def abandon_deferred_launch(self) -> None:
+        """Drop a published plan that must not launch after the utterance changed."""
+        key = self._deferred_key
+        self._deferred_plan = None
+        self._deferred_partial = ""
+        self._deferred_key = ""
+        if key:
+            self._abandon_published_plan(key)
+
+    def _abandon_published_plan(self, key: str) -> None:
+        self._clear_failed_fire(key)
+        self._in_flight_key = ""
+        self._runner_done.set()
+
+    def _launch_published_plan(
+        self, plan: Dict[str, Any], partial: str, key: str
+    ) -> Optional[Dict[str, Any]]:
         result: Any = None
         try:
             if plan.get("kind") in ("instant", "desktop_goal"):
