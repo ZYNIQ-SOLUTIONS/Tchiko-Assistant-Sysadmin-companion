@@ -1,5 +1,6 @@
 /* Tchiko RC home-screen shell. Network-first so a new desktop build is not stuck behind an old cache. */
-const CACHE_NAME = "tchiko-rc-shell-v1";
+const CACHE_PREFIX = "tchiko-rc-shell-";
+const CACHE_NAME = "tchiko-rc-shell-v2";
 const SHELL = [
   "./",
   "./index.html",
@@ -32,10 +33,28 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
+      Promise.all(
+        keys
+          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
+      )
     ).then(() => self.clients.claim())
   );
 });
+
+function isShellNavigation(req) {
+  return req.mode === "navigate" || req.destination === "document";
+}
+
+function cachedOrFallback(req, fallbackResponse) {
+  return caches.match(req).then((cached) => {
+    if (cached) return cached;
+    if (isShellNavigation(req)) {
+      return caches.match("./index.html").then((shell) => shell || fallbackResponse);
+    }
+    return fallbackResponse;
+  });
+}
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
@@ -50,9 +69,10 @@ self.addEventListener("fetch", (event) => {
         if (res && res.ok && res.type === "basic") {
           const copy = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          return res;
         }
-        return res;
+        return cachedOrFallback(req, res);
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match("./index.html")))
+      .catch(() => cachedOrFallback(req, Response.error()))
   );
 });

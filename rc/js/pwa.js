@@ -18,6 +18,10 @@ function isIos() {
   return iPhone || iPadOs;
 }
 
+function isPhoneViewport() {
+  return isIos() || window.matchMedia("(max-width: 767px)").matches;
+}
+
 function dismissed() {
   try {
     return localStorage.getItem(DISMISS_KEY) === "1";
@@ -32,6 +36,12 @@ function rememberDismissed() {
   } catch {}
 }
 
+function clearDismissed() {
+  try {
+    localStorage.removeItem(DISMISS_KEY);
+  } catch {}
+}
+
 function setCopy(text) {
   const copy = document.getElementById("install-copy");
   const settingsCopy = document.getElementById("settings-install-copy");
@@ -39,11 +49,22 @@ function setCopy(text) {
   if (settingsCopy) settingsCopy.textContent = text;
 }
 
-function showInstallUi(visible) {
-  const card = document.getElementById("install-card");
-  const settings = document.getElementById("settings-install-card");
-  if (card) card.hidden = !visible;
-  if (settings) settings.hidden = !visible;
+function setHidden(id, hidden) {
+  const el = document.getElementById(id);
+  if (el) el.hidden = hidden;
+}
+
+function hideInstallCards() {
+  setHidden("install-card", true);
+  setHidden("settings-install-card", true);
+}
+
+function showPairInstallCard() {
+  setHidden("install-card", false);
+}
+
+function showSettingsInstallCard() {
+  if (isPhoneViewport()) setHidden("settings-install-card", false);
 }
 
 /**
@@ -53,7 +74,7 @@ function showInstallUi(visible) {
 export function initHomeScreenInstall() {
   if (isStandalone()) {
     document.documentElement.classList.add("standalone-app");
-    showInstallUi(false);
+    hideInstallCards();
   }
 
   if ("serviceWorker" in navigator) {
@@ -82,14 +103,17 @@ export function initHomeScreenInstall() {
   window.addEventListener("beforeinstallprompt", (event) => {
     event.preventDefault();
     deferredPrompt = event;
-    if (!isStandalone() && !dismissed()) showInstallUi(true);
+    if (!isStandalone() && !dismissed()) {
+      showPairInstallCard();
+      showSettingsInstallCard();
+    }
     refreshCopy();
   });
 
   window.addEventListener("appinstalled", () => {
     deferredPrompt = null;
-    showInstallUi(false);
-    rememberDismissed();
+    hideInstallCards();
+    clearDismissed();
   });
 
   const runInstall = async () => {
@@ -106,16 +130,13 @@ export function initHomeScreenInstall() {
 
   const dismiss = () => {
     rememberDismissed();
-    const card = document.getElementById("install-card");
-    if (card) card.hidden = true;
+    hideInstallCards();
   };
   document.getElementById("btn-install-dismiss")?.addEventListener("click", dismiss);
 
-  if (!isStandalone() && !dismissed() && (isIos() || window.matchMedia("(max-width: 767px)").matches)) {
-    showInstallUi(true);
-  } else if (!isStandalone()) {
-    const settings = document.getElementById("settings-install-card");
-    if (settings) settings.hidden = false;
+  if (!isStandalone() && !dismissed() && isPhoneViewport()) {
+    showPairInstallCard();
+    showSettingsInstallCard();
   }
   refreshCopy();
 }
