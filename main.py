@@ -117,6 +117,8 @@ def run_self_test() -> int:
     renderer.set_emotion("idle")
     renderer.export_to_svg(str(logo_svg_path), width=360, height=340, theme_name="phantom_cyan")
     renderer.export_to_svg(str(landing_assets / "tchiko-logo.svg"), width=360, height=340, theme_name="phantom_cyan")
+    rc_icon_svg = PROJECT_ROOT / "rc" / "assets" / "tchiko-icon.svg"
+    rc_icon_svg.write_bytes(logo_svg_path.read_bytes())
     for mood in ("happy", "excited", "roar", "executing", "sleepy", "thinking"):
         r_mood = SvgGhostRenderer()
         r_mood.set_emotion(mood, duration=5.0)

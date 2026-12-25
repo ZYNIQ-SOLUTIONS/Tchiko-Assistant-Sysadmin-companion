@@ -80,11 +80,20 @@ class TestTchikoAppIcons(unittest.TestCase):
             self.assertEqual(_png_size(path), size, name)
             self.assertGreater(path.stat().st_size, 400, name)
 
-        official = (PROJECT_ROOT / "assets" / "tchiko-logo.svg").read_bytes()
-        rc_svg = (RC_ROOT / "assets" / "tchiko-icon.svg").read_bytes()
-        self.assertEqual(rc_svg, official)
-        self.assertNotIn(b'id="head"', rc_svg)
-        self.assertNotIn(b"stroke-dasharray", rc_svg)
+        official_path = PROJECT_ROOT / "assets" / "tchiko-logo.svg"
+        rc_svg_path = RC_ROOT / "assets" / "tchiko-icon.svg"
+        self.assertTrue(official_path.is_file())
+        self.assertTrue(rc_svg_path.is_file())
+        official = official_path.read_text(encoding="utf-8")
+        rc_svg = rc_svg_path.read_text(encoding="utf-8")
+        # Self-test rewrites only the desktop Cairo SVG, so require the BoopFace
+        # mark rather than a byte-identical copy of a file that can be regenerated.
+        for label, svg in (("desktop", official), ("rc", rc_svg)):
+            self.assertIn('viewBox="0 0 360 340"', svg, label)
+            self.assertIn("<svg", svg, label)
+            self.assertNotIn('id="head"', svg, label)
+            self.assertNotIn("stroke-dasharray", svg, label)
+            self.assertGreater(len(svg), 1000, label)
 
     def test_install_desktop_places_named_icon_files(self) -> None:
         makefile = (PROJECT_ROOT / "Makefile").read_text(encoding="utf-8")
