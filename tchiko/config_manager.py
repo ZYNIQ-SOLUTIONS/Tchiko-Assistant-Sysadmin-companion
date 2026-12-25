@@ -356,7 +356,10 @@ class ConfigManager:
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
                     self.data["permissions"] = supervised_permissions_template()
             elif settings_state == "missing":
-                self.save(notify=False)
+                try:
+                    self.save(notify=False)
+                except OSError as exc:
+                    _log.warning("Initial settings save failed (%s).", type(exc).__name__)
             else:
                 # An inaccessible settings file is not a missing file. Do not rewrite it.
                 _log.warning("Cannot read %s; leaving the file unchanged.", self.config_path)
@@ -369,25 +372,24 @@ class ConfigManager:
 
         return _path_state(self.config_path)
 
-    def _disk_holds_unimported_secrets(self) -> bool:
-        """Return True when settings.json still has a secret the store does not hold."""
-        if self._settings_file_state() != "present":
-            return False
+    def _preserve_unimported_disk_secrets(self, disk_payload: Dict[str, Any]) -> None:
+        """Keep a legacy plaintext secret on disk when the store does not hold it yet."""
+        if self._settings_file_state() != "present" or not isinstance(disk_payload, dict):
+            return
         try:
             loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
         except Exception:
-            return False
-        if not isinstance(loaded, dict) or not self.env_store.disk_has_plaintext_secrets(loaded):
-            return False
-        from .env_store import ENV_FIELDS, SECRET_KINDS, _clean_secret, _nested_get
+            return
+        if not isinstance(loaded, dict):
+            return
+        from .env_store import ENV_FIELDS, SECRET_KINDS, _clean_secret, _nested_get, _nested_set
 
         for field in ENV_FIELDS:
             if field.kind not in SECRET_KINDS or not field.config_path:
                 continue
             disk_value = _clean_secret(_nested_get(loaded, field.config_path))
             if disk_value and not self.env_store.get(field.name):
-                return True
-        return False
+                _nested_set(disk_payload, field.config_path, disk_value)
 
     def _sanitize_legacy_secrets(self) -> None:
         """Rewrite settings.json after legacy secrets have been copied into the store."""
@@ -400,7 +402,10 @@ class ConfigManager:
         if not isinstance(loaded, dict):
             return
         if self.env_store.disk_has_plaintext_secrets(loaded):
-            self.save(notify=False)
+            try:
+                self.save(notify=False)
+            except OSError as exc:
+                _log.warning("Could not strip legacy secrets yet (%s).", type(exc).__name__)
 
     def _sync_env_store(self) -> None:
         """Import legacy settings values, then overlay the encrypted store into memory."""
@@ -555,18 +560,19 @@ class ConfigManager:
             except Exception as exc:
                 captured = False
                 _log.warning("Environment store capture failed (%s).", type(exc).__name__)
-            if not captured and self._disk_holds_unimported_secrets():
-                _log.warning("Skipped settings write so a failed capture cannot drop or expose secrets.")
-                return
-            # Never write tokens or API keys to settings.json, even when capture fails.
+            # Never write a newly entered token or API key to settings.json.
             self.env_store.strip_secrets(disk_payload)
+            if not captured:
+                # A legacy secret that never reached the store is still the only copy.
+                self._preserve_unimported_disk_secrets(disk_payload)
             tmp_path.write_text(
                 json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.config_path)
-            self.env_store.overlay_config(self.data)
-            self._secrets_readable = self.env_store.can_read()
+            if captured:
+                self.env_store.overlay_config(self.data)
+                self._secrets_readable = self.env_store.can_read()
             self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
@@ -576,6 +582,8 @@ class ConfigManager:
                 callback(data_ref)
             except Exception:
                 pass
+        if not captured:
+            raise OSError("Environment secrets could not be stored.")
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Register a listener invoked whenever settings are updated."""
