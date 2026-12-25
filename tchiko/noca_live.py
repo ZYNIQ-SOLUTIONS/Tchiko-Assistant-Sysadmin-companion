@@ -88,6 +88,16 @@ def noca_sandbox() -> str:
     return (os.getenv("TCHIKO_NOCA_SANDBOX") or "").strip()
 
 
+def _docker_host() -> str:
+    """Return Docker host from the environment store or ``DOCKER_HOST``."""
+    try:
+        from .env_store import docker_host
+
+        return docker_host()
+    except Exception:
+        return (os.getenv("DOCKER_HOST") or "").strip()
+
+
 def _task_timeout_seconds() -> float:
     raw = (os.getenv("TCHIKO_NOCA_TASK_TIMEOUT") or "120").strip()
     try:
@@ -110,6 +120,10 @@ def _run_noca(
     if not binary:
         raise FileNotFoundError("noca CLI is not installed")
     command = [binary, *args]
+    child_env = os.environ.copy()
+    docker_endpoint = _docker_host()
+    if docker_endpoint:
+        child_env["DOCKER_HOST"] = docker_endpoint
     if should_continue is None:
         return subprocess.run(
             command,
@@ -117,6 +131,7 @@ def _run_noca(
             text=True,
             timeout=timeout,
             check=False,
+            env=child_env,
         )
 
     proc = subprocess.Popen(
@@ -125,6 +140,7 @@ def _run_noca(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        env=child_env,
     )
 
     def _kill_group() -> None:
@@ -177,7 +193,7 @@ def probe_noca_runtime() -> Dict[str, Any]:
 
     if shutil.which("docker") is None:
         missing.append("docker CLI and a reachable Linux Docker engine")
-    elif not os.path.exists("/var/run/docker.sock") and not (os.getenv("DOCKER_HOST") or "").startswith(
+    elif not os.path.exists("/var/run/docker.sock") and not _docker_host().startswith(
         "unix://"
     ):
         missing.append("Docker Unix socket (NOCA gateway requires an absolute unix:// endpoint)")

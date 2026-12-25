@@ -38,6 +38,17 @@ def default_voice_sample_path(config_data: Optional[Dict[str, Any]] = None) -> s
     return str(PROJECT_ROOT / "config" / "voice_sample.wav")
 
 
+def _normalize_tts_url(raw: str) -> str:
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if text.endswith("/v1"):
+        text = text[:-3].rstrip("/")
+    if not (text.startswith("http://") or text.startswith("https://")):
+        text = "http://" + text
+    return text
+
+
 def configured_vllm_tts_url(voice: Optional[Dict[str, Any]] = None) -> str:
     """Return the configured TTS URL. An explicit empty base URL does not revive the legacy key."""
     cfg = voice or {}
@@ -65,9 +76,21 @@ def tts_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
             raw = "http://" + raw
         if raw not in urls:
             urls.append(raw)
-    env = os.environ.get("TCHIKO_TTS_URL", "").strip().rstrip("/")
-    if env and env not in urls:
-        urls.append(env)
+    stored = ""
+    stored_vllm_tts = ""
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("tts_base_url")
+        stored_vllm_tts = stored_or_env("vllm_tts_base_url")
+    except Exception:
+        stored = ""
+        stored_vllm_tts = ""
+    env = os.environ.get("TCHIKO_TTS_URL", "").strip()
+    for candidate in (stored, stored_vllm_tts, env):
+        normalized = _normalize_tts_url(candidate)
+        if normalized and normalized not in urls:
+            urls.append(normalized)
     for default in ("http://127.0.0.1:8003", "http://127.0.0.1:50000"):
         if default not in urls:
             urls.append(default)

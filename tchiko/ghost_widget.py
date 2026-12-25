@@ -97,11 +97,13 @@ class FloatingGhostWidget(Gtk.Window):
         on_toggle_voice: Optional[Callable[[], None]] = None,
         on_stop_desktop: Optional[Callable[[], None]] = None,
         on_toggle_live_vision: Optional[Callable[[], None]] = None,
+        on_open_environment: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.config = config
         self.on_toggle_chat = on_toggle_chat
         self.on_open_settings = on_open_settings
+        self.on_open_environment = on_open_environment
         self.on_quick_command = on_quick_command
         self.on_inline_prompt = on_inline_prompt
         self.on_quit = on_quit
@@ -1161,6 +1163,8 @@ class FloatingGhostWidget(Gtk.Window):
         perm_item.connect("toggled", lambda item: self.config.set_all_permissions(item.get_active()))
         menu.append(perm_item)
         _item(menu, "Settings…", self.on_open_settings)
+        if self.on_open_environment is not None:
+            _item(menu, "Environment…", self.on_open_environment)
         if self.on_open_remote is not None:
             _item(menu, "Remote Control (Tchiko RC)…", self.on_open_remote)
 

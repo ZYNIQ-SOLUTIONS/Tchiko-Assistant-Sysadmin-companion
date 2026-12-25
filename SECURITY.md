@@ -22,7 +22,9 @@
    Substrings/patterns listed in `permissions.command_denylist` are blocked prior to subprocess execution, even when autonomous mode is enabled.
 4. **Atomic `.bak` Backups**:
    File mutations via `patch_file_content()` and `write_file_content()` create `<filename>.bak` backups before writing changes.
-5. **Prompt & `<think>` Sanitization**:
+5. **Encrypted environment secrets**:
+   Tokens and API keys saved from the Environment window are stored with AES-256-GCM in `config/environment.sqlite`. On startup, any plaintext secrets left in `config/settings.json` are stripped from the settings file. A value that differs from the encrypted store is not written back into the store. The window reports that a secret is set and does not print it. `environment.key` is owner-readable only.
+6. **Prompt & `<think>` Sanitization**:
    `TchikoAgentEngine._strip_think_blocks()` strips internal `<think>...</think>` reasoning blocks before tool extraction so model reasoning examples never execute as host commands.
 
 ---

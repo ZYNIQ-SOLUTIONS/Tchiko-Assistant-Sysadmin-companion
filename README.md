@@ -35,7 +35,7 @@ Full Ubuntu packages, CLI flags, and the headless container image are in [sectio
 
 ## Model backends
 
-Desktop chat can use the Google Antigravity SDK / `agy` CLI, Gemini 2.5 Flash REST (`GEMINI_API_KEY`), or a local Ollama server. Live Mode needs an NVIDIA GPU and vLLM for the default speech, TTS, and vision servers. The headless container image supports Gemini REST and Ollama. Details: [Live Mode](#4-live-mode--voice-screen-vision--desktop-control) and [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
+Desktop chat can use the Google Antigravity SDK / `agy` CLI, Gemini 2.5 Flash REST (`GEMINI_API_KEY` or the Environment window), or a local Ollama server. Live Mode needs an NVIDIA GPU and vLLM for the default speech, TTS, and vision servers. The headless container image supports Gemini REST and Ollama. Details: [Live Mode](#4-live-mode--voice-screen-vision--desktop-control) and [`docs/LIVE_MODE.md`](docs/LIVE_MODE.md).
 
 ## Safety-by-Default
 
@@ -232,6 +232,7 @@ Tchiko-Assistant-Sysadmin-companion/
 ├── requirements.txt               # Desktop / Live Mode Python packages installed by the launcher
 ├── antigravity.yaml               # Antigravity agent policy synced by ConfigManager
 ├── config/settings.json           # Runtime settings and RBAC defaults
+├── config/environment.sqlite      # Encrypted tokens, URLs, and API keys (created at runtime)
 ├── tchiko/                        # Application package, including Live Mode and Tchiko RC
 │   ├── agent_engine.py
 │   ├── live_mode.py
@@ -385,7 +386,7 @@ Or use the bundled [`compose.yaml`](compose.yaml): `docker compose up -d && dock
 | `TCHIKO_RC_PORT` | `8765` | Listen port inside the container. |
 | `TCHIKO_RC_TLS` | `1` | `0` serves plain HTTP/WS. Use it only behind a TLS-terminating reverse proxy that forwards the original `Host` header plus `Upgrade`/`Connection`. |
 | `TCHIKO_PERMISSIONS` | `supervised` | Applied only when the config volume has no readable `settings.json` (first start, or an unreadable file, which is backed up first). `supervised` means agent shell commands that are not read-only diagnostics need approval in Tchiko RC. `autonomous` lets them run without review. |
-| `GEMINI_API_KEY` | none | Gemini REST LLM backend. |
+| `GEMINI_API_KEY` | none | Gemini REST LLM backend. The desktop Environment window can store this key encrypted. |
 | `OLLAMA_HOST` | `127.0.0.1:11434/11435` | Ollama server, e.g. `http://host.docker.internal:11434`. |
 
 | Volume | Contents |

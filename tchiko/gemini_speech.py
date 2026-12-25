@@ -1,9 +1,9 @@
 """Optional Gemini speech helpers for the Live Mode experiment.
 
 These helpers stay off unless Settings ``voice.speech_path`` is ``gemini`` or
-``TCHIKO_LIVE_GEMINI_SPEECH`` is truthy. They read ``GEMINI_API_KEY`` from the
-environment only. If the key is missing they return without making an HTTP
-request.
+``TCHIKO_LIVE_GEMINI_SPEECH`` is truthy. They read the Gemini API key from the
+encrypted environment store, then ``GEMINI_API_KEY``. If the key is missing
+they return without making an HTTP request.
 
 Documented endpoints used when a key is present (Interactions API, v1beta):
 
@@ -29,6 +29,15 @@ _log = logging.getLogger("tchiko.gemini_speech")
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _GEMINI_HOST = "https://generativelanguage.googleapis.com"
+
+
+def _gemini_host() -> str:
+    try:
+        from .env_store import gemini_base_url
+
+        return gemini_base_url()
+    except Exception:
+        return _GEMINI_HOST
 _STT_MODEL = "gemini-transcribe-1"
 _TTS_MODEL = "gemini-3.8-flash-lite-tts"
 _TTS_VOICE = "Kore"
@@ -60,8 +69,13 @@ def gemini_speech_enabled() -> bool:
 
 
 def gemini_api_key() -> str:
-    """Return ``GEMINI_API_KEY`` from the environment, or an empty string."""
-    key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    """Return the Gemini API key from the encrypted store or the environment."""
+    try:
+        from .env_store import gemini_api_key as stored_gemini_api_key
+
+        key = stored_gemini_api_key()
+    except Exception:
+        key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not key or key == "your_gemini_api_key_here":
         return ""
     return key
@@ -93,7 +107,7 @@ def gemini_speech_status() -> Dict[str, Any]:
 def _post_json(url: str, payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
     key = gemini_api_key()
     if not key:
-        _log.info("Gemini speech skipped: GEMINI_API_KEY is not set")
+        _log.info("Gemini speech skipped: Gemini API key is not set")
         return None
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -188,7 +202,7 @@ def transcribe_wav(wav_bytes: bytes, timeout: float = 30.0) -> Optional[str]:
     if not gemini_speech_enabled() or not wav_bytes:
         return None
     if not gemini_api_key():
-        _log.info("Gemini STT skipped: GEMINI_API_KEY is not set")
+        _log.info("Gemini STT skipped: Gemini API key is not set")
         return None
     payload = {
         "model": os.getenv("TCHIKO_GEMINI_STT_MODEL", _STT_MODEL).strip() or _STT_MODEL,
@@ -207,7 +221,7 @@ def transcribe_wav(wav_bytes: bytes, timeout: float = 30.0) -> Optional[str]:
             }
         },
     }
-    data = _post_json(f"{_GEMINI_HOST}/v1beta/interactions", payload, timeout)
+    data = _post_json(f"{_gemini_host()}/v1beta/interactions", payload, timeout)
     if not data:
         return None
     text = _interaction_text(data)
@@ -224,7 +238,7 @@ def synthesize_wav(text: str, timeout: float = 30.0) -> Optional[bytes]:
     if not gemini_speech_enabled() or not clean:
         return None
     if not gemini_api_key():
-        _log.info("Gemini TTS skipped: GEMINI_API_KEY is not set")
+        _log.info("Gemini TTS skipped: Gemini API key is not set")
         return None
     model = os.getenv("TCHIKO_GEMINI_TTS_MODEL", _TTS_MODEL).strip() or _TTS_MODEL
     voice = os.getenv("TCHIKO_GEMINI_TTS_VOICE", _TTS_VOICE).strip() or _TTS_VOICE
@@ -242,7 +256,7 @@ def synthesize_wav(text: str, timeout: float = 30.0) -> Optional[bytes]:
             "speech_config": [{"voice": voice}],
         },
     }
-    data = _post_json(f"{_GEMINI_HOST}/v1beta/interactions", payload, timeout)
+    data = _post_json(f"{_gemini_host()}/v1beta/interactions", payload, timeout)
     if not data:
         return None
     return _interaction_audio(data)

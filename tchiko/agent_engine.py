@@ -2390,7 +2390,13 @@ class TchikoAgentEngine:
 
         agent_cfg = self.config.data.get("agent", {})
         learning_cfg = self.config.data.get("learning", {})
-        gemini_key = (os.getenv("GEMINI_API_KEY") or agent_cfg.get("gemini_api_key", "")).strip()
+        from .env_store import gemini_api_key as stored_gemini_api_key
+
+        gemini_key = (
+            stored_gemini_api_key()
+            or os.getenv("GEMINI_API_KEY")
+            or agent_cfg.get("gemini_api_key", "")
+        ).strip()
         has_gemini = bool(gemini_key) and gemini_key != "your_gemini_api_key_here"
         backend_pref = local_backend_preference(self.config.data)
         api_key = vllm_api_key(self.config.data)
@@ -2801,7 +2807,9 @@ class TchikoAgentEngine:
         use_native_tools: bool = True,
     ) -> Optional[str]:
         """Call Gemini REST `streamGenerateContent` with native function calling support."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key={api_key}"
+        from .env_store import gemini_base_url
+
+        url = f"{gemini_base_url()}/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         payload: Dict[str, Any] = {
             "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": [
@@ -2815,7 +2823,7 @@ class TchikoAgentEngine:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST",
             )
             out_parts: List[str] = []

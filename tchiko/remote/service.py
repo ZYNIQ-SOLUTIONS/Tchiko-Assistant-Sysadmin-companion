@@ -43,6 +43,15 @@ from ..live_mode import LiveModeController
 from ..mood_names import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
 from ..tts_runtime import configured_vllm_tts_url
+
+
+def _stored_rc_public_url() -> str:
+    try:
+        from ..env_store import stored_or_env
+
+        return stored_or_env("rc_public_url")
+    except Exception:
+        return ""
 from ..voice_engine import (
     VOICE_CHOICES,
     VOICE_MODELS,
@@ -411,6 +420,7 @@ class RemoteControlService:
             self._tunnel_public_url_override or "",
             str(self._tunnel_config().get("public_url") or ""),
             os.environ.get("TCHIKO_RC_PUBLIC_URL", ""),
+            _stored_rc_public_url(),
         ):
             u = url.strip().rstrip("/")
             if u and u not in out:

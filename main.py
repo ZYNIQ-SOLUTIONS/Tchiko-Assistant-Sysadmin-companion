@@ -192,6 +192,7 @@ class TchikoApplication:
         from tchiko.live_mode import LiveModeController
         from tchiko.remote.pair_window import TchikoPairWindow
         from tchiko.remote.service import RemoteControlService
+        from tchiko.env_window import TchikoEnvironmentWindow
         from tchiko.settings_window import TchikoSettingsWindow
         from tchiko.virtual_cursor import VirtualRedCursor
         from tchiko.voice_engine import TchikoVoiceEngine
@@ -241,10 +242,12 @@ class TchikoApplication:
         self.voice_engine.on_voice_state = self.live_mode.on_voice_state_update
         self.remote_service.attach_live_mode(self.live_mode, self.voice_engine)
 
+        self.env_win = TchikoEnvironmentWindow(self.config)
         self.settings_win = TchikoSettingsWindow(
             self.config,
             on_test_voice=self.test_voice,
             on_open_remote=self.show_remote,
+            on_open_environment=self.show_environment,
         )
         self.assistant_win = TchikoAssistantWindow(
             config=self.config,
@@ -284,6 +287,7 @@ class TchikoApplication:
             on_open_remote=self.show_remote,
             on_toggle_voice=self.toggle_live_mode,
             on_stop_desktop=self.engine.stop_desktop_control,
+            on_open_environment=self.show_environment,
         )
         self.engine.desktop_agent.screen_stream.on_state_change = self._on_live_vision_state
         self.engine.set_desktop_callbacks(
@@ -368,6 +372,13 @@ class TchikoApplication:
             self.assistant_win._sync_live_monitor_visibility()
             self._center_window(self.assistant_win)
             self.assistant_win.present()
+
+    def show_environment(self) -> None:
+        self.env_win.refresh()
+        self._center_window(self.env_win)
+        self.env_win.show_all()
+        self._center_window(self.env_win)
+        self.env_win.present()
 
     def show_settings(self) -> None:
         self._center_window(self.settings_win)
@@ -476,6 +487,7 @@ class TchikoApplication:
             menu.append(mode_item)
 
             _add("Settings…", self.show_settings)
+            _add("Environment…", self.show_environment)
             _add("Remote Control (Tchiko RC)…", self.show_remote)
             menu.append(self.Gtk.SeparatorMenuItem())
             _add("Quit Tchiko", self.quit)
@@ -1142,6 +1154,10 @@ def run_remote_headless(
     from tchiko.remote.service import PAIR_TTL_SEC, PairingSession, RemoteControlService
 
     cfg = ConfigManager()
+    if not public_url:
+        from tchiko.env_store import stored_or_env
+
+        public_url = stored_or_env("rc_public_url") or None
     toolkit = LinuxSystemToolkit(cfg)
     engine = TchikoAgentEngine(cfg, toolkit)
 

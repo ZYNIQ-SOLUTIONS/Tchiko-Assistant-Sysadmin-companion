@@ -31,6 +31,17 @@ from .live_models import (
 _log = logging.getLogger("tchiko.streaming_stt")
 
 
+def _normalize_stt_url(raw: str) -> str:
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if text.endswith("/v1"):
+        text = text[:-3].rstrip("/")
+    if not (text.startswith("http://") or text.startswith("https://")):
+        text = "http://" + text
+    return text
+
+
 def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     """STT endpoints: dedicated live STT URL, then the shared vLLM list."""
     urls: List[str] = []
@@ -42,12 +53,28 @@ def stt_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
             if not (raw.startswith("http://") or raw.startswith("https://")):
                 raw = "http://" + raw
             urls.append(raw)
-    env = os.environ.get("TCHIKO_STT_URL", "").strip().rstrip("/")
-    if env and env not in urls:
-        urls.append(env)
+    stored = ""
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("stt_base_url")
+    except Exception:
+        stored = ""
+    env = os.environ.get("TCHIKO_STT_URL", "").strip()
+    for candidate in (stored, env):
+        normalized = _normalize_stt_url(candidate)
+        if normalized and normalized not in urls:
+            urls.append(normalized)
     speaches = ""
     if isinstance(config_data, dict):
         speaches = str((config_data.get("voice") or {}).get("speaches_url") or "").strip().rstrip("/")
+    if not speaches:
+        try:
+            from .env_store import stored_or_env
+
+            speaches = stored_or_env("speaches_url").rstrip("/")
+        except Exception:
+            speaches = ""
     if not speaches:
         speaches = os.environ.get("TCHIKO_SPEACHES_URL", "").strip().rstrip("/")
     if speaches:

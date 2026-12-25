@@ -79,11 +79,13 @@ class TchikoSettingsWindow(Gtk.Window):
         config: ConfigManager,
         on_test_voice: Optional[Any] = None,
         on_open_remote: Optional[Any] = None,
+        on_open_environment: Optional[Any] = None,
     ) -> None:
         super().__init__(title="Tchiko Settings")
         self.config = config
         self.on_test_voice = on_test_voice
         self.on_open_remote = on_open_remote
+        self.on_open_environment = on_open_environment
         self._updating_ui = False
         self._installing_cf = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
@@ -118,6 +120,7 @@ class TchikoSettingsWindow(Gtk.Window):
             GLib.source_remove(self._save_timer_id)
             self._save_timer_id = 0
         self.config.save(notify=True)
+        self._note_url_save_result()
 
     def _flush_config_save(self) -> bool:
         self._save_timer_id = 0
@@ -130,6 +133,11 @@ class TchikoSettingsWindow(Gtk.Window):
         hbar.set_show_close_button(True)
         hbar.set_title("Settings")
         hbar.get_style_context().add_class("tchiko-titlebar")
+        if self.on_open_environment is not None:
+            env_btn = Gtk.Button(label="Environment")
+            env_btn.get_style_context().add_class("tchiko-btn")
+            env_btn.connect("clicked", lambda *_: self.on_open_environment())
+            hbar.pack_end(env_btn)
         self.set_titlebar(hbar)
 
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -641,18 +649,21 @@ class TchikoSettingsWindow(Gtk.Window):
             "web-browser-symbolic",
         )
 
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.cf_clear_btn = Gtk.Button(label="Clear Token")
         self.cf_clear_btn.get_style_context().add_class("tchiko-btn")
         self.cf_clear_btn.connect("clicked", self._on_clear_cf_tunnel)
-        btn_box.pack_start(self.cf_clear_btn, False, False, 0)
+        btn_row.pack_start(self.cf_clear_btn, False, False, 0)
 
         self.cf_save_btn = Gtk.Button(label="Save Tunnel Settings")
         self.cf_save_btn.get_style_context().add_class("tchiko-primary")
         self.cf_save_btn.connect("clicked", self._on_save_cf_tunnel)
-        btn_box.pack_start(self.cf_save_btn, False, False, 0)
+        btn_row.pack_start(self.cf_save_btn, False, False, 0)
+        btn_box.pack_start(btn_row, False, False, 0)
 
         self.cf_feedback_lbl = ui.label("", "dim", wrap=True)
+        btn_box.pack_start(self.cf_feedback_lbl, False, False, 0)
         self._row(
             cf_card,
             "Apply changes",
@@ -715,6 +726,16 @@ class TchikoSettingsWindow(Gtk.Window):
     def _on_save_cf_tunnel(self, *_args: Any) -> None:
         raw_tok = self.cf_token_entry.get_text()
         clean_tok = normalize_tunnel_token(raw_tok)
+        if not clean_tok:
+            existing = str(
+                ((self.config.data.get("remote") or {}).get("cloudflare_tunnel") or {}).get("tunnel_token") or ""
+            ).strip()
+            if not existing:
+                try:
+                    existing = self.config.env_store.get("cloudflare_tunnel_token")
+                except Exception:
+                    existing = ""
+            clean_tok = existing
         pub_url = self.cf_public_url_entry.get_text().strip().rstrip("/")
         if pub_url and not (pub_url.startswith("https://") or pub_url.startswith("http://")):
             pub_url = "https://" + pub_url
@@ -730,7 +751,17 @@ class TchikoSettingsWindow(Gtk.Window):
             cf["enabled"] = False
             cf["mode"] = "quick"
         self.config.save(notify=True)
+        self._note_url_save_result()
 
+        if clean_tok and not self.config.secret_is_stored("cloudflare_tunnel_token", clean_tok):
+            self.cf_save_btn.set_label("Not saved")
+            self.cf_feedback_lbl.set_text(
+                "The tunnel token was not stored. It will be gone after restart."
+            )
+            GLib.timeout_add(2400, lambda: (self.cf_save_btn.set_label("Save Tunnel Settings"), False)[1])
+            return
+
+        self.cf_feedback_lbl.set_text("")
         self.cf_save_btn.set_label("Saved!")
         GLib.timeout_add(1600, lambda: (self.cf_save_btn.set_label("Save Tunnel Settings"), False)[1])
 
@@ -742,6 +773,23 @@ class TchikoSettingsWindow(Gtk.Window):
         cf["enabled"] = False
         cf["mode"] = "quick"
         self.config.save(notify=True)
+        stored = self.config.stored_text("cloudflare_tunnel_token")
+        if stored is None or stored:
+            self.cf_feedback_lbl.set_text(
+                "The tunnel token was not cleared from the encrypted store."
+            )
+        else:
+            self.cf_feedback_lbl.set_text("")
+
+    def _note_url_save_result(self) -> None:
+        if self.config.urls_stored() or self.config.service_urls_survive_restart():
+            self.status_lbl.set_markup(
+                f"<span size='small' foreground='{ui.TEXT_MUTED}'>Changes save automatically</span>"
+            )
+            return
+        self.status_lbl.set_markup(
+            "<span size='small'>A service URL was not stored and will not be kept after restart.</span>"
+        )
 
     def _on_copy_tunnel_origin(self, btn: Gtk.Button) -> None:
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("http://localhost:8766", -1)
@@ -877,9 +925,17 @@ class TchikoSettingsWindow(Gtk.Window):
 
             cf_cfg = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
             saved_tok = str(cf_cfg.get("tunnel_token") or "").strip()
+            if not saved_tok:
+                try:
+                    saved_tok = self.config.env_store.get("cloudflare_tunnel_token")
+                except Exception:
+                    saved_tok = ""
             saved_pub = str(cf_cfg.get("public_url") or "").strip()
-            if self.cf_token_entry.get_text() != saved_tok:
-                self.cf_token_entry.set_text(saved_tok)
+            # Never copy a stored token back into the entry.
+            if not self.cf_token_entry.get_text():
+                self.cf_token_entry.set_placeholder_text(
+                    "Token is set" if saved_tok else "Paste tunnel token (eyJ…) or cloudflared command"
+                )
             if self.cf_public_url_entry.get_text() != saved_pub:
                 self.cf_public_url_entry.set_text(saved_pub)
             cf_ctx = self.cf_hero.get_style_context()

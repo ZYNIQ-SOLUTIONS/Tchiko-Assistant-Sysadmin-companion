@@ -49,7 +49,15 @@ def ollama_base_urls() -> List[str]:
     `http://<host>:11434`, `:PORT` means loopback, and a bare IPv6 address is bracketed.
     """
     defaults = ["http://127.0.0.1:11434", "http://127.0.0.1:11435"]
-    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    raw = ""
+    try:
+        from .env_store import stored_or_env
+
+        raw = stored_or_env("ollama_host")
+    except Exception:
+        raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        raw = os.environ.get("OLLAMA_HOST", "").strip()
     if not raw:
         return defaults
     scheme, sep, rest = raw.partition("://")
@@ -109,6 +117,15 @@ def vllm_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
         if cfg_url:
             candidates.append(cfg_url)
 
+    try:
+        from .env_store import stored_or_env
+
+        stored_url = _norm(stored_or_env("vllm_base_url"))
+        if stored_url and stored_url not in candidates:
+            candidates.append(stored_url)
+    except Exception as exc:
+        _log.warning("Could not read stored vLLM URL (%s); using environment fallback.", type(exc).__name__)
+
     for env_key in ("VLLM_BASE_URL", "OPENAI_BASE_URL"):
         env_url = _norm(os.environ.get(env_key, ""))
         if env_url and env_url not in candidates:
@@ -126,6 +143,14 @@ def vllm_api_key(config_data: Optional[Dict[str, Any]] = None) -> str:
         k = str(config_data.get("agent", {}).get("vllm_api_key", "") or "").strip()
         if k:
             return k
+    try:
+        from .env_store import stored_or_env
+
+        stored = stored_or_env("vllm_api_key")
+        if stored:
+            return stored
+    except Exception as exc:
+        _log.warning("Could not read stored vLLM API key (%s); using environment fallback.", type(exc).__name__)
     return os.environ.get("VLLM_API_KEY", "").strip()
 
 
@@ -289,20 +314,41 @@ class ConfigManager:
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._last_save_mtime: float = 0.0
+        self._secrets_readable = False
+        self._secrets_captured = True
+        self._urls_stored = True
+        self._loaded_urls: Dict[str, str] = {}
+        from .env_store import bind_store_dir, get_store
+
+        bind_store_dir(self.config_path.parent)
+        self.env_store = get_store(self.config_path.parent)
         self.load()
+        self._sanitize_legacy_secrets()
         self._note_config_mtime()
 
     def load(self) -> Dict[str, Any]:
         """Load configuration from disk, merging missing keys with defaults and migrating versions."""
         with self._lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            if self.config_path.exists():
+            try:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                _log.warning(
+                    "Configuration directory is unavailable (%s).",
+                    type(exc).__name__,
+                )
+            try:
+                self.env_store.ensure_ready()
+            except Exception as exc:
+                _log.warning("Environment store is unavailable (%s).", type(exc).__name__)
+            settings_state = self._settings_file_state()
+            if settings_state == "present":
                 try:
                     loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
                     if not isinstance(loaded, dict):
                         raise ValueError("settings.json root must be a JSON object")
                     self._deep_merge(self.data, loaded)
                     self.migrate_config()
+                    self._sync_env_store()
                 except Exception as exc:
                     # Never silently fall back to permissive defaults on a corrupted/truncated config!
                     _log.warning(
@@ -312,9 +358,83 @@ class ConfigManager:
                     )
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
                     self.data["permissions"] = supervised_permissions_template()
+            elif settings_state == "missing":
+                self._remember_loaded_urls()
+                try:
+                    self.save(notify=False)
+                except OSError as exc:
+                    _log.warning("Initial settings save failed (%s).", type(exc).__name__)
             else:
-                self.save(notify=False)
+                # An inaccessible settings file is not a missing file. Do not rewrite it.
+                _log.warning("Cannot read %s; leaving the file unchanged.", self.config_path)
+            self._sync_env_store()
+            self._remember_loaded_urls()
             return self.data
+
+    def _remember_loaded_urls(self) -> None:
+        """Record URL values present after load so a later recovery save can spot edits."""
+        from .env_store import ENV_FIELDS, KIND_URL, _nested_get
+
+        loaded: Dict[str, str] = {}
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            current = _nested_get(self.data, field.config_path)
+            if field.name == "vllm_tts_base_url" and not current:
+                voice = self.data.get("voice") if isinstance(self.data.get("voice"), dict) else {}
+                current = str((voice or {}).get("vllm_tts_url") or "").strip()
+            loaded[field.name] = current
+        self._loaded_urls = loaded
+
+    def _settings_file_state(self) -> str:
+        """Return present, missing, or unreadable. Permission errors are not absence."""
+        from .env_store import _path_state
+
+        return _path_state(self.config_path)
+
+    def _preserve_unimported_disk_secrets(self, disk_payload: Dict[str, Any]) -> None:
+        """Keep a legacy plaintext secret on disk when the store does not hold it yet."""
+        if self._settings_file_state() != "present" or not isinstance(disk_payload, dict):
+            return
+        try:
+            loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(loaded, dict):
+            return
+        from .env_store import ENV_FIELDS, SECRET_KINDS, _clean_secret, _nested_get, _nested_set
+
+        for field in ENV_FIELDS:
+            if field.kind not in SECRET_KINDS or not field.config_path:
+                continue
+            disk_value = _clean_secret(_nested_get(loaded, field.config_path))
+            if disk_value and not self.env_store.get(field.name):
+                _nested_set(disk_payload, field.config_path, disk_value)
+
+    def _sanitize_legacy_secrets(self) -> None:
+        """Rewrite settings.json after legacy secrets have been copied into the store."""
+        if self._settings_file_state() != "present":
+            return
+        try:
+            loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(loaded, dict):
+            return
+        if self.env_store.disk_has_plaintext_secrets(loaded):
+            try:
+                self.save(notify=False)
+            except OSError as exc:
+                _log.warning("Could not strip legacy secrets yet (%s).", type(exc).__name__)
+
+    def _sync_env_store(self) -> None:
+        """Import legacy settings values, then overlay the encrypted store into memory."""
+        try:
+            self.env_store.import_legacy(self.data)
+            self.env_store.overlay_config(self.data)
+        except Exception as exc:
+            _log.warning("Environment store sync failed (%s).", type(exc).__name__)
+        self._secrets_readable = self.env_store.can_read()
 
     def _note_config_mtime(self) -> None:
         try:
@@ -331,7 +451,7 @@ class ConfigManager:
                 return False
             if mtime <= self._last_save_mtime + 1e-3:
                 return False
-            if not self.config_path.exists():
+            if self._settings_file_state() != "present":
                 return False
             try:
                 loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -340,6 +460,8 @@ class ConfigManager:
             if not isinstance(loaded, dict):
                 return False
             self._deep_merge(self.data, loaded)
+            self._sync_env_store()
+            self._remember_loaded_urls()
             self._note_config_mtime()
             return True
 
@@ -439,15 +561,48 @@ class ConfigManager:
         """Persist configuration to `config/settings.json` and `antigravity.yaml`."""
         with self._lock:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._secrets_readable:
+                # A failed startup read left secrets empty in memory. Fill only
+                # unread fields so a pending edit, including a cleared URL, stays.
+                try:
+                    self.env_store.import_legacy(self.data)
+                    self.env_store.fill_empty_config(self.data, self._loaded_urls)
+                except Exception as exc:
+                    _log.warning("Environment store recovery failed (%s).", type(exc).__name__)
+                self._secrets_readable = self.env_store.can_read()
             # Atomic replace with PID + thread ID so concurrent saves never collide on the same tmp file.
             tmp_path = self.config_path.with_name(
                 f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
+            disk_payload = copy.deepcopy(self.data)
+            captured = True
+            urls_stored = True
+            try:
+                self.env_store.capture_config(disk_payload)
+            except Exception as exc:
+                captured = False
+                _log.warning("Environment store capture failed (%s).", type(exc).__name__)
+                try:
+                    # Secrets stay out of this retry. A URL edit still needs the store,
+                    # or the next load would overlay the previous stored URL.
+                    self.env_store.capture_config(disk_payload, include_secrets=False)
+                except Exception as url_exc:
+                    urls_stored = False
+                    _log.warning("Environment URL capture failed (%s).", type(url_exc).__name__)
+                    self._keep_stored_urls_on_disk(disk_payload)
+            # Never write a newly entered token or API key to settings.json.
+            self.env_store.strip_secrets(disk_payload)
+            if not captured:
+                # A legacy secret that never reached the store is still the only copy.
+                self._preserve_unimported_disk_secrets(disk_payload)
             tmp_path.write_text(
-                json.dumps(self.data, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.config_path)
+            if captured:
+                self.env_store.overlay_config(self.data)
+                self._secrets_readable = self.env_store.can_read()
             self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
@@ -457,6 +612,140 @@ class ConfigManager:
                 callback(data_ref)
             except Exception:
                 pass
+        self._secrets_captured = captured
+        self._urls_stored = urls_stored
+        if not captured:
+            # Unrelated settings are already on disk. Raising here would skip
+            # caller follow-up such as a tunnel start or a Live Mode change.
+            _log.warning("Environment secrets could not be stored.")
+
+    def secrets_captured(self) -> bool:
+        """Return True when the last save wrote environment values to the store."""
+        return self._secrets_captured
+
+    def urls_stored(self) -> bool:
+        """Return True when the last save wrote service URLs to the store."""
+        return self._urls_stored
+
+    def service_urls_survive_restart(self) -> bool:
+        """Return True when each in-memory service URL is what the next load would restore."""
+        from .env_store import (
+            ENV_FIELDS,
+            KIND_URL,
+            _nested_has,
+            _shipped_default_urls,
+        )
+
+        disk: Dict[str, Any] = {}
+        if self._settings_file_state() == "present":
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+            if isinstance(loaded, dict):
+                disk = loaded
+        defaults = _shipped_default_urls()
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            intended = self._catalog_url(self.data, field)
+            stored = self.stored_text(field.name)
+            if stored is None:
+                # An unreadable store is not an empty store. The next load can
+                # overlay a stored URL that differs from settings.json.
+                return False
+            if stored:
+                kept = stored
+            elif disk and (
+                _nested_has(disk, field.config_path)
+                or (
+                    field.name == "vllm_tts_base_url"
+                    and isinstance(disk.get("voice"), dict)
+                    and "vllm_tts_url" in disk["voice"]
+                )
+            ):
+                kept = self._catalog_url(disk, field)
+            else:
+                kept = defaults.get(field.name, "")
+            if intended != kept:
+                return False
+        return True
+
+    def stored_text(self, name: str) -> Optional[str]:
+        """Return a stored value, or None when the encrypted store cannot be read."""
+        try:
+            return self.env_store.read_text(name)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _catalog_url(data: Dict[str, Any], field: Any) -> str:
+        """Return a catalog URL, including the legacy vLLM TTS alias."""
+        from .env_store import _nested_get, _nested_has
+
+        if not isinstance(data, dict) or not field.config_path:
+            return ""
+        value = _nested_get(data, field.config_path)
+        if field.name != "vllm_tts_base_url":
+            return value
+
+        # Readers use the legacy alias only when the base key is empty or absent.
+        # A present shipped default is an explicit URL, not a missing one.
+        if value or _nested_has(data, field.config_path):
+            return value
+        voice = data.get("voice") if isinstance(data.get("voice"), dict) else {}
+        return str((voice or {}).get("vllm_tts_url") or "").strip()
+
+    @staticmethod
+    def _write_catalog_url(data: Dict[str, Any], field: Any, value: str) -> None:
+        """Write a catalog URL and keep the legacy vLLM TTS alias in step."""
+        from .env_store import _nested_set
+
+        _nested_set(data, field.config_path, value)
+        if field.name == "vllm_tts_base_url":
+            voice = data.setdefault("voice", {})
+            if isinstance(voice, dict):
+                voice["vllm_tts_url"] = value
+
+    def _keep_stored_urls_on_disk(self, disk_payload: Dict[str, Any]) -> None:
+        """Keep settings.json URLs aligned with the store when a URL edit was not saved."""
+        from .env_store import ENV_FIELDS, KIND_URL
+
+        previous: Dict[str, Any] = {}
+        if self._settings_file_state() == "present":
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+            if isinstance(loaded, dict):
+                previous = loaded
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            stored = self.stored_text(field.name)
+            if stored:
+                self._write_catalog_url(disk_payload, field, stored)
+                continue
+            current = self._catalog_url(disk_payload, field)
+            if stored == "" and not current:
+                # The store is readable and has no row. An Environment clear already
+                # deleted that row, so the previous settings URL must stay cleared.
+                self._write_catalog_url(disk_payload, field, "")
+                continue
+            previous_value = self._catalog_url(previous, field) if previous else ""
+            self._write_catalog_url(disk_payload, field, previous_value)
+
+    def secret_is_stored(self, name: str, value: str) -> bool:
+        """Return True when the encrypted store holds this exact secret."""
+        from .env_store import _clean_secret
+
+        expected = _clean_secret(value)
+        if not expected:
+            return False
+        try:
+            return self.env_store.get(name) == expected
+        except Exception:
+            return False
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Register a listener invoked whenever settings are updated."""
