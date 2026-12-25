@@ -6,11 +6,15 @@
   <meta name="theme-color" content="#08090d" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Tchiko" />
+  <meta name="application-name" content="Tchiko" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="format-detection" content="telephone=no" />
   <meta name="color-scheme" content="dark" />
   <title>Tchiko RC — Encrypted Remote Control</title>
-  <link rel="apple-touch-icon" href="assets/tchiko-icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png" />
   <link rel="icon" type="image/svg+xml" href="assets/tchiko-icon.svg" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="stylesheet" href="css/rc.css" />
@@ -84,6 +88,18 @@
         <input id="sigil-file-input" type="file" accept="image/*" hidden />
         <p class="pair-hint">Paste the code from Tchiko Desktop, or drop a sigil image</p>
       </div>
+
+      <aside id="install-card" class="install-card" hidden>
+        <img class="install-icon" src="assets/apple-touch-icon.png" width="48" height="48" alt="Tchiko" />
+        <div class="install-copy-block">
+          <strong>Add Tchiko to your home screen</strong>
+          <p id="install-copy">Install this remote as an app with the Tchiko icon.</p>
+        </div>
+        <div class="install-actions">
+          <button id="btn-install-app" type="button" class="btn btn-primary btn-sm" hidden>Install</button>
+          <button id="btn-install-dismiss" type="button" class="btn btn-ghost btn-sm">Not now</button>
+        </div>
+      </aside>
 
       <div class="pair-security-strip">
         <span>
@@ -984,6 +1000,16 @@
                     <span class="pref-desc">Ephemeral key exchange + authenticated framing</span>
                   </span>
                   <span class="mono dim pref-val">ECDH P-256 · AES-256-GCM</span>
+                </div>
+              </div>
+              <div id="settings-install-card" class="install-card settings-install-card" hidden>
+                <img class="install-icon" src="assets/apple-touch-icon.png" width="48" height="48" alt="Tchiko" />
+                <div class="install-copy-block">
+                  <strong>Home screen app</strong>
+                  <p id="settings-install-copy">Add Tchiko to this phone’s home screen.</p>
+                </div>
+                <div class="install-actions">
+                  <button id="btn-settings-install" type="button" class="btn btn-primary btn-sm" hidden>Install</button>
                 </div>
               </div>
               <div class="remote-actions-row">

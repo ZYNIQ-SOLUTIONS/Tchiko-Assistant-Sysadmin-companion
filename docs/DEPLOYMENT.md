@@ -38,6 +38,13 @@ python3 main.py --remote --rc-public-url https://ops.example.com:8765
 TCHIKO_RC_PUBLIC_URL=https://my-host:8765 GEMINI_API_KEY=... docker compose up -d
 ```
 
+### Add Tchiko RC to a phone home screen
+Open the paired Tchiko RC URL in the phone browser over HTTPS, then:
+- **Android Chrome**: use the install card, or the browser menu **Install app** / **Add to Home screen**.
+- **iPhone or iPad Safari**: tap Share, then **Add to Home Screen**.
+
+The home-screen icon is the Tchiko mark. The installed app opens in standalone mode.
+
 ## Outside-Network Access via Cloudflare Tunnel (Tchiko RC)
 Tchiko RC supports **Cloudflare Tunnel (`cloudflared`)** out of the box so you can securely control your desktop or server from anywhere outside your local Wi-Fi — with zero port forwarding, zero firewall changes, browser-trusted HTTPS/WSS at the Cloudflare edge, and Tchiko's own end-to-end ECDH P-256 + AES-256-GCM encryption on top.
 
