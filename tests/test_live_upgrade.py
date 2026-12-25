@@ -912,6 +912,49 @@ class TestLiveReviewFixes(unittest.TestCase):
             worker.join(2.0)
         self.assertFalse(worker.is_alive())
 
+    def test_older_partial_does_not_replace_newer_partial(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.begin_utterance()
+        entered = threading.Event()
+        release = threading.Event()
+        real_classify = __import__("tchiko.early_start", fromlist=["classify_early_start"]).classify_early_start
+
+        def _classify(text: str) -> object:
+            if text == "Open Chrome":
+                entered.set()
+                self.assertTrue(release.wait(2.0))
+            return real_classify(text)
+
+        with (
+            patch("tchiko.live_upgrade.classify_early_start", side_effect=_classify),
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            worker = threading.Thread(
+                target=runtime.on_partial_transcript,
+                args=("Open Chrome", runtime.utterance_gen),
+            )
+            worker.start()
+            self.assertTrue(entered.wait(2.0))
+            runtime.on_partial_transcript("scroll down", runtime.utterance_gen)
+            newer_key = runtime.early._pending_key
+            release.set()
+            worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertIn("scroll down", newer_key)
+        self.assertEqual(runtime.early._pending_key, newer_key)
+
     def test_barge_in_before_deferred_launch_does_not_fire_stale_partial(self) -> None:
         from tchiko.live_upgrade import LiveUpgradeRuntime
 

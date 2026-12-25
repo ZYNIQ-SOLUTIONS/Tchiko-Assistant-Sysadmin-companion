@@ -524,6 +524,55 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         self.assertTrue(seen)
         self.assertTrue(all(generation == 6 for _text, generation in seen))
 
+    def test_prior_session_transcript_is_dropped_after_restart(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda text, gen=0: flushed.append(text))
+        engine._active = True
+        engine._live_session = 1
+        engine._dispatch_combined_turn("open firefox", 4, session=1)
+        self.assertEqual(flushed, ["open firefox"])
+
+        engine._live_session = 2
+        engine._active = True
+        engine._dispatch_combined_turn("open firefox", 4, session=1)
+        self.assertEqual(flushed, ["open firefox"])
+
+    def test_late_stt_from_stopped_session_does_not_run_after_restart(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda text, gen=0: flushed.append(text))
+        engine._active = True
+        engine._live_session = 3
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _transcribe(_wav: bytes, on_partial=None) -> str:
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+            return "scroll down"
+
+        with patch.object(engine, "transcribe_wav", side_effect=_transcribe):
+            worker = threading.Thread(
+                target=engine._handle_captured_pcm,
+                args=(b"\x00\x00" * 1600,),
+                kwargs={"utterance_gen": 4, "session": 3},
+            )
+            worker.start()
+            self.assertTrue(entered.wait(2.0))
+            engine._active = False
+            engine._live_session = 4
+            engine._active = True
+            engine._live_session = 5
+            release.set()
+            worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(flushed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

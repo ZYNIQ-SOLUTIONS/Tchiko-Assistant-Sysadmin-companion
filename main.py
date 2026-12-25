@@ -14,7 +14,7 @@ import logging
 import os
 import signal
 import sys
-from typing import Optional
+from typing import Any, Optional
 
 # Ensure XWayland/X11 backend is preferred on Ubuntu GNOME Wayland so that
 # frameless window positioning (`move(x, y)`) and `set_keep_above(True)` work reliably.
@@ -201,6 +201,7 @@ class TchikoApplication:
         self.engine = TchikoAgentEngine(self.config, self.toolkit)
         self._live_voice_turn = 0
         self._last_voice_utterance_gen = 0
+        self._voice_transcript_lock = __import__("threading").Lock()
         self._early_owner_turn: Optional[int] = None
         self._early_owner_seq = 0
         self._early_owner_gen = 0
@@ -558,10 +559,25 @@ class TchikoApplication:
         if gen <= 0:
             return False
         last = int(getattr(self, "_last_voice_utterance_gen", 0) or 0)
-        return bool(last and gen < last)
+        return bool(last and gen <= last)
+
+    def _voice_transcript_guard(self) -> Any:
+        """Serialize transcript acceptance so an older callback cannot overwrite a newer turn."""
+        import threading
+
+        lock = getattr(self, "_voice_transcript_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._voice_transcript_lock = lock
+        return lock
 
     def _on_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
+        with self._voice_transcript_guard():
+            self._route_voice_transcript(transcript, utterance_gen)
+
+    def _route_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
+        """Accept one transcript and start its live routing. Caller holds the transcript lock."""
         import threading
         from tchiko.voice_engine import detect_instant_voice_control
 
