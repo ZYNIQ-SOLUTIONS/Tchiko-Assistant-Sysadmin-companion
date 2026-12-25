@@ -589,8 +589,16 @@ class TchikoApplication:
     ) -> None:
         """Handle a live spoken command with <1ms voice-control shortcuts and live token-to-speech streaming."""
         with self._voice_transcript_guard():
-            # Recheck under the lock. A restart can land after the engine's
-            # session check and while this callback is waiting to accept the turn.
+            # Hold the session lock across routing. Invalidation waits until an
+            # accepted turn finishes, and a turn that lost the race is dropped.
+            engine = getattr(self, "voice_engine", None)
+            session_lock = getattr(engine, "_live_session_lock", None)
+            if session_lock is not None:
+                with session_lock:
+                    if not self._voice_session_is_current(session):
+                        return
+                    self._route_voice_transcript(transcript, utterance_gen)
+                return
             if not self._voice_session_is_current(session):
                 return
             self._route_voice_transcript(transcript, utterance_gen)

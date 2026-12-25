@@ -69,29 +69,50 @@ def _invoke_transcript_callback(
     try:
         signature = inspect.signature(callback)
     except (TypeError, ValueError):
-        # Keep the legacy two-argument contract when the callback cannot be inspected.
-        callback(text, generation)
-        return
-    positional = 0
-    accepts_varargs = False
-    for param in signature.parameters.values():
-        if param.kind == inspect.Parameter.VAR_POSITIONAL:
-            accepts_varargs = True
-        elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            positional += 1
-    session_param = signature.parameters.get("session")
-    accepts_session_kw = session_param is not None and session_param.kind in (
-        inspect.Parameter.KEYWORD_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        try:
+            if not callable(callback) or callback.__call__ is callback:
+                raise ValueError("callback signature unavailable")
+            signature = inspect.signature(callback.__call__)
+        except (AttributeError, TypeError, ValueError):
+            # Keep the legacy two-argument contract when neither the callback
+            # nor its __call__ can be inspected. A third positional argument
+            # breaks two-argument callbacks, and retrying after a TypeError
+            # can invoke a callback twice.
+            callback(text, generation)
+            return
+    positional_params = [
+        param
+        for param in signature.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    accepts_varargs = any(
+        param.kind == inspect.Parameter.VAR_POSITIONAL for param in signature.parameters.values()
     )
-    if session is not None and (accepts_varargs or positional >= 3):
-        callback(text, generation, int(session))
-    elif session is not None and accepts_session_kw and (accepts_varargs or positional >= 2):
-        callback(text, generation, session=int(session))
-    elif accepts_varargs or positional >= 2:
-        callback(text, generation)
+    session_param = signature.parameters.get("session")
+    args: list[Any] = []
+    if positional_params or accepts_varargs:
+        args.append(text)
+    if len(positional_params) >= 2 or accepts_varargs:
+        args.append(generation)
+    kwargs: dict[str, Any] = {}
+    if session is not None and session_param is not None:
+        if session_param.kind == inspect.Parameter.KEYWORD_ONLY:
+            kwargs["session"] = int(session)
+        elif (
+            session_param.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and len(positional_params) >= 3
+            and positional_params[2].name == "session"
+        ):
+            args.append(int(session))
+        elif session_param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            kwargs["session"] = int(session)
+    if kwargs:
+        callback(*args, **kwargs)
+    elif args:
+        callback(*args)
     else:
-        callback(text)
+        callback()
 
 VOICE_CHOICES = (
     ("female-american-english", "Female — American English"),
@@ -400,6 +421,12 @@ class UtteranceTurnCoalescer:
                 if self._segment_sessions and int(self._segment_sessions[-1]) != incoming_session:
                     buffered_session = int(self._segment_sessions[-1])
                     if incoming_session < buffered_session:
+                        # Speech may have canceled the flush timer. Keep the newer
+                        # buffered turn moving after this stale segment is ignored.
+                        if self._segments and self._timer is None:
+                            combined = combine_utterance_segments(self._segments)
+                            incomplete = is_utterance_incomplete(combined)
+                            self._schedule_timer_locked(incomplete=incomplete)
                         return
                     self._segments.clear()
                     self._segment_gens.clear()
@@ -1042,6 +1069,9 @@ class TchikoVoiceEngine:
         self.speech_timer = None
         self._active_speech_gen = 0
         self._live_session = 0
+        # Held while a transcript callback routes, so stop/restart cannot
+        # invalidate the session between the acceptance check and the command.
+        self._live_session_lock = threading.RLock()
         self._partial_stt_lock = threading.Lock()
         self._silero = None
         self._barge_detector = None
@@ -1231,8 +1261,9 @@ class TchikoVoiceEngine:
 
         self._listen_gen += 1
         listen_gen = self._listen_gen
-        self._live_session += 1
-        self._active = True
+        with self._live_session_lock:
+            self._live_session += 1
+            self._active = True
         self._stop_event.clear()
         voice_cfg = self.config.data.setdefault("voice", {})
         if not bool(voice_cfg.get("enabled", False)):
@@ -1288,15 +1319,17 @@ class TchikoVoiceEngine:
 
     def invalidate_live_session(self) -> None:
         """Drop in-flight transcripts before Live Mode teardown can block."""
-        self._active = False
-        self._live_session += 1
-        self._turn_coalescer.clear()
+        with self._live_session_lock:
+            self._active = False
+            self._live_session += 1
+            self._turn_coalescer.clear()
 
     def stop_live(self) -> None:
         """Stop live voice listening and cancel any active playback."""
-        was_active = self._active
-        self._active = False
-        self._live_session += 1
+        with self._live_session_lock:
+            was_active = self._active
+            self._active = False
+            self._live_session += 1
         self._stop_event.set()
         self._turn_coalescer.clear()
         self._active_speech_gen = 0

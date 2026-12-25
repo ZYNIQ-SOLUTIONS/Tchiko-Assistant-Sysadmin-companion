@@ -18,6 +18,7 @@ from tchiko.voice_engine import (
     TchikoVoiceEngine,
     UtteranceTurnCoalescer,
     _PersistentPCMPlayer,
+    _invoke_transcript_callback,
     combine_utterance_segments,
     compute_pcm16_rms,
     compute_pcm16_zcr,
@@ -626,6 +627,66 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         engine._turn_coalescer.add_segment = original_add  # type: ignore[method-assign]
         engine._turn_coalescer.add_segment("scroll down", 1, 3)
         engine._turn_coalescer.flush_now()
+        self.assertEqual(flushed, ["scroll down"])
+
+    def test_transcript_callback_passes_session_only_when_named(self) -> None:
+        seen: list[tuple[object, ...]] = []
+
+        def named(text: str, generation: int, session: int = 0) -> None:
+            seen.append(("named", text, generation, session))
+
+        def legacy(text: str, generation: int, context: str = "keep") -> None:
+            seen.append(("legacy", text, generation, context))
+
+        def varargs(*args: object, session: int = 0) -> None:
+            seen.append(("varargs", args, session))
+
+        def keyword_only(text: str, *, session: int) -> None:
+            seen.append(("keyword", text, session))
+
+        def text_and_session(text: str, *, session: int) -> None:
+            seen.append(("text-session", text, session))
+
+        class _HiddenSignature:
+            @property
+            def __signature__(self):
+                raise ValueError("signature unavailable")
+
+            def __call__(self, text: str, generation: int, session: int) -> None:
+                seen.append(("hidden", text, generation, session))
+
+        _invoke_transcript_callback(named, "scroll down", 2, 4)
+        _invoke_transcript_callback(legacy, "scroll down", 2, 4)
+        _invoke_transcript_callback(varargs, "scroll down", 2, 4)
+        _invoke_transcript_callback(keyword_only, "scroll down", 2, 4)
+        _invoke_transcript_callback(text_and_session, "scroll down", 2, 4)
+        _invoke_transcript_callback(_HiddenSignature(), "scroll down", 2, 4)
+        self.assertEqual(
+            seen,
+            [
+                ("named", "scroll down", 2, 4),
+                ("legacy", "scroll down", 2, "keep"),
+                ("varargs", ("scroll down", 2), 4),
+                ("keyword", "scroll down", 4),
+                ("text-session", "scroll down", 4),
+                ("hidden", "scroll down", 2, 4),
+            ],
+        )
+
+    def test_stale_segment_reschedules_newer_buffered_turn(self) -> None:
+        flushed: list[str] = []
+        coalescer = UtteranceTurnCoalescer(
+            on_flush=flushed.append,
+            get_complete_wait=lambda: 0.05,
+            get_incomplete_wait=lambda: 0.05,
+        )
+        self.addCleanup(coalescer.clear)
+        coalescer.add_segment("scroll down", 1, 3)
+        coalescer.notify_speech_started()
+        coalescer.add_segment("old command", 4, 1)
+        deadline = time.monotonic() + 1.0
+        while not flushed and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(flushed, ["scroll down"])
 
 
