@@ -4,7 +4,7 @@
 Desktop Live Mode is separate from the headless Tchiko RC container. On a GPU host, start the local servers as described in [`LIVE_MODE.md`](LIVE_MODE.md), or let `./run_tchiko.sh` start them when vLLM, an NVIDIA GPU, and cached weights are already present.
 
 ## Desktop Auto-Start (systemd user service)
-Install the desktop entry and enable the user service:
+Install the desktop entry, Tchiko BoopFace icon, and enable the user service:
 ```bash
 make install-desktop
 mkdir -p ~/.config/systemd/user
