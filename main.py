@@ -658,6 +658,9 @@ class TchikoApplication:
             if upgrade_rt is not None:
                 try:
                     upgrade_rt.speech_timer.mark_planner()
+                    if upgrade_rt.early.covers(transcript):
+                        # Partials already started the desktop goal; skip Antigravity.
+                        return
                     upgrade_rt.early.reset()
                 except Exception:
                     _log.debug("speech-to-action planner mark failed", exc_info=True)

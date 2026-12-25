@@ -57,6 +57,10 @@ _SITE = {
 }
 
 _AGREE_NEEDED = 2
+_INCOMPLETE_CLICK_RE = re.compile(
+    r"\b(?:click|double\s+click|right\s+click)(?:\s+on)?(?:\s+the)?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _plan_key(plan: Dict[str, Any]) -> str:
@@ -80,7 +84,14 @@ def classify_early_start(partial: str) -> Optional[Dict[str, Any]]:
         try_smart_app_or_url_launch = None  # type: ignore[assignment]
         detect_execution_mode = None  # type: ignore[assignment]
     if detect_execution_mode is not None and detect_execution_mode(text) == "mouse":
-        return None
+        if _INCOMPLETE_CLICK_RE.search(text):
+            return None
+        return {
+            "kind": "desktop_goal",
+            "goal": text,
+            "narration": text,
+            "intent": text,
+        }
     if try_instant_desktop_action is not None:
         instant = try_instant_desktop_action(text)
         if instant is not None:
@@ -199,7 +210,7 @@ class EarlyStartController:
             except Exception:
                 _log.debug("early-start reticle callback failed", exc_info=True)
         try:
-            if plan.get("kind") == "instant":
+            if plan.get("kind") in ("instant", "desktop_goal"):
                 if self._action_runner is None:
                     return None
                 self._action_runner(str(plan.get("goal") or partial))

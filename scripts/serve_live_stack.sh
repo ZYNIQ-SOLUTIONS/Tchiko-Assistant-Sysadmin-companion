@@ -19,6 +19,13 @@ MODE="${1:-stt}"
 VLLM_BIN="${VLLM_BIN:-vllm}"
 HOST="${LIVE_HOST:-127.0.0.1}"
 
+# vLLM default 0.92 needs ~14.2 GiB free; desktop GPU clients leave ~13.9 GiB.
+# LIVE_GPU_MEMORY_UTILIZATION overrides the per-mode default.
+gpu_util_flag() {
+  local default="${1:?}"
+  echo --gpu-memory-utilization "${LIVE_GPU_MEMORY_UTILIZATION:-$default}"
+}
+
 need_vllm() {
   if ! command -v "$VLLM_BIN" >/dev/null 2>&1; then
     echo "vLLM is not installed. Install vLLM on a CUDA machine, then re-run." >&2
@@ -32,7 +39,8 @@ case "$MODE" in
     PORT="${STT_PORT:-8002}"
     echo "[Tchiko] Serving ibm-granite/granite-speech-5.0-470m-turboctc on :${PORT} (prefix caching on)"
     exec "$VLLM_BIN" serve "ibm-granite/granite-speech-5.0-470m-turboctc" \
-      --host "$HOST" --port "$PORT" --enable-prefix-caching --trust-remote-code
+      --host "$HOST" --port "$PORT" --enable-prefix-caching --trust-remote-code \
+      $(gpu_util_flag 0.25)
     ;;
   stt-parakeet|parakeet)
     need_vllm
@@ -62,8 +70,14 @@ case "$MODE" in
       exec cosyvoice-server --model FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --port "$PORT" --prompt-wav "$SAMPLE"
     fi
     need_vllm
-    exec "$VLLM_BIN" serve "FunAudioLLM/Fun-CosyVoice3-0.5B-2512" \
-      --host "$HOST" --port "$PORT" --trust-remote-code
+    # Hub root config.json is empty {}; the published transformers checkpoint
+    # with model_type lives in CosyVoice-BlankEN/.
+    COSY_BLANKEN="$(ls -d "${HOME}/.cache/huggingface/hub/models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512/snapshots/"*/CosyVoice-BlankEN 2>/dev/null | head -1 || true)"
+    COSY_MODEL="${COSY_BLANKEN:-FunAudioLLM/Fun-CosyVoice3-0.5B-2512}"
+    echo "[Tchiko] TTS model path: ${COSY_MODEL}"
+    exec "$VLLM_BIN" serve "$COSY_MODEL" \
+      --host "$HOST" --port "$PORT" --trust-remote-code \
+      $(gpu_util_flag 0.20)
     ;;
   tts-kokoro|kokoro)
     PORT="${TTS_PORT:-8003}"
@@ -87,7 +101,8 @@ case "$MODE" in
     PORT="${VLM_PORT:-8004}"
     echo "[Tchiko] LFM2.5-VL-3B on :${PORT}; set desktop_control.vlm_drafter=LFM2.5-VL-DSpark for speculative decoding"
     exec "$VLLM_BIN" serve "LiquidAI/LFM2.5-VL-3B" \
-      --host "$HOST" --port "$PORT" --enable-prefix-caching --trust-remote-code
+      --host "$HOST" --port "$PORT" --enable-prefix-caching --trust-remote-code \
+      $(gpu_util_flag 0.40)
     ;;
   vlm-qwen|qwen-vl)
     need_vllm
@@ -97,7 +112,8 @@ case "$MODE" in
   verify|smolvlm)
     need_vllm
     exec "$VLLM_BIN" serve "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" \
-      --host "$HOST" --port "${VERIFY_PORT:-8005}" --trust-remote-code
+      --host "$HOST" --port "${VERIFY_PORT:-8005}" --trust-remote-code \
+      $(gpu_util_flag 0.15)
     ;;
   omni|single)
     need_vllm

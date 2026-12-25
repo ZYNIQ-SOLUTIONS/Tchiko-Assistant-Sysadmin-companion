@@ -320,6 +320,13 @@ class TchikoAgentEngine:
         parts.append(OPERATING_RULES)
         if self._is_live_mode_active():
             parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
+            if bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)):
+                parts.append(
+                    "[LIVE DESKTOP POINTER]: Tchiko drives a red second cursor overlay. "
+                    "Do NOT run xdotool, ydotool, wmctrl mouse moves, or other CLI pointer tools — "
+                    "those steal the user's system cursor. Use `<desktop goal=\"...\" />` so Tchiko's "
+                    "companion cursor clicks and the user's pointer stays put."
+                )
         return "\n\n".join(parts)
 
     def set_desktop_callbacks(
@@ -726,6 +733,25 @@ class TchikoAgentEngine:
                 on_state_change,
                 on_approval_needed,
             )
+            return
+
+        # 3C. Live Mode mouse/GUI goals use Tchiko's red cursor + local vision,
+        # not a fresh Antigravity spawn (that path hijacks the system pointer).
+        if self._is_live_mode_active() and detect_execution_mode(prompt) == "mouse":
+            on_thought("Using Tchiko's red companion cursor…")
+            on_state_change("executing")
+            on_tool_call("desktop_control", f"{{'goal': {prompt!r}}}")
+            cancel_seq = self.desktop_agent._cancel_seq
+            dres = await asyncio.to_thread(
+                self.desktop_agent.run_goal,
+                prompt,
+                lambda _i, _k, n: self._on_desktop_narrate and n and self._on_desktop_narrate(n),
+                self._on_desktop_active,
+                cancel_seq=cancel_seq,
+            )
+            await self._stream_markdown(dres.output, on_token)
+            on_state_change("happy" if dres.ok else "alert")
+            on_complete(dres.output)
             return
 
         # 4. If Google Antigravity Python SDK is installed & enabled, run via SDK!

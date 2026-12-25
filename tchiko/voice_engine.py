@@ -233,7 +233,13 @@ def matched_live_desktop_command(text: str) -> bool:
         from .desktop_agent import try_instant_desktop_action, try_smart_app_or_url_launch
     except Exception:
         return False
-    return try_instant_desktop_action(clean) is not None or try_smart_app_or_url_launch(clean) is not None
+    if try_instant_desktop_action(clean) is not None or try_smart_app_or_url_launch(clean) is not None:
+        return True
+    try:
+        from .live_mode import detect_execution_mode
+    except Exception:
+        return False
+    return detect_execution_mode(clean) == "mouse"
 
 
 def is_complete_actionable_live_transcript(text: str) -> bool:
@@ -964,6 +970,7 @@ class TchikoVoiceEngine:
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
         self.on_partial_transcript: Optional[Callable[[str], None]] = None
+        self.on_speech_onset: Optional[Callable[[], None]] = None
         self.live_upgrade = None
         self.speech_timer = None
         self._partial_stt_lock = threading.Lock()
@@ -1461,6 +1468,12 @@ class TchikoVoiceEngine:
                             silence_chunks = 0
                             partial_ms = 0
                             self._emit_state("hearing", "Hearing you…")
+                            onset_cb = self.on_speech_onset
+                            if onset_cb is not None:
+                                try:
+                                    onset_cb()
+                                except Exception:
+                                    _log.debug("speech onset callback failed", exc_info=True)
                     else:
                         onset_chunks = 0
                 else:
