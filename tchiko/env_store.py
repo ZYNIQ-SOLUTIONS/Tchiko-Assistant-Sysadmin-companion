@@ -301,13 +301,24 @@ def gemini_host_allowed(url: str) -> bool:
     return parsed.scheme == "http" and host in _LOOPBACK_HOSTS
 
 
+def _path_state(path: Path) -> str:
+    """Return present, missing, or unreadable without treating permission errors as absence."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return "present"
+
+
 def normalize_gemini_base_url(raw: str) -> str:
     """Add HTTPS, or HTTP on loopback, when a Gemini host has no scheme."""
     text = (raw or "").strip().rstrip("/")
     if not text:
         return ""
-    parsed = urlparse(text)
-    if parsed.scheme:
+    # urlparse treats ``localhost:8080`` as scheme ``localhost``. Only ``://`` is a scheme.
+    if "://" in text:
         return text
     http_candidate = "http://" + text
     if gemini_host_allowed(http_candidate):
@@ -328,7 +339,10 @@ class EnvStore:
 
     def ensure_ready(self) -> None:
         """Create the database schema when the config directory already exists."""
-        if not self.directory.is_dir():
+        try:
+            if _path_state(self.directory) != "present" or not self.directory.is_dir():
+                return
+        except OSError:
             return
         try:
             self._ensure_schema()
@@ -338,12 +352,18 @@ class EnvStore:
     def _connect(self, *, write: bool = False, create: bool = False) -> sqlite3.Connection:
         # Readers must not recreate a deleted database or config directory.
         # Background Live Mode probes can run while tests delete temp dirs.
-        if not self.directory.is_dir():
+        try:
+            directory_ready = _path_state(self.directory) == "present" and self.directory.is_dir()
+        except OSError as exc:
+            raise FileNotFoundError(
+                f"Environment store directory is unreadable: {self.directory}"
+            ) from exc
+        if not directory_ready:
             raise FileNotFoundError(f"Environment store directory is missing: {self.directory}")
         if create:
             conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         else:
-            if not self.db_path.exists():
+            if _path_state(self.db_path) != "present":
                 raise FileNotFoundError(f"Environment database is missing: {self.db_path}")
             mode = "rw" if write else "ro"
             conn = sqlite3.connect(
@@ -428,7 +448,12 @@ class EnvStore:
 
     def _prepare_read(self) -> bool:
         """Return True when the database can be read. Never creates a missing directory."""
-        if not self.directory.is_dir() or not self.db_path.exists():
+        try:
+            if _path_state(self.directory) != "present" or not self.directory.is_dir():
+                return False
+        except OSError:
+            return False
+        if _path_state(self.db_path) != "present":
             return False
         try:
             self._ensure_schema()
@@ -438,8 +463,14 @@ class EnvStore:
 
     def can_read(self) -> bool:
         """Return True when stored rows can be read, or when no database exists yet."""
-        if not self.db_path.exists():
+        directory_state = _path_state(self.directory)
+        if directory_state == "unreadable":
+            return False
+        db_state = _path_state(self.db_path)
+        if db_state == "missing" and directory_state != "unreadable":
             return True
+        if db_state != "present":
+            return False
         return self._prepare_read()
 
     def _prepare_write(self) -> None:
@@ -712,6 +743,33 @@ class EnvStore:
                 if isinstance(voice, dict):
                     voice["vllm_tts_url"] = value
 
+    def fill_empty_config(self, config_data: Dict[str, Any]) -> None:
+        """Restore stored values only where memory is empty, leaving pending edits alone."""
+        if not isinstance(config_data, dict):
+            return
+        defaults = _shipped_default_urls()
+        for field in ENV_FIELDS:
+            if not field.config_path or not self.has(field.name):
+                continue
+            current = _nested_get(config_data, field.config_path)
+            if field.name == "vllm_tts_base_url" and not current:
+                voice = config_data.get("voice") if isinstance(config_data.get("voice"), dict) else {}
+                current = str((voice or {}).get("vllm_tts_url") or "").strip()
+            if field.kind in SECRET_KINDS:
+                if current:
+                    continue
+            elif current and current != defaults.get(field.name, ""):
+                # A shipped default is not a pending edit. Restore the stored URL.
+                continue
+            value = self.get(field.name)
+            if not value:
+                continue
+            _nested_set(config_data, field.config_path, value)
+            if field.name == "vllm_tts_base_url":
+                voice = config_data.setdefault("voice", {})
+                if isinstance(voice, dict):
+                    voice["vllm_tts_url"] = value
+
     def _secret_undecryptable(self, name: str) -> bool:
         return self.has(name) and not self.get(name)
 
@@ -719,7 +777,7 @@ class EnvStore:
         """Persist URL and secret fields from an in-memory settings dict."""
         if not isinstance(config_data, dict):
             return
-        if self.db_path.exists() and not self._prepare_read():
+        if _path_state(self.db_path) != "missing" and not self._prepare_read():
             raise sqlite3.OperationalError("environment store is unreadable")
         defaults = _shipped_default_urls()
         pending: List[Tuple[str, Optional[str]]] = []

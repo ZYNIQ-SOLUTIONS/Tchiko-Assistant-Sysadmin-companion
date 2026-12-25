@@ -326,12 +326,19 @@ class ConfigManager:
     def load(self) -> Dict[str, Any]:
         """Load configuration from disk, merging missing keys with defaults and migrating versions."""
         with self._lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                _log.warning(
+                    "Configuration directory is unavailable (%s).",
+                    type(exc).__name__,
+                )
             try:
                 self.env_store.ensure_ready()
             except Exception as exc:
                 _log.warning("Environment store is unavailable (%s).", type(exc).__name__)
-            if self.config_path.exists():
+            settings_state = self._settings_file_state()
+            if settings_state == "present":
                 try:
                     loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
                     if not isinstance(loaded, dict):
@@ -348,14 +355,23 @@ class ConfigManager:
                     )
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
                     self.data["permissions"] = supervised_permissions_template()
-            else:
+            elif settings_state == "missing":
                 self.save(notify=False)
+            else:
+                # An inaccessible settings file is not a missing file. Do not rewrite it.
+                _log.warning("Cannot read %s; leaving the file unchanged.", self.config_path)
             self._sync_env_store()
             return self.data
 
+    def _settings_file_state(self) -> str:
+        """Return present, missing, or unreadable. Permission errors are not absence."""
+        from .env_store import _path_state
+
+        return _path_state(self.config_path)
+
     def _disk_holds_unimported_secrets(self) -> bool:
         """Return True when settings.json still has a secret the store does not hold."""
-        if not self.config_path.exists():
+        if self._settings_file_state() != "present":
             return False
         try:
             loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -375,7 +391,7 @@ class ConfigManager:
 
     def _sanitize_legacy_secrets(self) -> None:
         """Rewrite settings.json after legacy secrets have been copied into the store."""
-        if not self.config_path.exists():
+        if self._settings_file_state() != "present":
             return
         try:
             loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -410,7 +426,7 @@ class ConfigManager:
                 return False
             if mtime <= self._last_save_mtime + 1e-3:
                 return False
-            if not self.config_path.exists():
+            if self._settings_file_state() != "present":
                 return False
             try:
                 loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -520,9 +536,14 @@ class ConfigManager:
         with self._lock:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             if not self._secrets_readable:
-                # A failed startup read left secrets empty in memory. Reload them
-                # before capture so an empty value is not treated as a clear.
-                self._sync_env_store()
+                # A failed startup read left secrets empty in memory. Fill only
+                # empty fields so a pending edit is not replaced by the old value.
+                try:
+                    self.env_store.import_legacy(self.data)
+                    self.env_store.fill_empty_config(self.data)
+                except Exception as exc:
+                    _log.warning("Environment store recovery failed (%s).", type(exc).__name__)
+                self._secrets_readable = self.env_store.can_read()
             # Atomic replace with PID + thread ID so concurrent saves never collide on the same tmp file.
             tmp_path = self.config_path.with_name(
                 f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"

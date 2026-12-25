@@ -259,6 +259,10 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(gemini_base_url(), "https://gemini.example.test")
         self.cfg.env_store.set("gemini_base_url", "127.0.0.1:8080")
         self.assertEqual(gemini_base_url(), "http://127.0.0.1:8080")
+        self.cfg.env_store.set("gemini_base_url", "localhost:8080")
+        self.assertEqual(gemini_base_url(), "http://localhost:8080")
+        self.cfg.env_store.set("gemini_base_url", "gemini.example.test:443")
+        self.assertEqual(gemini_base_url(), "https://gemini.example.test:443")
 
     def test_unreadable_store_does_not_delete_secrets_on_later_save(self) -> None:
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
@@ -276,6 +280,45 @@ class TestEnvStore(unittest.TestCase):
         store = get_store(self.root)
         self.assertTrue(store.has("gemini_api_key"))
         self.assertEqual(store.get("gemini_api_key"), "stored-gemini-key")
+
+    def test_inaccessible_store_is_not_treated_as_readable(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.data.setdefault("voice", {})["stt_base_url"] = "http://stored-stt.test"
+        self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
+        self.cfg.save(notify=False)
+        os.chmod(self.root, 0)
+        reset_store_cache()
+        reloaded = None
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+            self.assertFalse(reloaded.env_store.can_read())
+        finally:
+            os.chmod(self.root, 0o700)
+        self.assertIsNotNone(reloaded)
+        reloaded.save(notify=False)
+        reset_store_cache()
+        store = get_store(self.root)
+        self.assertEqual(store.get("gemini_api_key"), "stored-gemini-key")
+        self.assertEqual(store.get("stt_base_url"), "http://stored-stt.test")
+
+    def test_recovery_save_keeps_a_pending_secret_edit(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
+        self.cfg.save(notify=False)
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertFalse(reloaded._secrets_readable)
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.data.setdefault("agent", {})["gemini_api_key"] = "edited-gemini-key"
+        reloaded.data.setdefault("voice", {})["stt_base_url"] = "http://edited-stt.test"
+        reloaded.save(notify=False)
+        self.assertEqual(reloaded.env_store.get("gemini_api_key"), "edited-gemini-key")
+        self.assertEqual(reloaded.env_store.get("stt_base_url"), "http://edited-stt.test")
 
     def test_failed_capture_does_not_write_plaintext_secrets(self) -> None:
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
