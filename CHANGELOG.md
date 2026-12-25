@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Tchiko RC Live Mode**: The RC Live tab and Settings → Live Mode panel now show and talk to the existing encrypted Live Mode protocol (hold-to-talk, host Live Mode, screen stream, and voice replies). Those controls were present in the HTML but never wired in `rc/js/app.js`.
+
 ## [2.1.1] - 2026-12-24
 
 Patch release since v2.1.0. Spec latency figures remain unmeasured targets until a local machine run.
