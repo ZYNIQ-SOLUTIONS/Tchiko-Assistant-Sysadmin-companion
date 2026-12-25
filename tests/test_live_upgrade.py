@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -806,6 +807,73 @@ class TestLiveReviewFixes(unittest.TestCase):
             plan = runtime.on_partial_transcript("Open Chrome")
         self.assertIsNotNone(plan)
         self.assertTrue(launched)
+
+    def test_stale_partial_does_not_fire_after_next_utterance_begins(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        launched: list[list[str]] = []
+        runtime.early._launcher = launched.append
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.on_speech_onset()
+        old_gen = runtime.utterance_gen
+        runtime.begin_utterance()
+        with (
+            patch("tchiko.early_start.shutil.which", return_value="/usr/bin/google-chrome"),
+            patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/google-chrome"),
+        ):
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", old_gen))
+            self.assertIsNone(runtime.on_partial_transcript("Open Chrome", old_gen))
+        self.assertFalse(launched)
+
+    def test_begin_utterance_does_not_wait_for_in_flight_early_start(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_launch(_argv: list[str]) -> None:
+            entered.set()
+            self.assertTrue(release.wait(2.0))
+
+        runtime.early._launcher = _slow_launch
+        self.addCleanup(runtime.stop)
+        runtime.start()
+        runtime.on_speech_onset()
+
+        def _partial() -> None:
+            with (
+                patch("tchiko.early_start.shutil.which", return_value="/usr/bin/firefox"),
+                patch("tchiko.desktop_agent.shutil.which", return_value="/usr/bin/firefox"),
+            ):
+                runtime.on_partial_transcript("Open Firefox")
+                runtime.on_partial_transcript("Open Firefox")
+
+        worker = threading.Thread(target=_partial)
+        worker.start()
+        self.assertTrue(entered.wait(2.0))
+        started = time.monotonic()
+        new_gen = runtime.begin_utterance()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertGreater(new_gen, 0)
+        release.set()
+        worker.join(2.0)
 
     def test_restart_keeps_generation_ahead_of_previous_session(self) -> None:
         from tchiko.live_upgrade import LiveUpgradeRuntime

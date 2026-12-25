@@ -6,6 +6,7 @@ import math
 import struct
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -412,30 +413,49 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         engine.on_speech_onset = lambda: seen.append("onset")
         engine.speech_timer = type("Timer", (), {"mark_speech_onset": staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("timer")))})()
         engine._begin_heard_speech()
+        deadline = time.monotonic() + 1.0
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(seen, ["onset"])
 
-    def test_final_partial_keeps_the_generation_captured_before_it_blocks(self) -> None:
+    def test_final_transcript_keeps_the_generation_bound_to_its_audio(self) -> None:
         from types import SimpleNamespace
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
-        flushed: list[str] = []
-        engine = TchikoVoiceEngine(cfg, on_transcript=flushed.append)
+        flushed: list[tuple[str, int]] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda text, gen=0: flushed.append((text, gen)))
         engine._active = True
         finished: list[int] = []
-        upgrade = SimpleNamespace(utterance_gen=4, finish_utterance=finished.append)
+        upgrade = SimpleNamespace(
+            utterance_gen=4,
+            finish_utterance=finished.append,
+            begin_utterance=lambda: 5,
+        )
 
-        def _partial(_text: str) -> None:
+        def _transcribe(_wav: bytes, on_partial=None) -> str:
             upgrade.utterance_gen = 5
+            if on_partial is not None:
+                on_partial("scroll down")
+            return "scroll down"
 
         engine.live_upgrade = upgrade
-        engine.on_partial_transcript = _partial
-        with patch.object(engine, "transcribe_wav", return_value="scroll down"):
-            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        engine.on_partial_transcript = lambda _text, _gen=0: None
+        with patch.object(engine, "transcribe_wav", side_effect=_transcribe):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600, utterance_gen=4)
         self.assertEqual(finished, [4])
-        self.assertEqual(engine.last_turn_utterance_gen, 4)
-        self.assertEqual(flushed, ["scroll down"])
+        self.assertEqual(flushed, [("scroll down", 4)])
+
+    def test_late_partial_keeps_the_generation_of_its_own_audio(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[tuple[str, int]] = []
+        engine.on_partial_transcript = lambda text, gen=0: seen.append((text, gen))
+        engine._deliver_partial("open firefox", 3)
+        self.assertEqual(seen, [("open firefox", 3)])
 
 
 if __name__ == "__main__":
