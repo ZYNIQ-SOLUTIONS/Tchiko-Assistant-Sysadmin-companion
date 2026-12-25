@@ -28,8 +28,10 @@ job from making Live Mode replies feel instant.
 
 ## Flags
 
-Nothing in `config/settings.json` or `antigravity.yaml` is required. Both
-experiments stay off unless these environment variables are set:
+Settings → Live Mode can choose **NVIDIA NOCA** for unmatched commands and
+**Gemini STT and TTS** for speech. The same choices are on Tchiko RC
+Settings → Live Mode. Both stay off by default. Environment variables can
+still turn them on:
 
 | Variable | Role |
 | --- | --- |

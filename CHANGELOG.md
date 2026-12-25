@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Tchiko RC home screen**: Android and iOS can add Tchiko RC to the home screen with the Tchiko icon. The web app ships PNG icons, an Apple touch icon, a standalone manifest, and a service worker, plus an install card on the pairing screen.
 - **Tchiko RC chat preview**: Assistant replies sit in a readable card, and chat type is larger and higher contrast on phones.
 - Optional Live Mode NOCA experiment behind `TCHIKO_LIVE_NOCA`, with the current command path unchanged when the flag is off. Gemini STT/TTS helpers stay behind `TCHIKO_LIVE_GEMINI_SPEECH` and skip the API when `GEMINI_API_KEY` is missing. See `docs/NOCA_LIVE_MODE.md`.
+- Settings and Tchiko RC Live Mode can choose the NVIDIA NOCA command path and the Gemini STT/TTS speech path.
 
 ### Fixed
 - **Live Mode coalescer**: A delayed transcript from an earlier session no longer clears the speaking flag or flushes a newer buffered turn while the user is still talking.

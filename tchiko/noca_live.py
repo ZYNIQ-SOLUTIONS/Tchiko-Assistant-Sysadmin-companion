@@ -3,11 +3,12 @@
 NOCA (NVIDIA Open Computer Agent) is a computer-use CLI and sandboxed agent.
 It does not provide speech-to-text, text-to-speech, or a Live Mode voice loop.
 
-This module talks only to documented ``noca`` commands. The experiment stays
-off unless ``TCHIKO_LIVE_NOCA`` is truthy. When the flag is off, or when NOCA
-cannot run a task, callers keep the existing Antigravity / engine path.
+This module talks only to documented ``noca`` commands. The path stays off
+unless Settings ``live_mode.command_path`` is ``noca`` or ``TCHIKO_LIVE_NOCA``
+is truthy. When it is off, or when NOCA cannot run a task, callers keep the
+existing Antigravity / engine path.
 
-Environment (never read from ``config/settings.json``):
+Environment:
 
 - ``TCHIKO_LIVE_NOCA`` — enable the experiment (``1``, ``true``, ``yes``, ``on``)
 - ``TCHIKO_NOCA_BIN`` — optional path to the ``noca`` executable
@@ -48,9 +49,25 @@ def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in _TRUTHY
 
 
+def _settings_command_path() -> str:
+    """Return ``live_mode.command_path`` from settings, or ``current``."""
+    try:
+        from .config_manager import CONFIG_PATH
+
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        live = data.get("live_mode") if isinstance(data, dict) else None
+        if isinstance(live, dict):
+            return str(live.get("command_path") or "current").strip().lower()
+    except Exception:
+        return "current"
+    return "current"
+
+
 def noca_experiment_enabled() -> bool:
-    """Return True when the Live Mode NOCA experiment flag is on."""
-    return _env_flag("TCHIKO_LIVE_NOCA")
+    """Return True when Settings or ``TCHIKO_LIVE_NOCA`` selects the NOCA path."""
+    if _env_flag("TCHIKO_LIVE_NOCA"):
+        return True
+    return _settings_command_path() == "noca"
 
 
 def noca_bin() -> Optional[str]:

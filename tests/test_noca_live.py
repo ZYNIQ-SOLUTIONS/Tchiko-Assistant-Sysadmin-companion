@@ -17,10 +17,17 @@ class TestNocaLiveExperiment(unittest.TestCase):
     def test_flag_defaults_off(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TCHIKO_LIVE_NOCA", None)
-            self.assertFalse(noca_experiment_enabled())
-            outcome = try_noca_live_command("open firefox")
-            self.assertFalse(outcome.handled)
-            self.assertIn("off", outcome.reason)
+            with patch("tchiko.noca_live._settings_command_path", return_value="current"):
+                self.assertFalse(noca_experiment_enabled())
+                outcome = try_noca_live_command("open firefox")
+                self.assertFalse(outcome.handled)
+                self.assertIn("off", outcome.reason)
+
+    def test_settings_command_path_enables_noca(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TCHIKO_LIVE_NOCA", None)
+            with patch("tchiko.noca_live._settings_command_path", return_value="noca"):
+                self.assertTrue(noca_experiment_enabled())
 
     def test_enabled_without_runtime_falls_back(self) -> None:
         env = {

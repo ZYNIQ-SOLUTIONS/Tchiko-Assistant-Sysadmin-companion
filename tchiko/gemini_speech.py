@@ -1,8 +1,9 @@
 """Optional Gemini speech helpers for the Live Mode experiment.
 
-These helpers stay off unless ``TCHIKO_LIVE_GEMINI_SPEECH`` is truthy. They
-read ``GEMINI_API_KEY`` from the environment only. If the key is missing they
-return without making an HTTP request.
+These helpers stay off unless Settings ``voice.speech_path`` is ``gemini`` or
+``TCHIKO_LIVE_GEMINI_SPEECH`` is truthy. They read ``GEMINI_API_KEY`` from the
+environment only. If the key is missing they return without making an HTTP
+request.
 
 Documented endpoints used when a key is present (Interactions API, v1beta):
 
@@ -37,9 +38,25 @@ def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in _TRUTHY
 
 
+def _settings_speech_path() -> str:
+    """Return ``voice.speech_path`` from settings, or ``local``."""
+    try:
+        from .config_manager import CONFIG_PATH
+
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        voice = data.get("voice") if isinstance(data, dict) else None
+        if isinstance(voice, dict):
+            return str(voice.get("speech_path") or "local").strip().lower()
+    except Exception:
+        return "local"
+    return "local"
+
+
 def gemini_speech_enabled() -> bool:
-    """Return True when the optional Gemini Live Mode speech flag is on."""
-    return _env_flag("TCHIKO_LIVE_GEMINI_SPEECH")
+    """Return True when Settings or ``TCHIKO_LIVE_GEMINI_SPEECH`` selects Gemini STT/TTS."""
+    if _env_flag("TCHIKO_LIVE_GEMINI_SPEECH"):
+        return True
+    return _settings_speech_path() == "gemini"
 
 
 def gemini_api_key() -> str:

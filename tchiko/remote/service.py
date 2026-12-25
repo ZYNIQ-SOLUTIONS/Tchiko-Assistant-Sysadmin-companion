@@ -1995,10 +1995,13 @@ class RemoteControlService:
         live_enabled_patch: Optional[bool] = None
         if isinstance(patch.get("live_mode"), dict):
             lmp = patch["live_mode"]
+            live_cfg = self.config.data.setdefault("live_mode", {})
             if "enabled" in lmp:
                 live_enabled_patch = bool(lmp["enabled"])
-                self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
+                live_cfg["enabled"] = live_enabled_patch
                 self.config.data.setdefault("voice", {})["enabled"] = live_enabled_patch
+            if lmp.get("command_path") in ("current", "noca"):
+                live_cfg["command_path"] = str(lmp["command_path"])
 
         if isinstance(patch.get("voice"), dict):
             vp = patch["voice"]
@@ -2009,6 +2012,8 @@ class RemoteControlService:
                 self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
             if vp.get("backend") in ("auto", "vllm", "ollama"):
                 vc["backend"] = vp["backend"]
+            if vp.get("speech_path") in ("local", "gemini"):
+                vc["speech_path"] = str(vp["speech_path"])
             if vp.get("model") in VOICE_MODELS:
                 vc["model"] = vp["model"]
             valid_voices = {k for k, _lbl in VOICE_CHOICES}
@@ -2133,10 +2138,12 @@ class RemoteControlService:
             "ghost_widget": data.get("ghost_widget", {}),
             "live_mode": {
                 "enabled": live_on,
+                "command_path": str(lm.get("command_path") or "current"),
             },
             "voice": {
                 "enabled": live_on,
                 "backend": str(vc.get("backend") or "auto"),
+                "speech_path": str(vc.get("speech_path") or "local"),
                 "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
                 "vllm_tts_url": configured_vllm_tts_url(vc),

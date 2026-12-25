@@ -32,6 +32,15 @@ class TestRcLiveClientWired(unittest.TestCase):
         self.assertIn("settings-panel-", src)
         self.assertIn("'access', 'agent', 'live', 'companion', 'remote'", src)
         self.assertIn("'chat', 'live', 'system', 'brain', 'activity', 'settings'", src)
+        html = (PROJECT_ROOT / "rc" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="set-live-command-path"', html)
+        self.assertIn('id="set-speech-path"', html)
+        self.assertIn("set-live-command-path", src)
+        self.assertIn("set-speech-path", src)
+        settings_src = (PROJECT_ROOT / "tchiko" / "settings_window.py").read_text(encoding="utf-8")
+        self.assertIn("Live Mode command path", settings_src)
+        self.assertIn("NVIDIA NOCA (unmatched tasks)", settings_src)
+        self.assertIn("Gemini STT and TTS", settings_src)
 
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright not installed (pip install playwright && playwright install chromium)")

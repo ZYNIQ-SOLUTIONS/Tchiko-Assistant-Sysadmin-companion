@@ -22,10 +22,23 @@ class TestGeminiSpeechGate(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TCHIKO_LIVE_GEMINI_SPEECH", None)
             os.environ.pop("GEMINI_API_KEY", None)
-            self.assertFalse(gemini_speech_enabled())
-            self.assertFalse(gemini_speech_ready())
-            self.assertIsNone(transcribe_wav(b"RIFF"))
-            self.assertIsNone(synthesize_wav("hello"))
+            with patch("tchiko.gemini_speech._settings_speech_path", return_value="local"):
+                self.assertFalse(gemini_speech_enabled())
+                self.assertFalse(gemini_speech_ready())
+                self.assertIsNone(transcribe_wav(b"RIFF"))
+                self.assertIsNone(synthesize_wav("hello"))
+
+    def test_settings_speech_path_enables_gemini_without_calling_api(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TCHIKO_LIVE_GEMINI_SPEECH", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            with patch("tchiko.gemini_speech._settings_speech_path", return_value="gemini"):
+                self.assertTrue(gemini_speech_enabled())
+                self.assertFalse(gemini_speech_ready())
+                with patch("urllib.request.urlopen") as mocked:
+                    self.assertIsNone(transcribe_wav(b"RIFF"))
+                    self.assertIsNone(synthesize_wav("hello"))
+                    mocked.assert_not_called()
 
     def test_missing_key_stops_before_http(self) -> None:
         env = {"TCHIKO_LIVE_GEMINI_SPEECH": "1"}

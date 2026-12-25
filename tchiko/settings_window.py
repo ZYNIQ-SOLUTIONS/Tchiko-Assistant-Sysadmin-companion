@@ -468,6 +468,26 @@ class TchikoSettingsWindow(Gtk.Window):
             ("ollama", "Legacy Ollama (lfm3-audio:2b)"),
         ])
         self._row(voice, "Voice backend", "vLLM streaming STT/TTS is the live-mode default; Ollama is legacy only", self.voice_backend_combo)
+        self.live_command_path_combo = self._combo([
+            ("current", "Current matcher and agent"),
+            ("noca", "NVIDIA NOCA (unmatched tasks)"),
+        ])
+        self._row(
+            voice,
+            "Live Mode command path",
+            "NOCA handles unmatched Live Mode tasks when the noca CLI and sandbox are ready; matched commands stay local",
+            self.live_command_path_combo,
+        )
+        self.speech_path_combo = self._combo([
+            ("local", "Local STT and TTS"),
+            ("gemini", "Gemini STT and TTS"),
+        ])
+        self._row(
+            voice,
+            "Speech path",
+            "Gemini speech uses gemini-transcribe-1 and gemini-3.8-flash-lite-tts when GEMINI_API_KEY is already in the environment",
+            self.speech_path_combo,
+        )
         self.vllm_tts_url_entry = Gtk.Entry()
         self.vllm_tts_url_entry.set_placeholder_text("http://127.0.0.1:8003 (CosyVoice3 /v1/audio/speech)")
         self.vllm_tts_url_entry.set_width_chars(28)
@@ -819,6 +839,15 @@ class TchikoSettingsWindow(Gtk.Window):
             voice_cfg = data.get("voice", {})
             self.voice_enabled_switch.set_active(want_live_runtime(data))
             self.voice_backend_combo.set_active_id(str(voice_cfg.get("backend", "auto")))
+            live_cfg = data.get("live_mode", {})
+            command_path = str(live_cfg.get("command_path") or "current")
+            if command_path not in ("current", "noca"):
+                command_path = "current"
+            self.live_command_path_combo.set_active_id(command_path)
+            speech_path = str(voice_cfg.get("speech_path") or "local")
+            if speech_path not in ("local", "gemini"):
+                speech_path = "local"
+            self.speech_path_combo.set_active_id(speech_path)
             saved_vtts = str(voice_cfg.get("vllm_tts_base_url", ""))
             if self.vllm_tts_url_entry.get_text() != saved_vtts:
                 self.vllm_tts_url_entry.set_text(saved_vtts)
@@ -1001,6 +1030,11 @@ class TchikoSettingsWindow(Gtk.Window):
         apply_voice_enabled(self.config.data, self.voice_enabled_switch.get_active())
         voice_cfg = self.config.data.setdefault("voice", {})
         voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
+        live_cfg = self.config.data.setdefault("live_mode", {})
+        command_path = self.live_command_path_combo.get_active_id() or "current"
+        live_cfg["command_path"] = command_path if command_path in ("current", "noca") else "current"
+        speech_path = self.speech_path_combo.get_active_id() or "local"
+        voice_cfg["speech_path"] = speech_path if speech_path in ("local", "gemini") else "local"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
         voice_cfg["vllm_tts_url"] = voice_cfg["vllm_tts_base_url"]
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
