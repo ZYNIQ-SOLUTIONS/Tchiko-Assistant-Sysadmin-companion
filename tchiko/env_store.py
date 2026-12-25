@@ -301,6 +301,20 @@ def gemini_host_allowed(url: str) -> bool:
     return parsed.scheme == "http" and host in _LOOPBACK_HOSTS
 
 
+def normalize_gemini_base_url(raw: str) -> str:
+    """Add HTTPS, or HTTP on loopback, when a Gemini host has no scheme."""
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    if parsed.scheme:
+        return text
+    http_candidate = "http://" + text
+    if gemini_host_allowed(http_candidate):
+        return http_candidate
+    return "https://" + text
+
+
 class EnvStore:
     """SQLite-backed environment values with AES-256-GCM secrets."""
 
@@ -360,14 +374,32 @@ class EnvStore:
     def _ensure_directory(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
 
+    def _database_readable(self) -> bool:
+        """Return True when an existing database can be opened and queried."""
+        try:
+            conn = self._connect()
+            try:
+                conn.execute("SELECT 1 FROM entries LIMIT 1").fetchone()
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            return False
+        return True
+
     def _ensure_schema(self) -> None:
         if self._unavailable:
-            raise sqlite3.DatabaseError("environment database is unavailable")
+            if not self._database_readable():
+                raise sqlite3.DatabaseError("environment database is unavailable")
+            self._unavailable = False
+            self._schema_ready = False
         if self._schema_ready and self.db_path.exists():
             return
         with self._lock:
             if self._unavailable:
-                raise sqlite3.DatabaseError("environment database is unavailable")
+                if not self._database_readable():
+                    raise sqlite3.DatabaseError("environment database is unavailable")
+                self._unavailable = False
+                self._schema_ready = False
             if self._schema_ready and self.db_path.exists():
                 return
             try:
@@ -396,13 +428,19 @@ class EnvStore:
 
     def _prepare_read(self) -> bool:
         """Return True when the database can be read. Never creates a missing directory."""
-        if self._unavailable or not self.directory.is_dir() or not self.db_path.exists():
+        if not self.directory.is_dir() or not self.db_path.exists():
             return False
         try:
             self._ensure_schema()
         except (OSError, sqlite3.Error):
             return False
         return not self._unavailable
+
+    def can_read(self) -> bool:
+        """Return True when stored rows can be read, or when no database exists yet."""
+        if not self.db_path.exists():
+            return True
+        return self._prepare_read()
 
     def _prepare_write(self) -> None:
         self._ensure_directory()
@@ -433,6 +471,23 @@ class EnvStore:
         self._restrict_owner_only(self.key_path)
         return raw
 
+    def _load_key(self) -> bytes:
+        """Read the existing key. Never creates a directory, lock file, or key."""
+        if not self.directory.is_dir() or not self.key_path.is_file():
+            raise OSError("environment key is missing")
+        existing = self._read_key_file()
+        if existing is None:
+            raise OSError("environment key is unreadable")
+        return existing
+
+    def _encrypted_rows_block_new_key(self) -> bool:
+        """Return True when a new key would make stored secrets unreadable."""
+        if not self.db_path.exists():
+            return False
+        if not self._prepare_read():
+            return True
+        return self._has_encrypted_rows()
+
     def _load_or_create_key(self) -> bytes:
         if not self.directory.is_dir():
             self._ensure_directory()
@@ -445,13 +500,17 @@ class EnvStore:
             if existing is not None:
                 return existing
             if self.key_path.exists():
-                if self._has_encrypted_rows():
+                if self._encrypted_rows_block_new_key():
                     _log.warning(
                         "Environment key file is unreadable; stored secrets were left unchanged."
                     )
                     raise OSError("environment key is unreadable")
                 _log.warning("Environment key file is unreadable; generating a new key.")
-            elif self._has_encrypted_rows():
+                try:
+                    self.key_path.unlink()
+                except FileNotFoundError:
+                    pass
+            elif self._encrypted_rows_block_new_key():
                 _log.warning("Environment key file is missing; stored secrets were left unchanged.")
                 raise OSError("environment key is missing")
             key = os.urandom(_KEY_LEN)
@@ -497,7 +556,7 @@ class EnvStore:
             return ""
         nonce, sealed = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
         try:
-            key = self._load_or_create_key()
+            key = self._load_key()
             plain = make_aead(key).decrypt(nonce, sealed, name.encode("utf-8"))
         except (CryptoError, OSError, ValueError):
             _log.warning("Could not decrypt stored environment value %s.", name)
@@ -659,6 +718,8 @@ class EnvStore:
         """Persist URL and secret fields from an in-memory settings dict."""
         if not isinstance(config_data, dict):
             return
+        if self.db_path.exists() and not self._prepare_read():
+            raise sqlite3.OperationalError("environment store is unreadable")
         defaults = _shipped_default_urls()
         pending: List[Tuple[str, Optional[str]]] = []
         for field in ENV_FIELDS:
@@ -727,14 +788,13 @@ class EnvStore:
                 _nested_set(config_data, field.config_path, "")
 
     def disk_has_plaintext_secrets(self, config_data: Dict[str, Any]) -> bool:
-        """Return True when settings still contain a secret that the store already holds."""
+        """Return True when settings still contain a plaintext secret."""
         if not isinstance(config_data, dict):
             return False
         for field in ENV_FIELDS:
             if field.kind not in SECRET_KINDS or not field.config_path:
                 continue
-            disk_value = _clean_secret(_nested_get(config_data, field.config_path))
-            if disk_value and self.get(field.name) == disk_value:
+            if _clean_secret(_nested_get(config_data, field.config_path)):
                 return True
         return False
 
@@ -775,7 +835,7 @@ def gemini_api_key() -> str:
 
 def gemini_base_url() -> str:
     """Gemini REST host. Defaults to the public Generative Language API."""
-    value = stored_or_env("gemini_base_url").rstrip("/")
+    value = normalize_gemini_base_url(stored_or_env("gemini_base_url"))
     if not value:
         return _GEMINI_DEFAULT_HOST
     if gemini_host_allowed(value):

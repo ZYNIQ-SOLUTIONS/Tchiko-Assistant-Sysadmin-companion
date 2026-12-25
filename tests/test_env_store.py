@@ -254,6 +254,70 @@ class TestEnvStore(unittest.TestCase):
         self.cfg.env_store.set("gemini_base_url", "http://127.0.0.1:8080")
         self.assertEqual(gemini_base_url(), "http://127.0.0.1:8080")
 
+    def test_scheme_less_gemini_url_is_not_sent_to_the_public_host(self) -> None:
+        self.cfg.env_store.set("gemini_base_url", "gemini.example.test")
+        self.assertEqual(gemini_base_url(), "https://gemini.example.test")
+        self.cfg.env_store.set("gemini_base_url", "127.0.0.1:8080")
+        self.assertEqual(gemini_base_url(), "http://127.0.0.1:8080")
+
+    def test_unreadable_store_does_not_delete_secrets_on_later_save(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.save(notify=False)
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            reloaded = ConfigManager(config_path=self.cfg_path)
+            self.assertEqual(reloaded.env_store.get("gemini_api_key"), "")
+        finally:
+            os.chmod(db_path, 0o600)
+        reloaded.save(notify=False)
+        reset_store_cache()
+        store = get_store(self.root)
+        self.assertTrue(store.has("gemini_api_key"))
+        self.assertEqual(store.get("gemini_api_key"), "stored-gemini-key")
+
+    def test_failed_capture_does_not_write_plaintext_secrets(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        self.cfg.env_store.overlay_config(self.cfg.data)
+        with patch.object(self.cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+            self.cfg.save(notify=False)
+        disk = self.cfg_path.read_text(encoding="utf-8")
+        self.assertNotIn("stored-gemini-key", disk)
+        self.assertEqual(self.cfg.env_store.get("gemini_api_key"), "stored-gemini-key")
+
+    def test_corrupt_key_is_replaced_when_no_secrets_exist(self) -> None:
+        key_path = self.cfg.env_store.key_path
+        key_path.write_bytes(b"short")
+        reset_store_cache()
+        store = get_store(self.root)
+        store.set("gemini_api_key", "fresh-gemini-key")
+        self.assertEqual(store.get("gemini_api_key"), "fresh-gemini-key")
+        self.assertEqual(len(key_path.read_bytes()), 32)
+
+    def test_mismatched_legacy_secret_is_stripped_without_replacing_store(self) -> None:
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        payload = {"agent": {"gemini_api_key": "other-plain-gemini"}}
+        self.cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+        reset_store_cache()
+        cfg = ConfigManager(config_path=self.cfg_path)
+        disk = self.cfg_path.read_text(encoding="utf-8")
+        self.assertNotIn("other-plain-gemini", disk)
+        self.assertNotIn("stored-gemini-key", disk)
+        self.assertEqual(cfg.env_store.get("gemini_api_key"), "stored-gemini-key")
+
+    def test_secret_lookup_does_not_recreate_a_deleted_directory(self) -> None:
+        import shutil
+
+        self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+        shutil.rmtree(self.root)
+        self.assertEqual(self.cfg.env_store.get("gemini_api_key"), "")
+        self.assertFalse(self.root.exists())
+        reset_store_cache()
+        self.assertEqual(stored_or_env("gemini_api_key"), "")
+        self.assertFalse(self.root.exists())
+        self.root.mkdir()
+
 
 def _gtk_ready() -> bool:
     try:

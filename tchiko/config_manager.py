@@ -314,6 +314,7 @@ class ConfigManager:
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._last_save_mtime: float = 0.0
+        self._secrets_readable = False
         from .env_store import bind_store_dir, get_store
 
         bind_store_dir(self.config_path.parent)
@@ -352,6 +353,26 @@ class ConfigManager:
             self._sync_env_store()
             return self.data
 
+    def _disk_holds_unimported_secrets(self) -> bool:
+        """Return True when settings.json still has a secret the store does not hold."""
+        if not self.config_path.exists():
+            return False
+        try:
+            loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(loaded, dict) or not self.env_store.disk_has_plaintext_secrets(loaded):
+            return False
+        from .env_store import ENV_FIELDS, SECRET_KINDS, _clean_secret, _nested_get
+
+        for field in ENV_FIELDS:
+            if field.kind not in SECRET_KINDS or not field.config_path:
+                continue
+            disk_value = _clean_secret(_nested_get(loaded, field.config_path))
+            if disk_value and not self.env_store.get(field.name):
+                return True
+        return False
+
     def _sanitize_legacy_secrets(self) -> None:
         """Rewrite settings.json after legacy secrets have been copied into the store."""
         if not self.config_path.exists():
@@ -372,6 +393,7 @@ class ConfigManager:
             self.env_store.overlay_config(self.data)
         except Exception as exc:
             _log.warning("Environment store sync failed (%s).", type(exc).__name__)
+        self._secrets_readable = self.env_store.can_read()
 
     def _note_config_mtime(self) -> None:
         try:
@@ -497,6 +519,10 @@ class ConfigManager:
         """Persist configuration to `config/settings.json` and `antigravity.yaml`."""
         with self._lock:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._secrets_readable:
+                # A failed startup read left secrets empty in memory. Reload them
+                # before capture so an empty value is not treated as a clear.
+                self._sync_env_store()
             # Atomic replace with PID + thread ID so concurrent saves never collide on the same tmp file.
             tmp_path = self.config_path.with_name(
                 f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -508,14 +534,18 @@ class ConfigManager:
             except Exception as exc:
                 captured = False
                 _log.warning("Environment store capture failed (%s).", type(exc).__name__)
-            if captured:
-                self.env_store.strip_secrets(disk_payload)
+            if not captured and self._disk_holds_unimported_secrets():
+                _log.warning("Skipped settings write so a failed capture cannot drop or expose secrets.")
+                return
+            # Never write tokens or API keys to settings.json, even when capture fails.
+            self.env_store.strip_secrets(disk_payload)
             tmp_path.write_text(
                 json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.config_path)
             self.env_store.overlay_config(self.data)
+            self._secrets_readable = self.env_store.can_read()
             self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
