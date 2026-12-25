@@ -509,6 +509,7 @@ class EnvStore:
                 try:
                     self.key_path.unlink()
                 except FileNotFoundError:
+                    # The unreadable key is already gone; continue and create a new one.
                     pass
             elif self._encrypted_rows_block_new_key():
                 _log.warning("Environment key file is missing; stored secrets were left unchanged.")
