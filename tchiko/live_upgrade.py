@@ -61,8 +61,15 @@ class LiveUpgradeRuntime:
         self.reflect = IdleReflectionScheduler(self.telemetry)
         self._on_reticle = on_reticle
         self._started = False
+        self._partials_open = True
+        self._utterance_gen = 0
         self._lock = threading.Lock()
         enable_pyautogui_failsafe()
+
+    @property
+    def utterance_gen(self) -> int:
+        """Generation of the utterance that may currently fire an early-start plan."""
+        return int(self._utterance_gen)
 
     def prefer_screen_stream(self, screen_stream: Any) -> None:
         """Feed the diff-gated ring from PipeWire when Live ScreenCast is already running."""
@@ -77,6 +84,11 @@ class LiveUpgradeRuntime:
             if self._started:
                 return
             self._started = True
+            self._partials_open = True
+            # Generations stay monotonic across restarts. A stale release from the
+            # previous session must not treat the new session's plan as older.
+            self._utterance_gen += 1
+            self.early.set_utterance_gen(self._utterance_gen)
         self.kill.reset()
         self.ring.start()
         self.reflect.start()
@@ -95,6 +107,7 @@ class LiveUpgradeRuntime:
     def stop(self) -> None:
         with self._lock:
             self._started = False
+            self._partials_open = False
             self.early.reset()
         invalidate_model_probe_cache()
         self.ring.stop()
@@ -123,6 +136,12 @@ class LiveUpgradeRuntime:
         """Warm vision and the red cursor as soon as the user starts talking."""
         if not self._started or self.kill.tripped:
             return
+        with self._lock:
+            if not self._started or self.kill.tripped:
+                return
+            self._utterance_gen += 1
+            self._partials_open = True
+            self.early.set_utterance_gen(self._utterance_gen)
         self.reflect.touch()
         try:
             self.ring.latest()
@@ -158,6 +177,8 @@ class LiveUpgradeRuntime:
                 return None
             if not bool(self._live_cfg().get("early_start", True)):
                 return None
+            if not self._partials_open:
+                return None
             if self.desktop_agent is not None:
                 agent = self.desktop_agent
                 accepted_seq = agent._cancel_seq
@@ -171,10 +192,21 @@ class LiveUpgradeRuntime:
                 self.speech_timer.mark_first_action(early_start=True)
             return plan
 
-    def on_final_turn(self) -> None:
-        # Keep the fired plan until the next speech onset so a matched final
-        # transcript can skip a duplicate launch. Reset still happens in consider()
-        # when a later partial disagrees, and on stop().
+    def finish_utterance(self, generation: int) -> None:
+        """Close partials for ``generation`` unless a newer utterance already started.
+
+        The fired plan stays until the owning turn finishes, so the final
+        transcript can still skip a duplicate launch.
+        """
+        with self._lock:
+            if int(generation) != int(self._utterance_gen):
+                return
+            self._partials_open = False
+
+    def on_final_turn(self, generation: Optional[int] = None) -> None:
+        """Close partials for the finished utterance and keep its fired plan."""
+        gen = int(self._utterance_gen if generation is None else generation)
+        self.finish_utterance(gen)
         self.reflect.touch()
 
     def finish_speech_timer(self) -> Optional[Dict[str, Any]]:

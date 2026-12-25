@@ -15,7 +15,7 @@ from tchiko.conversation import (
     parse_tchiko_response_tag,
     strip_tchiko_response_tags,
 )
-from tchiko.desktop_agent import DesktopInputController, DesktopVisionAgent
+from tchiko.desktop_agent import DesktopInputController, DesktopVisionAgent, unpack_gdk_pointer_xy
 from tchiko.system_tools import LinuxSystemToolkit
 from tchiko.virtual_cursor import VirtualRedCursor, _hex_to_rgb
 
@@ -112,6 +112,13 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
         self.assertEqual(events[1], ("right_click", 0.1, 0.9))
         self.assertEqual(events[2], ("drag", 0.75, 0.8))
 
+    def test_unpack_gdk_pointer_xy_handles_gtk3_and_xy_tuples(self) -> None:
+        self.assertEqual(unpack_gdk_pointer_xy((object(), 192, 108)), (192.0, 108.0))
+        self.assertEqual(unpack_gdk_pointer_xy((960.0, 540.0)), (960.0, 540.0))
+        self.assertEqual(unpack_gdk_pointer_xy((None, 10, 20, 0)), (10.0, 20.0))
+        self.assertIsNone(unpack_gdk_pointer_xy(None))
+        self.assertIsNone(unpack_gdk_pointer_xy((1,)))
+
     def test_preserve_system_pointer_restores_after_click(self) -> None:
         restored: list[tuple[float, float]] = []
         ctrl = DesktopInputController()
@@ -121,6 +128,37 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
         ctrl._restore_pointer_silent = lambda x, y: restored.append((x, y))  # type: ignore[method-assign]
         ctrl.execute_action({"action": "click", "x": 500, "y": 250})
         self.assertEqual(restored, [(0.12, 0.34)])
+
+    def test_worker_pointer_query_asks_the_main_thread(self) -> None:
+        import threading
+
+        ctrl = DesktopInputController()
+        calls = {"direct": 0, "main": 0}
+
+        def _direct() -> tuple[float, float]:
+            calls["direct"] += 1
+            return (40.0, 20.0)
+
+        def _on_main() -> tuple[float, float]:
+            calls["main"] += 1
+            return (40.0, 20.0)
+
+        ctrl._read_gdk_pointer_xy = _direct  # type: ignore[method-assign]
+        ctrl._read_gdk_pointer_xy_on_main = _on_main  # type: ignore[method-assign]
+
+        self.assertIsNotNone(ctrl._query_pointer_norm())
+        self.assertEqual(calls, {"direct": 1, "main": 0})
+
+        result: list[tuple[float, float] | None] = []
+
+        def _worker() -> None:
+            result.append(ctrl._query_pointer_norm())
+
+        worker = threading.Thread(target=_worker, name="pointer-worker")
+        worker.start()
+        worker.join(2)
+        self.assertEqual(calls, {"direct": 1, "main": 1})
+        self.assertIsNotNone(result[0])
 
     def test_preserve_off_does_not_restore(self) -> None:
         restored: list[tuple[float, float]] = []

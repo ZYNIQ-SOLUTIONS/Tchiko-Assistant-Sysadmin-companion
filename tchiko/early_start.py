@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .live_guardrails import is_destructive_intent
@@ -58,7 +59,14 @@ _SITE = {
 
 _AGREE_NEEDED = 2
 _INCOMPLETE_CLICK_RE = re.compile(
-    r"\b(?:click|double\s+click|right\s+click)(?:\s+on)?(?:\s+the)?\s*$",
+    r"(?:"
+    r"\b(?:click|double\s+click|right\s+click)(?:\s+on)?(?:\s+the)?\s*$"
+    r"|\b(?:click|double\s+click|right\s+click)\s+(?:on\s+)?(?:the\s+|a\s+|an\s+)?\S+\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_TRAILING_FUNCTION_WORD_RE = re.compile(
+    r"\b(?:the|a|an|on|to|of|and|or|with|my|this|that|please)\s*$",
     re.IGNORECASE,
 )
 
@@ -84,19 +92,26 @@ def classify_early_start(partial: str) -> Optional[Dict[str, Any]]:
         try_smart_app_or_url_launch = None  # type: ignore[assignment]
         detect_execution_mode = None  # type: ignore[assignment]
     if detect_execution_mode is not None and detect_execution_mode(text) == "mouse":
-        if _INCOMPLETE_CLICK_RE.search(text):
+        # Warm vision/cursor during speech, but never fire a vision click from a
+        # partial. Instant matchers below may still early-start complete phrases.
+        try:
+            from .voice_engine import is_utterance_incomplete
+        except Exception:
+            is_utterance_incomplete = None  # type: ignore[assignment]
+        if _INCOMPLETE_CLICK_RE.search(text) or _TRAILING_FUNCTION_WORD_RE.search(text):
             return None
-        return {
-            "kind": "desktop_goal",
-            "goal": text,
-            "narration": text,
-            "intent": text,
-        }
+        if is_utterance_incomplete is not None and is_utterance_incomplete(text):
+            return None
+        mouse_mode = True
+    else:
+        mouse_mode = False
     if try_instant_desktop_action is not None:
         instant = try_instant_desktop_action(text)
         if instant is not None:
             narr, _acts = instant
             return {"kind": "instant", "goal": text, "narration": narr, "intent": text}
+    if mouse_mode:
+        return None
     if try_smart_app_or_url_launch is not None:
         smart = try_smart_app_or_url_launch(text)
         if smart is not None:
@@ -143,16 +158,58 @@ class EarlyStartController:
         self._agree = 0
         self._fired_plan: Optional[Dict[str, Any]] = None
         self._proc: Any = None
+        self._lock = threading.Lock()
+        self._runner_done = threading.Event()
+        self._runner_done.set()
+        self._in_flight_key = ""
+        self._plan_seq = 0
+        self._fired_seq = 0
+        self._fired_gen = 0
+        self._utterance_gen = 0
+        self.last_result: Any = None
+        self.last_narration = ""
+
+    @property
+    def fired_seq(self) -> int:
+        """Sequence of the plan that is currently fired, or 0 when none is."""
+        return int(self._fired_seq)
+
+    @property
+    def fired_gen(self) -> int:
+        """Utterance generation stamped on the fired plan, or 0 when none is."""
+        return int(self._fired_gen)
+
+    def set_utterance_gen(self, generation: int) -> None:
+        """Record which spoken utterance later fires should be stamped with."""
+        self._utterance_gen = int(generation)
 
     def reset(self) -> None:
-        self._fired.clear()
-        self._pending_key = ""
-        self._agree = 0
-        self._fired_plan = None
-        self._proc = None
+        self.wait_for_runner()
+        with self._lock:
+            self._fired.clear()
+            self._pending_key = ""
+            self._agree = 0
+            self._fired_plan = None
+            self._fired_seq = 0
+            self._fired_gen = 0
+            self._proc = None
+            self._in_flight_key = ""
+            self.last_result = None
+            self.last_narration = ""
+
+    def wait_for_runner(self, timeout: float = 30.0) -> bool:
+        """Wait until an in-flight early action finishes."""
+        return bool(self._runner_done.wait(timeout))
 
     def covers(self, goal: str) -> bool:
         """True when the fired early-start plan still matches ``goal``."""
+        if self._in_flight_key:
+            current = classify_early_start(goal)
+            probe = current or {"goal": goal, "kind": "desktop_goal"}
+            return _plan_key(probe) == self._in_flight_key or (
+                re.sub(r"[^a-z0-9]+", " ", str(goal or "").lower()).strip()
+                == re.sub(r"[^a-z0-9]+", " ", str((self._fired_plan or {}).get("goal") or "").lower()).strip()
+            )
         if self._fired_plan is None:
             return False
         current = classify_early_start(goal)
@@ -171,6 +228,8 @@ class EarlyStartController:
         proc = self._proc
         self._proc = None
         self._fired_plan = None
+        self._fired_seq = 0
+        self._fired_gen = 0
         self._fired.clear()
         if proc is None:
             return
@@ -209,22 +268,60 @@ class EarlyStartController:
                 self._on_reticle(str(plan.get("app") or plan.get("goal") or "target")[:40])
             except Exception:
                 _log.debug("early-start reticle callback failed", exc_info=True)
+        # Publish the plan before the runner so a final transcript can wait
+        # instead of starting a second desktop action.
+        self._fired.add(key)
+        self._fired_plan = plan
+        self._plan_seq += 1
+        self._fired_seq = self._plan_seq
+        self._fired_gen = int(self._utterance_gen)
+        self._in_flight_key = key
+        self._runner_done.clear()
+        result: Any = None
         try:
             if plan.get("kind") in ("instant", "desktop_goal"):
                 if self._action_runner is None:
+                    self._clear_failed_fire(key)
                     return None
-                self._action_runner(str(plan.get("goal") or partial))
+                result = self._action_runner(str(plan.get("goal") or partial))
             else:
                 argv = list(plan.get("argv") or []) or (_argv_for(plan) or [])
                 if not argv:
+                    self._clear_failed_fire(key)
                     return None
                 launched = self._launcher(argv)
                 self._proc = launched
+                result = launched
         except Exception:
+            self._clear_failed_fire(key)
             return None
-        self._fired.add(key)
-        self._fired_plan = plan
+        finally:
+            self._in_flight_key = ""
+            self._runner_done.set()
+        self.last_result = result
+        self.last_narration = str(plan.get("narration") or "")
+        if _early_result_failed(result):
+            self._clear_failed_fire(key)
+            return None
         return plan
+
+    def _clear_failed_fire(self, key: str) -> None:
+        self._fired.discard(key)
+        self._fired_plan = None
+        self._fired_seq = 0
+        self._fired_gen = 0
+        self._proc = None
+
+
+def _early_result_failed(result: Any) -> bool:
+    """True when an action runner reported failure without raising."""
+    if result is None:
+        return False
+    ok = getattr(result, "ok", None)
+    if ok is False:
+        return True
+    exit_code = getattr(result, "exit_code", None)
+    return exit_code not in (None, 0)
 
 
 def _argv_for(plan: Dict[str, Any]) -> Optional[List[str]]:

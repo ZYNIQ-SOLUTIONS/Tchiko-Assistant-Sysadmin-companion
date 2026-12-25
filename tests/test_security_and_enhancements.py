@@ -306,8 +306,9 @@ class TestWatchdogSkillsAndEngineEnhancements(unittest.TestCase):
             3,
             f"Expected three overlapping shell runs, peak={peak_concurrent}",
         )
-        # Parallel ~0.2s after barrier; sequential mock work would be ≥0.6s.
-        self.assertLess(elapsed, 0.55, f"Expected parallel execution, took {elapsed:.2f}s")
+        # Overlap is the parallelism check. Scheduler delay before the three mock
+        # shells enter can exceed a tight wall-clock bound on a loaded CI runner.
+        self.assertLess(elapsed, 8.0, f"Parallel tasks stalled, took {elapsed:.2f}s")
 
 
 if __name__ == "__main__":

@@ -165,6 +165,69 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+_CACHED_DESKTOP_SIZE: Optional[Tuple[int, int]] = None
+
+
+def get_desktop_size() -> Tuple[int, int]:
+    """Return the full desktop size used to restore the system pointer."""
+    global _CACHED_DESKTOP_SIZE
+    if threading.current_thread() is threading.main_thread():
+        try:
+            import gi
+
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gdk
+
+            display = Gdk.Display.get_default()
+            if display is not None:
+                screen = display.get_default_screen()
+                if screen is not None:
+                    width = int(screen.get_width())
+                    height = int(screen.get_height())
+                    if width > 200 and height > 200:
+                        _CACHED_DESKTOP_SIZE = (width, height)
+                        return _CACHED_DESKTOP_SIZE
+        except Exception:
+            _log.debug("GDK desktop size query failed", exc_info=True)
+    if _CACHED_DESKTOP_SIZE is not None:
+        return _CACHED_DESKTOP_SIZE
+    if shutil.which("xrandr"):
+        try:
+            out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+            m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+            if m:
+                width, height = int(m.group(1)), int(m.group(2))
+                if width > 200 and height > 200:
+                    _CACHED_DESKTOP_SIZE = (width, height)
+                    return _CACHED_DESKTOP_SIZE
+        except Exception:
+            _log.debug("xrandr desktop size query failed", exc_info=True)
+    return get_screen_size()
+
+
+def unpack_gdk_pointer_xy(pos: Any) -> Optional[Tuple[float, float]]:
+    """Parse Gdk.Device.get_position() / get_pointer() into ``(x, y)`` pixels.
+
+    GTK3 ``Device.get_position`` returns ``(screen, x, y)``. Some bindings
+    return ``(x, y)``. A four-tuple is treated as ``(screen_or_window, x, y, …)``.
+    """
+    if pos is None:
+        return None
+    if not isinstance(pos, (tuple, list)):
+        return None
+    n = len(pos)
+    try:
+        if n == 2:
+            x, y = pos[0], pos[1]
+        elif n >= 3:
+            x, y = pos[1], pos[2]
+        else:
+            return None
+        return float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+
+
 _TERMINAL_KEYWORDS = (
     "terminal", "ptyxis", "kitty", "alacritty", "konsole", "terminator",
     "wezterm", "tilix", "xterm", "gnome-terminal", "bash", "zsh",
@@ -637,26 +700,60 @@ class DesktopInputController:
             except Exception:
                 pass
 
-    def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
-        """Best-effort current system pointer in 0..1, or None if unknown."""
-        sw, sh = get_screen_size()
-        if sw < 2 or sh < 2:
-            return None
+    def _read_gdk_pointer_xy(self) -> Optional[Tuple[float, float]]:
+        """Read the GTK pointer. Call only from the GTK main thread."""
         try:
             from gi.repository import Gdk  # type: ignore[import-not-found]
 
             display = Gdk.Display.get_default()
-            if display is not None:
-                seat = display.get_default_seat()
-                pointer = seat.get_pointer() if seat is not None else None
-                if pointer is not None:
-                    _win, x, y, _mods = pointer.get_position()
-                    return (
-                        max(0.0, min(1.0, float(x) / float(sw))),
-                        max(0.0, min(1.0, float(y) / float(sh))),
-                    )
+            if display is None:
+                return None
+            seat = display.get_default_seat()
+            pointer = seat.get_pointer() if seat is not None else None
+            if pointer is None:
+                return None
+            return unpack_gdk_pointer_xy(pointer.get_position())
         except Exception:
             _log.debug("GDK pointer query failed", exc_info=True)
+            return None
+
+    def _read_gdk_pointer_xy_on_main(self) -> Optional[Tuple[float, float]]:
+        """Ask the GTK main thread for the pointer, then wait briefly for the answer."""
+        done = threading.Event()
+        box: Dict[str, Optional[Tuple[float, float]]] = {}
+
+        def _read() -> bool:
+            box["xy"] = self._read_gdk_pointer_xy()
+            done.set()
+            return False
+
+        try:
+            from gi.repository import GLib
+
+            GLib.idle_add(_read)
+        except Exception:
+            _log.debug("GDK pointer main-thread schedule failed", exc_info=True)
+            return None
+        if not done.wait(0.3):
+            _log.debug("GDK pointer main-thread query timed out")
+            return None
+        return box.get("xy")
+
+    def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
+        """Best-effort current system pointer in 0..1, or None if unknown."""
+        sw, sh = get_desktop_size()
+        if sw < 2 or sh < 2:
+            return None
+        if threading.current_thread() is threading.main_thread():
+            xy = self._read_gdk_pointer_xy()
+        else:
+            xy = self._read_gdk_pointer_xy_on_main()
+        if xy is not None:
+            x, y = xy
+            return (
+                max(0.0, min(1.0, float(x) / float(sw))),
+                max(0.0, min(1.0, float(y) / float(sh))),
+            )
         if shutil.which("xdotool"):
             try:
                 out = subprocess.check_output(
@@ -680,11 +777,17 @@ class DesktopInputController:
         """Snap the system pointer back without moving the red overlay."""
         nx = max(0.0, min(1.0, float(nx)))
         ny = max(0.0, min(1.0, float(ny)))
-        sw, sh = get_screen_size()
+        sw, sh = get_desktop_size()
         px, py = int(nx * sw), int(ny * sh)
         try:
             if self.backend == "uinput":
-                self._uinput.move_norm(nx, ny, duration=0.0)
+                # Restore the saved desktop pixel, then keep uinput's last position in sync.
+                if shutil.which("xdotool"):
+                    subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
+                if self._uinput is not None:
+                    self._uinput.move_norm(nx, ny, duration=0.0)
+                    self._uinput._cur_x = nx
+                    self._uinput._cur_y = ny
                 return
             if self.backend == "xdotool":
                 subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
@@ -1535,7 +1638,7 @@ class DesktopVisionAgent:
                             return ToolResult(ok=True, title="Playwright DOM", output=str(info), exit_code=0)
             except Exception:
                 _log.debug("Playwright DOM shortcut failed", exc_info=True)
-        if bool(dc_cfg.get("use_atspi_invoke", False)) or bool(dc_cfg.get("show_virtual_cursor", False)):
+        if bool(dc_cfg.get("use_atspi_invoke", False)):
             try:
                 sw, sh = get_screen_size()
                 _title, elements = self.ui_tree.snapshot_active_window(sw, sh)
@@ -1943,7 +2046,7 @@ class DesktopVisionAgent:
         self._controller.preserve_system_pointer = red_cursor
         if red_cursor:
             self._controller._emit_cursor("show", 0.5, 0.5, "live")
-        use_atspi_invoke = (bool(dc_cfg.get("use_atspi_invoke", False)) or red_cursor) and not is_remote
+        use_atspi_invoke = bool(dc_cfg.get("use_atspi_invoke", False)) and not is_remote
         start_t = time.monotonic()
         upgrade = getattr(self, "live_upgrade", None)
         if upgrade is not None:

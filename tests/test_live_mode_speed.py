@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -143,19 +144,59 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
         self.assertIsNone(classify_early_start("delete the file"))
         self.assertIsNone(classify_early_start("sudo rm -rf /tmp/x"))
 
-    def test_complete_mouse_partial_early_starts_desktop_goal(self) -> None:
+    def test_mouse_partials_do_not_early_start_vision_clicks(self) -> None:
         self.assertIsNone(classify_early_start("click on the"))
-        plan = classify_early_start("click on the settings icon")
-        self.assertIsNotNone(plan)
-        assert plan is not None
-        self.assertEqual(plan["kind"], "desktop_goal")
+        self.assertIsNone(classify_early_start("click on the settings"))
+        self.assertIsNone(classify_early_start("click on the settings icon"))
+        self.assertIsNone(classify_early_start("click open firefox"))
         ran: list[str] = []
         ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
         self.assertIsNone(ctl.consider("click on the settings icon"))
-        fired = ctl.consider("click on the settings icon")
+        self.assertIsNone(ctl.consider("click on the settings icon"))
+        self.assertEqual(ran, [])
+        self.assertFalse(ctl.covers("click on the settings icon"))
+
+    def test_agreed_instant_covers_final_transcript(self) -> None:
+        ran: list[str] = []
+        ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
+        self.assertIsNone(ctl.consider("scroll down"))
+        fired = ctl.consider("scroll down")
         self.assertIsNotNone(fired)
-        self.assertEqual(ran, ["click on the settings icon"])
-        self.assertTrue(ctl.covers("click on the settings icon"))
+        self.assertEqual(ran, ["scroll down"])
+        self.assertTrue(ctl.covers("scroll down"))
+        self.assertGreater(ctl.fired_seq, 0)
+        ctl.reset()
+        self.assertEqual(ctl.fired_seq, 0)
+        self.assertFalse(ctl.covers("scroll down"))
+        self.assertIsNone(ctl.consider("scroll down"))
+        fired_again = ctl.consider("scroll down")
+        self.assertIsNotNone(fired_again)
+        self.assertEqual(ran, ["scroll down", "scroll down"])
+
+    def test_failed_early_action_does_not_cover_final_transcript(self) -> None:
+        failed = type("R", (), {"ok": False, "exit_code": 1, "output": "nope"})()
+        ctl = EarlyStartController(action_runner=lambda _goal: failed)
+        self.assertIsNone(ctl.consider("scroll down"))
+        self.assertIsNone(ctl.consider("scroll down"))
+        self.assertFalse(ctl.covers("scroll down"))
+
+    def test_in_flight_early_action_covers_final_transcript(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow(_goal: str) -> None:
+            started.set()
+            release.wait(2)
+
+        ctl = EarlyStartController(action_runner=_slow)
+        self.assertIsNone(ctl.consider("scroll down"))
+        worker = threading.Thread(target=lambda: ctl.consider("scroll down"))
+        worker.start()
+        self.assertTrue(started.wait(1))
+        self.assertTrue(ctl.covers("scroll down"))
+        release.set()
+        worker.join(2)
+        self.assertTrue(ctl.covers("scroll down"))
 
     def test_smart_launcher_phrase_is_eligible_after_agreement(self) -> None:
         launched: List[List[str]] = []
@@ -393,6 +434,267 @@ class TestVoiceEngineActionableFlush(unittest.TestCase):
             engine._handle_captured_pcm(b"\x00\x00" * 1600)
         self.assertEqual(flushed, [])
         self.assertTrue(engine._turn_coalescer.pending_text)
+
+
+class TestSupersededEarlyStartSettle(unittest.TestCase):
+    def _app(self) -> Any:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app._early_owner_turn = 4
+        app._early_owner_seq = 0
+        app._early_owner_gen = 0
+        app.engine = SimpleNamespace(desktop_agent=SimpleNamespace(_cancel_seq=7))
+        app.live_mode = SimpleNamespace(upgrade=None)
+        app.voice_engine = SimpleNamespace(set_agent_busy=lambda *_a, **_k: None)
+        return app
+
+    def test_settle_does_not_retry_after_newer_turn(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        retries: list[str] = []
+        resets: list[str] = []
+
+        early = SimpleNamespace(
+            wait_for_runner=lambda: setattr(app, "_live_voice_turn", 5),
+            covers=lambda _transcript: False,
+            reset=lambda: resets.append("reset"),
+            last_result=None,
+            last_narration="",
+            cancel_fired=lambda: None,
+        )
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app._run_matched_live_desktop = lambda transcript, *_a, **_k: retries.append(transcript)
+
+        settled = app._settle_covered_early_start("scroll down", upgrade, 7, True, 4)
+        self.assertFalse(settled)
+        self.assertEqual(retries, [])
+        self.assertEqual(resets, ["reset"])
+
+    def test_superseded_settle_keeps_plan_owned_by_newer_desktop_turn(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        resets: list[str] = []
+
+        def _wait() -> None:
+            app._live_voice_turn = 5
+            app._early_owner_turn = 5
+
+        early = SimpleNamespace(
+            wait_for_runner=_wait,
+            covers=lambda _transcript: False,
+            reset=lambda: resets.append("reset"),
+            last_result=None,
+            last_narration="",
+            cancel_fired=lambda: None,
+        )
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app._run_matched_live_desktop = lambda *_a, **_k: None
+
+        settled = app._settle_covered_early_start("scroll down", upgrade, 7, True, 4)
+        self.assertFalse(settled)
+        self.assertEqual(resets, [])
+
+    def test_talk_after_superseded_run_clears_fired_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        app = self._app()
+        app._early_owner_seq = 1
+        app._live_voice_turn = 5
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertFalse(early.covers("scroll down"))
+
+    def test_newer_desktop_turn_keeps_its_fired_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        app = self._app()
+        app._live_voice_turn = 5
+        app._early_owner_turn = 5
+        app._early_owner_seq = 1
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertTrue(early.covers("scroll down"))
+
+    def test_abandoned_planner_claim_releases_leftover_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController()
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 3
+        app = self._app()
+        app._early_owner_seq = 3
+        upgrade = SimpleNamespace(
+            early=early,
+            finish_speech_timer=lambda: None,
+            speech_timer=SimpleNamespace(mark_planner=lambda: None),
+        )
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+        app._live_voice_turn = 5
+
+        app._claim_early_owner(5, upgrade)
+        app._live_voice_turn = 6
+        app._release_unowned_early_start(upgrade, 5)
+        self.assertFalse(early.covers("scroll down"))
+        self.assertIsNone(app._early_owner_turn)
+
+    def test_superseded_cleanup_keeps_newer_partial_plan(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        early._fired_gen = 1
+        early._plan_seq = 1
+        app = self._app()
+        app._early_owner_seq = 1
+        app._early_owner_gen = 1
+        upgrade = SimpleNamespace(early=early, utterance_gen=1, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "open firefox",
+            "app": "firefox",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 2
+        early._fired_gen = 2
+        app._live_voice_turn = 5
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertTrue(early.covers("open firefox"))
+        self.assertEqual(early.fired_seq, 2)
+        self.assertEqual(early.fired_gen, 2)
+
+    def test_late_same_utterance_partial_is_cleared_on_cleanup(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "scroll down",
+            "app": "",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 1
+        early._fired_gen = 1
+        early._plan_seq = 1
+        app = self._app()
+        app._early_owner_seq = 1
+        app._early_owner_gen = 1
+        upgrade = SimpleNamespace(early=early, utterance_gen=1, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+
+        # A late partial of the same utterance fires after the claim snapshot.
+        early._fired_seq = 2
+        early._fired_gen = 1
+        app._live_voice_turn = 4
+
+        app._release_unowned_early_start(upgrade, 4)
+        self.assertFalse(early.covers("scroll down"))
+        self.assertEqual(early.fired_seq, 0)
+
+    def test_late_claim_does_not_adopt_next_utterance_generation(self) -> None:
+        from types import SimpleNamespace
+
+        from tchiko.early_start import EarlyStartController
+
+        early = EarlyStartController(action_runner=lambda _goal: None)
+        early._fired_plan = {
+            "kind": "desktop_goal",
+            "goal": "open firefox",
+            "app": "firefox",
+            "url": "",
+            "argv": [],
+        }
+        early._fired_seq = 2
+        early._fired_gen = 2
+        app = self._app()
+        upgrade = SimpleNamespace(early=early, utterance_gen=2, finish_speech_timer=lambda: None)
+        app.live_mode = SimpleNamespace(upgrade=upgrade)
+        app._live_voice_turn = 5
+
+        app._claim_early_owner(4, upgrade, 1)
+        self.assertEqual(app._early_owner_gen, 1)
+        app._release_unowned_early_start(upgrade, 4)
+        self.assertTrue(early.covers("open firefox"))
+        self.assertEqual(early.fired_gen, 2)
+
+    def test_matched_run_stops_when_settle_is_superseded(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        ran: list[str] = []
+        cancelled: list[str] = []
+
+        def _settle(*_a: Any, **_k: Any) -> bool:
+            app._live_voice_turn = 5
+            return False
+
+        early = SimpleNamespace(
+            covers=lambda _transcript: True,
+            cancel_fired=lambda: cancelled.append("cancel"),
+            reset=lambda: None,
+        )
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(early=early, finish_speech_timer=lambda: None))
+        app._settle_covered_early_start = _settle  # type: ignore[method-assign]
+        app.engine.desktop_agent.run_goal = lambda transcript, *_a, **_k: ran.append(transcript)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertEqual(ran, [])
+        self.assertEqual(cancelled, [])
 
 
 if __name__ == "__main__":

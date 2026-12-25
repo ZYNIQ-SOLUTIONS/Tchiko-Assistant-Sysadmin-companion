@@ -973,6 +973,8 @@ class TchikoVoiceEngine:
         self.on_speech_onset: Optional[Callable[[], None]] = None
         self.live_upgrade = None
         self.speech_timer = None
+        self.last_turn_utterance_gen = 0
+        self._pending_utterance_gens: List[int] = []
         self._partial_stt_lock = threading.Lock()
         self._silero = None
         self._barge_detector = None
@@ -1222,6 +1224,8 @@ class TchikoVoiceEngine:
         self._active = False
         self._stop_event.set()
         self._turn_coalescer.clear()
+        self._pending_utterance_gens.clear()
+        self.last_turn_utterance_gen = 0
         self._terminate_recorder()
         self.stop_speaking()
         self._listen_gen += 1
@@ -1413,7 +1417,6 @@ class TchikoVoiceEngine:
                         pre_buf.append(chunk)
                         if silero_hit or barge_chunks >= 6:  # 120ms clear human voice over speaker
                             self.stop_speaking()
-                            self._turn_coalescer.notify_speech_started()
                             barge_chunks = 0
                             onset_chunks = 0
                             in_speech = True
@@ -1422,6 +1425,7 @@ class TchikoVoiceEngine:
                             silence_chunks = 0
                             partial_ms = 0
                             self._emit_state("hearing", "Listening (interrupted)…")
+                            self._begin_heard_speech()
                             continue
                     else:
                         barge_chunks = 0
@@ -1454,13 +1458,6 @@ class TchikoVoiceEngine:
                     if silero_speech or is_voice_like_frame(rms, zcr, threshold):
                         onset_chunks += 1
                         if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
-                            self._turn_coalescer.notify_speech_started()
-                            timer = getattr(self, "speech_timer", None)
-                            if timer is not None:
-                                try:
-                                    timer.mark_speech_onset()
-                                except Exception:
-                                    pass
                             in_speech = True
                             onset_chunks = 0
                             speech_frames = list(pre_buf)
@@ -1468,12 +1465,7 @@ class TchikoVoiceEngine:
                             silence_chunks = 0
                             partial_ms = 0
                             self._emit_state("hearing", "Hearing you…")
-                            onset_cb = self.on_speech_onset
-                            if onset_cb is not None:
-                                try:
-                                    onset_cb()
-                                except Exception:
-                                    _log.debug("speech onset callback failed", exc_info=True)
+                            self._begin_heard_speech()
                     else:
                         onset_chunks = 0
                 else:
@@ -1600,10 +1592,48 @@ class TchikoVoiceEngine:
         tail = norm_last[-120:]
         return norm_t in tail
 
+    def _current_utterance_gen(self) -> int:
+        """Return the live-upgrade generation for the utterance now ending."""
+        upgrade = self.live_upgrade
+        if upgrade is None:
+            return 0
+        return int(getattr(upgrade, "utterance_gen", 0) or 0)
+
+    def _finish_utterance(self, generation: int) -> None:
+        """Close early-start partials for ``generation`` after its final text."""
+        upgrade = self.live_upgrade
+        finish = getattr(upgrade, "finish_utterance", None) if upgrade is not None else None
+        if not callable(finish):
+            return
+        try:
+            finish(int(generation))
+        except Exception:
+            _log.debug("utterance finish hook failed", exc_info=True)
+
+    def _begin_heard_speech(self) -> None:
+        """Open the next utterance for normal speech onset and for barge-in."""
+        self._turn_coalescer.notify_speech_started()
+        timer = getattr(self, "speech_timer", None)
+        if timer is not None:
+            try:
+                timer.mark_speech_onset()
+            except Exception:
+                _log.debug("speech onset timer mark failed", exc_info=True)
+        onset_cb = self.on_speech_onset
+        if onset_cb is None:
+            return
+        try:
+            onset_cb()
+        except Exception:
+            _log.debug("speech onset callback failed", exc_info=True)
+
     def _dispatch_combined_turn(self, combined_text: str) -> None:
         """Deliver a complete, coalesced user turn to `on_transcript`."""
         if not combined_text or not self._active:
             return
+        if self._pending_utterance_gens:
+            self.last_turn_utterance_gen = int(self._pending_utterance_gens[-1])
+            self._pending_utterance_gens.clear()
         timer = getattr(self, "speech_timer", None)
         if timer is not None:
             try:
@@ -1647,6 +1677,10 @@ class TchikoVoiceEngine:
             return
 
         text = normalize_transcript(raw_text)
+        # Capture the generation before the final text is offered as a partial.
+        # That callback can block in run_goal, and the next utterance may start
+        # before this handler returns.
+        finished_gen = self._current_utterance_gen()
         if text and self.on_partial_transcript is not None:
             try:
                 self.on_partial_transcript(text)
@@ -1662,13 +1696,17 @@ class TchikoVoiceEngine:
             self._turn_coalescer.notify_speech_ended_no_text()
             return
 
+        self._finish_utterance(finished_gen)
+
         # Instant voice controls ("stop talking", "stop desktop control", "repeat that") execute immediately
         if detect_instant_voice_control(text) is not None:
             self._turn_coalescer.clear()
+            self._pending_utterance_gens = [finished_gen]
             self._dispatch_combined_turn(text)
             return
 
         # Buffer first so a trailing fragment can still join an unfinished turn.
+        self._pending_utterance_gens.append(finished_gen)
         self._turn_coalescer.add_segment(text)
         pending = self._turn_coalescer.pending_text
         if pending and is_complete_actionable_live_transcript(pending):
