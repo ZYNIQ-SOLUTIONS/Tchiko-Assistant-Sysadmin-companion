@@ -204,6 +204,7 @@ class RemoteControlService:
         self._screen_fps = 4.0
         self._last_screen_hash = ""
         self._live_tts_epoch = 0
+        self._noca_busy_epoch: Optional[int] = None
         self._last_rc_spoken_text = ""
         if live_mode is not None:
             self.attach_live_mode(live_mode, voice_engine)
@@ -853,6 +854,7 @@ class RemoteControlService:
                 self._live_tts_epoch += 1
                 self._cancel_pending_approvals()
                 self._busy = False
+                self._noca_busy_epoch = None
             self._emit_status()
 
     def _cancel_pending_approvals(self) -> None:
@@ -1268,6 +1270,18 @@ class RemoteControlService:
                 {"type": "live_tts_done", "utterance_id": utterance_id, "text": clean},
             )
 
+    async def _wait_for_live_busy_slot(self, my_epoch: int, timeout: float = 20.0) -> bool:
+        """Wait for a superseded NOCA turn to release the host, if this utterance is still current."""
+        deadline = time.monotonic() + timeout
+        while (
+            self._busy
+            and self._noca_busy_epoch is not None
+            and my_epoch == self._live_tts_epoch
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        return my_epoch == self._live_tts_epoch
+
     async def _process_live_voice_utterance(self, client: ActiveClient, msg: Dict[str, Any]) -> None:
         """Process a push-to-talk voice utterance sent from Tchiko RC Live Mode."""
         uid = str(msg.get("utterance_id") or secrets.token_hex(4))
@@ -1326,9 +1340,16 @@ class RemoteControlService:
             )
             return
         if ctrl == "stop_desktop":
+            current = my_epoch == self._live_tts_epoch
+            if current:
+                self._live_tts_epoch += 1
+            confirm_epoch = self._live_tts_epoch
             self.engine.stop_desktop_control()
             ve.stop_speaking()
-            await self._stream_rc_tts_async(client, "Stopped desktop control.", uid, my_epoch, speak_on_host=speak_on_host)
+            if current:
+                await self._stream_rc_tts_async(
+                    client, "Stopped desktop control.", uid, confirm_epoch, speak_on_host=speak_on_host
+                )
             return
         if ctrl == "repeat_last":
             last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
@@ -1362,7 +1383,78 @@ class RemoteControlService:
                 await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
                 return
 
-        # 3. Actionable task (or fallback if local casual model is offline) -> full agent pipeline
+        # 3. Optional NOCA path for unmatched tasks only
+        from tchiko.voice_engine import matched_live_desktop_command
+
+        offer_noca = intent != "talk" and not matched_live_desktop_command(text)
+        if offer_noca:
+            try:
+                from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+
+                if noca_experiment_enabled() and my_epoch == self._live_tts_epoch:
+                    if not await self._wait_for_live_busy_slot(my_epoch):
+                        return
+                    if self._busy:
+                        await self._send_encrypted(
+                            client,
+                            {
+                                "type": "live_voice_stage",
+                                "utterance_id": uid,
+                                "stage": "busy",
+                                "detail": "Still finishing previous task…",
+                            },
+                        )
+                        return
+                    self._busy = True
+                    self._noca_busy_epoch = my_epoch
+                    try:
+                        outcome = await asyncio.to_thread(
+                            try_noca_live_command,
+                            text,
+                            should_continue=lambda: my_epoch == self._live_tts_epoch,
+                        )
+                    finally:
+                        if self._noca_busy_epoch == my_epoch:
+                            self._busy = False
+                            self._noca_busy_epoch = None
+                    if my_epoch != self._live_tts_epoch or client.ws.closed:
+                        return
+                    if outcome.handled:
+                        spoken = (outcome.output or "Done.").splitlines()[0][:180]
+                        try:
+                            self.engine.record_turn("user", text)
+                            self.engine.record_turn("assistant", outcome.output or spoken)
+                            await self._send_encrypted(
+                                client,
+                                {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()},
+                            )
+                            await self._send_encrypted(
+                                client,
+                                {
+                                    "type": "reply_complete",
+                                    "text": outcome.output or spoken,
+                                    "tools": 0,
+                                    "elapsed_sec": 0.1,
+                                    "cwd": self._display_cwd(),
+                                    "ts": _now_hm(),
+                                },
+                            )
+                            await self._stream_rc_tts_async(
+                                client, spoken, uid, my_epoch, speak_on_host=speak_on_host
+                            )
+                        except Exception:
+                            # The NOCA task already ran; do not start the local agent for the same transcript.
+                            pass
+                        return
+                    if outcome.reason == "live turn superseded":
+                        return
+            except Exception:
+                # NOCA could not take the command, so the current agent path can continue.
+                pass
+
+        # 4. Actionable task (or fallback if local casual model is offline) -> full agent pipeline
+        if not await self._wait_for_live_busy_slot(my_epoch):
+            return
         if self._busy:
             await self._send_encrypted(
                 client,
@@ -1792,6 +1884,7 @@ class RemoteControlService:
             return
 
         self._busy = True
+        self._noca_busy_epoch = None
         self._reply_started = time.monotonic()
         self._reply_tools = 0
         self._agent_status = "thinking"
@@ -1995,10 +2088,13 @@ class RemoteControlService:
         live_enabled_patch: Optional[bool] = None
         if isinstance(patch.get("live_mode"), dict):
             lmp = patch["live_mode"]
+            live_cfg = self.config.data.setdefault("live_mode", {})
             if "enabled" in lmp:
                 live_enabled_patch = bool(lmp["enabled"])
-                self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
+                live_cfg["enabled"] = live_enabled_patch
                 self.config.data.setdefault("voice", {})["enabled"] = live_enabled_patch
+            if lmp.get("command_path") in ("current", "noca"):
+                live_cfg["command_path"] = str(lmp["command_path"])
 
         if isinstance(patch.get("voice"), dict):
             vp = patch["voice"]
@@ -2009,6 +2105,8 @@ class RemoteControlService:
                 self.config.data.setdefault("live_mode", {})["enabled"] = live_enabled_patch
             if vp.get("backend") in ("auto", "vllm", "ollama"):
                 vc["backend"] = vp["backend"]
+            if vp.get("speech_path") in ("local", "gemini"):
+                vc["speech_path"] = str(vp["speech_path"])
             if vp.get("model") in VOICE_MODELS:
                 vc["model"] = vp["model"]
             valid_voices = {k for k, _lbl in VOICE_CHOICES}
@@ -2133,10 +2231,12 @@ class RemoteControlService:
             "ghost_widget": data.get("ghost_widget", {}),
             "live_mode": {
                 "enabled": live_on,
+                "command_path": str(lm.get("command_path") or "current"),
             },
             "voice": {
                 "enabled": live_on,
                 "backend": str(vc.get("backend") or "auto"),
+                "speech_path": str(vc.get("speech_path") or "local"),
                 "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
                 "vllm_tts_url": configured_vllm_tts_url(vc),

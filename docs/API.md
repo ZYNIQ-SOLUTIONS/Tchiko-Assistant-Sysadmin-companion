@@ -22,6 +22,15 @@
 - `ensure_tls_cert(cert_dir, extra_ips=None, custom_cert=None, custom_key=None)` & `provision_acme_cert(domain, email)` — Custom/Let's Encrypt and self-signed TLS management.
 - `RemoteControlService.revoke_pairing_session()` & `compute_device_fingerprint(device_name, peer_pubkey_hex)` — Session revocation, device fingerprinting, and per-IP pairing rate limiting.
 
+## `tchiko.noca_live`
+- `noca_experiment_enabled()` — True when Settings `live_mode.command_path` is `noca` or `TCHIKO_LIVE_NOCA` is set.
+- `probe_noca_runtime()` — Reports whether documented `noca` commands can run. Does not start a task.
+- `try_noca_live_command(query, should_continue=None)` — Starts a documented `noca task start` only when the flag and runtime are ready. Returns `handled=False` when start itself fails. After start succeeds, later CLI errors, timeouts, approval waits, and superseded turns stay `handled=True` so the same transcript is not run again.
+
+## `tchiko.gemini_speech`
+- `gemini_speech_enabled()` — True when Settings `voice.speech_path` is `gemini` or `TCHIKO_LIVE_GEMINI_SPEECH` is set.
+- `transcribe_wav(wav_bytes)` / `synthesize_wav(text)` — Call Gemini Interactions (`POST /v1beta/interactions`) only when the flag is on and `GEMINI_API_KEY` is in the environment.
+
 ## `tchiko.live_monitor`
 - `probe_live_requirements(config_data=None, runtime=None)` — Returns the Live Mode requirement rows shown in the Chat monitor.
 - `record_live_step(kind, text)` — Appends one Live Mode step to the process-wide log.

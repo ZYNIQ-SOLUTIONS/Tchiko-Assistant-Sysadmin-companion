@@ -107,6 +107,16 @@ memory go through secret redaction, including standalone JWTs. Screenshots are
 used for verification in memory and are not written into the telemetry table.
 The table has no automatic retention window.
 
+## Optional NOCA experiment
+
+Unmatched Live Mode tasks can be handed to NVIDIA NOCA when Settings →
+Live Mode command path is **NVIDIA NOCA**, or when `TCHIKO_LIVE_NOCA=1`,
+and a linked sandbox is configured. The default path is unchanged when
+that choice is **Current matcher and agent**. Speech path **Gemini STT and
+TTS** (or `TCHIKO_LIVE_GEMINI_SPEECH=1`) tries Gemini before the local
+voice servers when `GEMINI_API_KEY` is already in the environment. NOCA
+itself does not provide STT or TTS. See [`NOCA_LIVE_MODE.md`](NOCA_LIVE_MODE.md).
+
 ## Fast path for matched voice commands
 
 When Live Mode is on, a finished transcript that already matches

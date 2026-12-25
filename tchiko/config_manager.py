@@ -217,6 +217,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "early_start": True,
         "vision_fps": 4,
         "telemetry": True,
+        "command_path": "current",
     },
     "voice": {
         "enabled": False,
@@ -247,6 +248,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "stream_tts": True,
         "llm_acks": False,
         "prefer_tchiko_response_tag": True,
+        "speech_path": "local",
     },
     "desktop_control": {
         "enabled": True,

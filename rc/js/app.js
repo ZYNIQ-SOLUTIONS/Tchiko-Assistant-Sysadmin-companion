@@ -812,6 +812,8 @@ class TchikoRCApp {
     fillSelect('set-net-access', ACCESS_CHOICES);
     fillSelect('set-model', MODELS.map((m) => [m, m]));
     fillSelect('set-voice-backend', [['auto', 'Auto'], ['vllm', 'vLLM'], ['ollama', 'Ollama']]);
+    fillSelect('set-live-command-path', [['current', 'Current matcher and agent'], ['noca', 'NVIDIA NOCA']]);
+    fillSelect('set-speech-path', [['local', 'Local STT and TTS'], ['gemini', 'Gemini STT and TTS']]);
     this._fillSelect = fillSelect;
 
     // Coat picker
@@ -1412,6 +1414,10 @@ class TchikoRCApp {
       if ($('set-live-enabled')) $('set-live-enabled').checked = liveOn;
       const vc = cfg.voice || {};
       if ($('set-voice-backend') && vc.backend) $('set-voice-backend').value = vc.backend;
+      const commandPath = (cfg.live_mode && cfg.live_mode.command_path) || 'current';
+      if ($('set-live-command-path')) $('set-live-command-path').value = commandPath === 'noca' ? 'noca' : 'current';
+      const speechPath = vc.speech_path || 'local';
+      if ($('set-speech-path')) $('set-speech-path').value = speechPath === 'gemini' ? 'gemini' : 'local';
       if ($('set-voice-model') && vc.model) $('set-voice-model').value = vc.model;
       if ($('set-voice-preset') && vc.voice) $('set-voice-preset').value = vc.voice;
       if ($('set-voice-ack')) $('set-voice-ack').checked = vc.speak_acknowledgements !== false;
@@ -2561,10 +2567,14 @@ class TchikoRCApp {
       this._send({
         type: 'update_config',
         patch: {
-          live_mode: { enabled: Boolean($('set-live-enabled')?.checked) },
+          live_mode: {
+            enabled: Boolean($('set-live-enabled')?.checked),
+            command_path: $('set-live-command-path')?.value || 'current',
+          },
           voice: {
             enabled: Boolean($('set-live-enabled')?.checked),
             backend: $('set-voice-backend')?.value,
+            speech_path: $('set-speech-path')?.value || 'local',
             model: $('set-voice-model')?.value,
             voice: $('set-voice-preset')?.value,
             speak_acknowledgements: Boolean($('set-voice-ack')?.checked),
@@ -2583,7 +2593,7 @@ class TchikoRCApp {
       });
     };
     for (const id of [
-      'set-live-enabled', 'set-voice-backend', 'set-voice-model', 'set-voice-preset',
+      'set-live-enabled', 'set-live-command-path', 'set-speech-path', 'set-voice-backend', 'set-voice-model', 'set-voice-preset',
       'set-voice-ack', 'set-voice-progress', 'set-voice-done', 'set-voice-barge', 'set-voice-wake',
       'set-vision-model', 'set-desktop-backend', 'set-desktop-atspi',
     ]) {
