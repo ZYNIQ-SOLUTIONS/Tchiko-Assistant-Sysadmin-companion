@@ -199,6 +199,7 @@ class TchikoApplication:
         self.config = ConfigManager()
         self.toolkit = LinuxSystemToolkit(self.config)
         self.engine = TchikoAgentEngine(self.config, self.toolkit)
+        self._live_voice_turn = 0
 
         self.remote_service = RemoteControlService(
             config=self.config,
@@ -557,6 +558,7 @@ class TchikoApplication:
             self.voice_engine.stop_speaking()
             return
         if ctrl == "stop_desktop":
+            self._bump_live_voice_turn()
             self.engine.stop_desktop_control()
             self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
             return
@@ -569,6 +571,7 @@ class TchikoApplication:
         if upgrade is not None:
             corrected = upgrade.observe_correction(transcript)
             if corrected:
+                self._bump_live_voice_turn()
                 self.engine.stop_desktop_control()
                 self.voice_engine.speak("Okay, I'll undo that.", blocking=False, interrupt=True)
                 return
@@ -604,6 +607,7 @@ class TchikoApplication:
 
         from tchiko.voice_engine import matched_live_desktop_command
 
+        turn_id = self._bump_live_voice_turn()
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
             upgrade_rt = getattr(self.live_mode, "upgrade", None)
             if upgrade_rt is not None:
@@ -612,7 +616,7 @@ class TchikoApplication:
                         cancel_seq = self.engine.desktop_agent._cancel_seq
                         threading.Thread(
                             target=self._settle_covered_early_start,
-                            args=(transcript, upgrade_rt, cancel_seq, True),
+                            args=(transcript, upgrade_rt, cancel_seq, True, turn_id),
                             daemon=True,
                             name="tchiko-live-early",
                         ).start()
@@ -622,13 +626,15 @@ class TchikoApplication:
             cancel_seq = self.engine.desktop_agent._cancel_seq
             threading.Thread(
                 target=self._run_matched_live_desktop,
-                args=(transcript, cancel_seq),
+                args=(transcript, cancel_seq, turn_id),
                 daemon=True,
                 name="tchiko-live-matched",
             ).start()
             return
 
         def _route_and_execute() -> None:
+            if not self._live_turn_is_current(turn_id):
+                return
             voice_cfg = self.config.data.get("voice", {})
             speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
             speak_done = bool(voice_cfg.get("speak_completions", True))
@@ -636,6 +642,8 @@ class TchikoApplication:
 
             # 2. Understand meaning: is this casual talk (answer locally in ~90ms) or a real task for Gemini?
             intent = self.voice_engine.classify_voice_turn(transcript, history=history)
+            if not self._live_turn_is_current(turn_id):
+                return
             if intent == "talk":
                 stream = (
                     self.voice_engine.start_stream_session()
@@ -674,11 +682,18 @@ class TchikoApplication:
                     upgrade_rt.speech_timer.mark_planner()
                     if upgrade_rt.early.covers(transcript):
                         # Wait off the STT worker; retry the full goal if the early run failed.
-                        if self._settle_covered_early_start(transcript, upgrade_rt, None, False):
+                        if self._settle_covered_early_start(
+                            transcript, upgrade_rt, None, False, turn_id
+                        ):
                             return
-                    upgrade_rt.early.reset()
+                        if not self._live_turn_is_current(turn_id):
+                            return
+                    if self._live_turn_is_current(turn_id):
+                        upgrade_rt.early.reset()
                 except Exception:
                     _log.debug("speech-to-action planner mark failed", exc_info=True)
+            if not self._live_turn_is_current(turn_id):
+                return
             self.voice_engine.set_agent_busy(True)
             self._tchiko_response_spoken = False
             ack_cancel = threading.Event()
@@ -709,27 +724,47 @@ class TchikoApplication:
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
+    def _bump_live_voice_turn(self) -> int:
+        """Advance the live voice turn so a waiting early-start cannot retry a superseded command."""
+        self._live_voice_turn = int(getattr(self, "_live_voice_turn", 0)) + 1
+        return self._live_voice_turn
+
+    def _live_turn_is_current(self, turn_id: Optional[int]) -> bool:
+        return turn_id is None or int(getattr(self, "_live_voice_turn", 0)) == int(turn_id)
+
+    def _cancel_seq_is_current(self, cancel_seq: Optional[int]) -> bool:
+        if cancel_seq is None:
+            return True
+        return int(self.engine.desktop_agent._cancel_seq) == int(cancel_seq)
+
     def _settle_covered_early_start(
         self,
         transcript: str,
         upgrade: object,
         cancel_seq: Optional[int],
         retry_matched: bool,
+        turn_id: Optional[int] = None,
     ) -> bool:
-        """Wait for early start. Present success, or retry the matched desktop goal."""
+        """Wait for early start. Present success, or retry only if this turn is still current."""
         try:
             upgrade.early.wait_for_runner()
         except Exception:
             _log.debug("early-start wait failed", exc_info=True)
+        if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(cancel_seq):
+            return False
         if not upgrade.early.covers(transcript):
             if retry_matched:
-                self._run_matched_live_desktop(transcript, cancel_seq)
+                self._run_matched_live_desktop(transcript, cancel_seq, turn_id)
             return False
-        self._finish_covered_early_start(transcript, upgrade)
+        self._finish_covered_early_start(transcript, upgrade, turn_id)
         return True
 
-    def _finish_covered_early_start(self, transcript: str, upgrade: object) -> None:
+    def _finish_covered_early_start(
+        self, transcript: str, upgrade: object, turn_id: Optional[int] = None
+    ) -> None:
         """Present an early desktop run, then clear the fired plan."""
+        if not self._live_turn_is_current(turn_id):
+            return
         try:
             result = getattr(upgrade.early, "last_result", None)
             narration = str(getattr(upgrade.early, "last_narration", "") or "").strip()
@@ -754,18 +789,30 @@ class TchikoApplication:
         except Exception:
             _log.debug("covered early-start completion failed", exc_info=True)
         finally:
-            try:
-                upgrade.early.reset()
-            except Exception:
-                _log.debug("early-start reset after covered transcript failed", exc_info=True)
+            if self._live_turn_is_current(turn_id):
+                try:
+                    upgrade.early.reset()
+                except Exception:
+                    _log.debug("early-start reset after covered transcript failed", exc_info=True)
 
-    def _run_matched_live_desktop(self, transcript: str, cancel_seq: Optional[int] = None) -> None:
+    def _run_matched_live_desktop(
+        self,
+        transcript: str,
+        cancel_seq: Optional[int] = None,
+        turn_id: Optional[int] = None,
+    ) -> None:
         """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
+        if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(cancel_seq):
+            return
         upgrade = getattr(self.live_mode, "upgrade", None)
         if upgrade is not None:
             try:
                 if upgrade.early.covers(transcript):
-                    if self._settle_covered_early_start(transcript, upgrade, cancel_seq, False):
+                    if self._settle_covered_early_start(transcript, upgrade, cancel_seq, False, turn_id):
+                        return
+                    if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(
+                        cancel_seq
+                    ):
                         return
                 upgrade.early.cancel_fired()
             except Exception:
@@ -796,7 +843,7 @@ class TchikoApplication:
             self.engine.record_turn("assistant", output)
         finally:
             self.voice_engine.set_agent_busy(False)
-            if upgrade is not None:
+            if upgrade is not None and self._live_turn_is_current(turn_id):
                 try:
                     upgrade.finish_speech_timer()
                     upgrade.early.reset()

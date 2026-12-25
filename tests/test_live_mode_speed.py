@@ -434,5 +434,66 @@ class TestVoiceEngineActionableFlush(unittest.TestCase):
         self.assertTrue(engine._turn_coalescer.pending_text)
 
 
+class TestSupersededEarlyStartSettle(unittest.TestCase):
+    def _app(self) -> Any:
+        from types import SimpleNamespace
+
+        from main import TchikoApplication
+
+        app = TchikoApplication.__new__(TchikoApplication)
+        app._live_voice_turn = 4
+        app.engine = SimpleNamespace(desktop_agent=SimpleNamespace(_cancel_seq=7))
+        app.live_mode = SimpleNamespace(upgrade=None)
+        app.voice_engine = SimpleNamespace(set_agent_busy=lambda *_a, **_k: None)
+        return app
+
+    def test_settle_does_not_retry_after_newer_turn(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        retries: list[str] = []
+        resets: list[str] = []
+
+        early = SimpleNamespace(
+            wait_for_runner=lambda: setattr(app, "_live_voice_turn", 5),
+            covers=lambda _transcript: False,
+            reset=lambda: resets.append("reset"),
+            last_result=None,
+            last_narration="",
+            cancel_fired=lambda: None,
+        )
+        upgrade = SimpleNamespace(early=early, finish_speech_timer=lambda: None)
+        app._run_matched_live_desktop = lambda transcript, *_a, **_k: retries.append(transcript)
+
+        settled = app._settle_covered_early_start("scroll down", upgrade, 7, True, 4)
+        self.assertFalse(settled)
+        self.assertEqual(retries, [])
+        self.assertEqual(resets, [])
+
+    def test_matched_run_stops_when_settle_is_superseded(self) -> None:
+        from types import SimpleNamespace
+
+        app = self._app()
+        ran: list[str] = []
+        cancelled: list[str] = []
+
+        def _settle(*_a: Any, **_k: Any) -> bool:
+            app._live_voice_turn = 5
+            return False
+
+        early = SimpleNamespace(
+            covers=lambda _transcript: True,
+            cancel_fired=lambda: cancelled.append("cancel"),
+            reset=lambda: None,
+        )
+        app.live_mode = SimpleNamespace(upgrade=SimpleNamespace(early=early, finish_speech_timer=lambda: None))
+        app._settle_covered_early_start = _settle  # type: ignore[method-assign]
+        app.engine.desktop_agent.run_goal = lambda transcript, *_a, **_k: ran.append(transcript)
+
+        app._run_matched_live_desktop("scroll down", 7, 4)
+        self.assertEqual(ran, [])
+        self.assertEqual(cancelled, [])
+
+
 if __name__ == "__main__":
     unittest.main()

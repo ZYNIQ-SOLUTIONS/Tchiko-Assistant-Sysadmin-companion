@@ -700,29 +700,60 @@ class DesktopInputController:
             except Exception:
                 pass
 
+    def _read_gdk_pointer_xy(self) -> Optional[Tuple[float, float]]:
+        """Read the GTK pointer. Call only from the GTK main thread."""
+        try:
+            from gi.repository import Gdk  # type: ignore[import-not-found]
+
+            display = Gdk.Display.get_default()
+            if display is None:
+                return None
+            seat = display.get_default_seat()
+            pointer = seat.get_pointer() if seat is not None else None
+            if pointer is None:
+                return None
+            return unpack_gdk_pointer_xy(pointer.get_position())
+        except Exception:
+            _log.debug("GDK pointer query failed", exc_info=True)
+            return None
+
+    def _read_gdk_pointer_xy_on_main(self) -> Optional[Tuple[float, float]]:
+        """Ask the GTK main thread for the pointer, then wait briefly for the answer."""
+        done = threading.Event()
+        box: Dict[str, Optional[Tuple[float, float]]] = {}
+
+        def _read() -> bool:
+            box["xy"] = self._read_gdk_pointer_xy()
+            done.set()
+            return False
+
+        try:
+            from gi.repository import GLib
+
+            GLib.idle_add(_read)
+        except Exception:
+            _log.debug("GDK pointer main-thread schedule failed", exc_info=True)
+            return None
+        if not done.wait(0.3):
+            _log.debug("GDK pointer main-thread query timed out")
+            return None
+        return box.get("xy")
+
     def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
         """Best-effort current system pointer in 0..1, or None if unknown."""
         sw, sh = get_desktop_size()
         if sw < 2 or sh < 2:
             return None
         if threading.current_thread() is threading.main_thread():
-            try:
-                from gi.repository import Gdk  # type: ignore[import-not-found]
-
-                display = Gdk.Display.get_default()
-                if display is not None:
-                    seat = display.get_default_seat()
-                    pointer = seat.get_pointer() if seat is not None else None
-                    if pointer is not None:
-                        xy = unpack_gdk_pointer_xy(pointer.get_position())
-                        if xy is not None:
-                            x, y = xy
-                            return (
-                                max(0.0, min(1.0, float(x) / float(sw))),
-                                max(0.0, min(1.0, float(y) / float(sh))),
-                            )
-            except Exception:
-                _log.debug("GDK pointer query failed", exc_info=True)
+            xy = self._read_gdk_pointer_xy()
+        else:
+            xy = self._read_gdk_pointer_xy_on_main()
+        if xy is not None:
+            x, y = xy
+            return (
+                max(0.0, min(1.0, float(x) / float(sw))),
+                max(0.0, min(1.0, float(y) / float(sh))),
+            )
         if shutil.which("xdotool"):
             try:
                 out = subprocess.check_output(

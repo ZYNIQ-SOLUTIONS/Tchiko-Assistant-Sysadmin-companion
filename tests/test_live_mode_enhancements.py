@@ -129,6 +129,37 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
         ctrl.execute_action({"action": "click", "x": 500, "y": 250})
         self.assertEqual(restored, [(0.12, 0.34)])
 
+    def test_worker_pointer_query_asks_the_main_thread(self) -> None:
+        import threading
+
+        ctrl = DesktopInputController()
+        calls = {"direct": 0, "main": 0}
+
+        def _direct() -> tuple[float, float]:
+            calls["direct"] += 1
+            return (40.0, 20.0)
+
+        def _on_main() -> tuple[float, float]:
+            calls["main"] += 1
+            return (40.0, 20.0)
+
+        ctrl._read_gdk_pointer_xy = _direct  # type: ignore[method-assign]
+        ctrl._read_gdk_pointer_xy_on_main = _on_main  # type: ignore[method-assign]
+
+        self.assertIsNotNone(ctrl._query_pointer_norm())
+        self.assertEqual(calls, {"direct": 1, "main": 0})
+
+        result: list[tuple[float, float] | None] = []
+
+        def _worker() -> None:
+            result.append(ctrl._query_pointer_norm())
+
+        worker = threading.Thread(target=_worker, name="pointer-worker")
+        worker.start()
+        worker.join(2)
+        self.assertEqual(calls, {"direct": 1, "main": 1})
+        self.assertIsNotNone(result[0])
+
     def test_preserve_off_does_not_restore(self) -> None:
         restored: list[tuple[float, float]] = []
         ctrl = DesktopInputController()
