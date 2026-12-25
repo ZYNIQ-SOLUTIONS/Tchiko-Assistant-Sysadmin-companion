@@ -403,6 +403,33 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(reloaded.data.get("voice", {}).get("vllm_tts_url"), "http://legacy-tts.test")
         self.assertEqual(reloaded.data.get("voice", {}).get("vllm_tts_base_url"), "http://legacy-tts.test")
 
+    def test_failed_url_capture_keeps_an_explicit_default_tts_url(self) -> None:
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "voice": {
+                        "vllm_tts_base_url": "http://127.0.0.1:8003",
+                        "vllm_tts_url": "http://legacy-tts.test",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        reset_store_cache()
+        cfg = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(cfg.data.get("voice", {}).get("vllm_tts_base_url"), "http://127.0.0.1:8003")
+        continued = False
+        with patch.object(cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+            cfg.save(notify=False)
+            continued = True
+        self.assertTrue(continued)
+        self.assertFalse(cfg.urls_stored())
+        disk = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk.get("voice", {}).get("vllm_tts_base_url"), "http://127.0.0.1:8003")
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(reloaded.data.get("voice", {}).get("vllm_tts_base_url"), "http://127.0.0.1:8003")
+
     def test_failed_url_capture_keeps_a_cleared_url_cleared(self) -> None:
         self.cfg.env_store.set("stt_base_url", "http://stored-stt.test")
         self.cfg.env_store.overlay_config(self.cfg.data)
@@ -455,6 +482,34 @@ class TestEnvStore(unittest.TestCase):
         reloaded = ConfigManager(config_path=self.cfg_path)
         self.assertEqual(reloaded.data.get("agent", {}).get("vllm_base_url"), "http://kept-vllm.test")
         self.assertEqual(reloaded.env_store.get("vllm_base_url"), "http://kept-vllm.test")
+
+    def test_unreadable_store_does_not_count_as_a_surviving_url(self) -> None:
+        self.cfg.env_store.set("vllm_base_url", "http://stored-vllm.test")
+        self.cfg.env_store.overlay_config(self.cfg.data)
+        self.cfg.save(notify=False)
+        disk = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        disk.setdefault("agent", {})["vllm_base_url"] = "http://settings-vllm.test"
+        self.cfg_path.write_text(json.dumps(disk), encoding="utf-8")
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        reset_store_cache()
+        try:
+            cfg = ConfigManager(config_path=self.cfg_path)
+            self.assertEqual(cfg.data.get("agent", {}).get("vllm_base_url"), "http://settings-vllm.test")
+            self.assertIsNone(cfg.stored_text("vllm_base_url"))
+            cfg.data.setdefault("permissions", {})["tool_execution_policy"] = "strict"
+            continued = False
+            cfg.save(notify=False)
+            continued = True
+            self.assertTrue(continued)
+            self.assertFalse(cfg.urls_stored())
+            self.assertFalse(cfg.service_urls_survive_restart())
+        finally:
+            os.chmod(db_path, 0o600)
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(reloaded.data.get("agent", {}).get("vllm_base_url"), "http://stored-vllm.test")
+        self.assertEqual(reloaded.env_store.get("vllm_base_url"), "http://stored-vllm.test")
 
     def test_unreadable_store_is_not_reported_as_an_empty_secret(self) -> None:
         self.cfg.env_store.set("cloudflare_tunnel_token", "stored-tunnel-token")

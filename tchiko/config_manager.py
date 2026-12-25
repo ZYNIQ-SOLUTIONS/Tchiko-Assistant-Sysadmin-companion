@@ -650,6 +650,10 @@ class ConfigManager:
                 continue
             intended = self._catalog_url(self.data, field)
             stored = self.stored_text(field.name)
+            if stored is None:
+                # An unreadable store is not an empty store. The next load can
+                # overlay a stored URL that differs from settings.json.
+                return False
             if stored:
                 kept = stored
             elif disk and (
@@ -677,21 +681,20 @@ class ConfigManager:
     @staticmethod
     def _catalog_url(data: Dict[str, Any], field: Any) -> str:
         """Return a catalog URL, including the legacy vLLM TTS alias."""
-        from .env_store import _nested_get, _shipped_default_urls
+        from .env_store import _nested_get, _nested_has
 
         if not isinstance(data, dict) or not field.config_path:
             return ""
         value = _nested_get(data, field.config_path)
         if field.name != "vllm_tts_base_url":
             return value
-        voice = data.get("voice") if isinstance(data.get("voice"), dict) else {}
-        alias = str((voice or {}).get("vllm_tts_url") or "").strip()
-        default = _shipped_default_urls().get(field.name, "")
-        if value and value != default:
+
+        # Readers use the legacy alias only when the base key is empty or absent.
+        # A present shipped default is an explicit URL, not a missing one.
+        if value or _nested_has(data, field.config_path):
             return value
-        if alias:
-            return alias
-        return value
+        voice = data.get("voice") if isinstance(data.get("voice"), dict) else {}
+        return str((voice or {}).get("vllm_tts_url") or "").strip()
 
     @staticmethod
     def _write_catalog_url(data: Dict[str, Any], field: Any, value: str) -> None:
