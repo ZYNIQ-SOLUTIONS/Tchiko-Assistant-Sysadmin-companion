@@ -119,6 +119,30 @@ class LiveUpgradeRuntime:
             _log.debug("desktop_automation capability check failed", exc_info=True)
             return False
 
+    def on_speech_onset(self) -> None:
+        """Warm vision and the red cursor as soon as the user starts talking."""
+        if not self._started or self.kill.tripped:
+            return
+        self.reflect.touch()
+        try:
+            self.ring.latest()
+        except Exception:
+            _log.debug("speech-onset vision touch failed", exc_info=True)
+        if self._on_reticle is not None:
+            try:
+                self._on_reticle("listening")
+            except Exception:
+                _log.debug("speech-onset reticle failed", exc_info=True)
+        agent = self.desktop_agent
+        if agent is not None and bool(
+            (getattr(self.config, "data", {}) or {}).get("desktop_control", {}).get("show_virtual_cursor", False)
+        ):
+            try:
+                agent._controller.preserve_system_pointer = True
+                agent._controller._emit_cursor("show", 0.5, 0.5, "live")
+            except Exception:
+                _log.debug("speech-onset red cursor show failed", exc_info=True)
+
     def on_partial_transcript(self, text: str) -> Optional[Dict[str, str]]:
         live_cfg = self._live_cfg()
         if not bool(live_cfg.get("early_start", True)):

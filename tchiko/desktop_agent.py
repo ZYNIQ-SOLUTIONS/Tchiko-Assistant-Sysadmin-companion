@@ -625,6 +625,9 @@ class DesktopInputController:
         self._configured_mode = "auto"
         self._configured_mcp_url = ""
         self.on_cursor_event = on_cursor_event
+        # When True, Tchiko's red overlay is the visible pointer; the user's
+        # system cursor is restored after each injected click/move.
+        self.preserve_system_pointer = False
 
     def _emit_cursor(self, event: str, nx: float, ny: float, detail: str = "") -> None:
         cb = self.on_cursor_event
@@ -633,6 +636,72 @@ class DesktopInputController:
                 cb(event, nx, ny, detail)
             except Exception:
                 pass
+
+    def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
+        """Best-effort current system pointer in 0..1, or None if unknown."""
+        sw, sh = get_screen_size()
+        if sw < 2 or sh < 2:
+            return None
+        try:
+            from gi.repository import Gdk  # type: ignore[import-not-found]
+
+            display = Gdk.Display.get_default()
+            if display is not None:
+                seat = display.get_default_seat()
+                pointer = seat.get_pointer() if seat is not None else None
+                if pointer is not None:
+                    _win, x, y, _mods = pointer.get_position()
+                    return (
+                        max(0.0, min(1.0, float(x) / float(sw))),
+                        max(0.0, min(1.0, float(y) / float(sh))),
+                    )
+        except Exception:
+            _log.debug("GDK pointer query failed", exc_info=True)
+        if shutil.which("xdotool"):
+            try:
+                out = subprocess.check_output(
+                    ["xdotool", "getmouselocation", "--shell"],
+                    timeout=0.4,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+                x = int(kv.get("X", "0"))
+                y = int(kv.get("Y", "0"))
+                return (
+                    max(0.0, min(1.0, float(x) / float(sw))),
+                    max(0.0, min(1.0, float(y) / float(sh))),
+                )
+            except Exception:
+                _log.debug("xdotool pointer query failed", exc_info=True)
+        return None
+
+    def _restore_pointer_silent(self, nx: float, ny: float) -> None:
+        """Snap the system pointer back without moving the red overlay."""
+        nx = max(0.0, min(1.0, float(nx)))
+        ny = max(0.0, min(1.0, float(ny)))
+        sw, sh = get_screen_size()
+        px, py = int(nx * sw), int(ny * sh)
+        try:
+            if self.backend == "uinput":
+                self._uinput.move_norm(nx, ny, duration=0.0)
+                return
+            if self.backend == "xdotool":
+                subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
+                return
+            if self.backend == "ydotool":
+                subprocess.run(
+                    ["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)],
+                    check=False,
+                    timeout=2,
+                )
+                return
+            if self.backend == "pyautogui":
+                import pyautogui  # type: ignore[import-not-found]
+
+                pyautogui.moveTo(px, py, duration=0)
+        except Exception:
+            _log.debug("system pointer restore failed", exc_info=True)
 
     @property
     def is_remote_mcp(self) -> bool:
@@ -832,7 +901,15 @@ class DesktopInputController:
         sw, sh = get_screen_size()
         px, py = int(nx * sw), int(ny * sh)
 
-        # Notify optional red second-cursor overlay before executing pointer action
+        pointerish = kind in ("move", "click", "double_click", "right_click", "drag") or (
+            kind in ("scroll", "type") and has_xy
+        )
+        saved_pointer = None
+        if self.preserve_system_pointer and pointerish:
+            saved_pointer = self._query_pointer_norm()
+
+        # Red second-cursor overlay is Tchiko's visible pointer; the system
+        # cursor is restored after the injected event when preserve is on.
         if kind in ("move", "click", "double_click", "right_click"):
             self._emit_cursor(kind, nx, ny, f"({px}, {py})")
         elif kind == "drag":
@@ -844,20 +921,39 @@ class DesktopInputController:
         elif kind == "type" and has_xy:
             self._emit_cursor("click", nx, ny, "focus")
 
+        try:
+            return self._dispatch_backend_action(act, kind, nx, ny, px, py, has_xy, sw, sh)
+        finally:
+            if saved_pointer is not None:
+                self._restore_pointer_silent(*saved_pointer)
+
+    def _dispatch_backend_action(
+        self,
+        act: Dict[str, Any],
+        kind: str,
+        nx: float,
+        ny: float,
+        px: int,
+        py: int,
+        has_xy: bool,
+        sw: int,
+        sh: int,
+    ) -> str:
+        hop = 0.0 if self.preserve_system_pointer else None
         if self.backend == "uinput":
             if kind == "move":
-                self._uinput.move_norm(nx, ny)
+                self._uinput.move_norm(nx, ny, duration=hop)
                 return f"Moved cursor to ({px}, {py})"
             if kind == "click":
-                self._uinput.move_norm(nx, ny)
+                self._uinput.move_norm(nx, ny, duration=hop)
                 self._uinput.click(BTN_LEFT, 1)
                 return f"Clicked at ({px}, {py})"
             if kind == "double_click":
-                self._uinput.move_norm(nx, ny)
+                self._uinput.move_norm(nx, ny, duration=hop)
                 self._uinput.click(BTN_LEFT, 2)
                 return f"Double-clicked at ({px}, {py})"
             if kind == "right_click":
-                self._uinput.move_norm(nx, ny)
+                self._uinput.move_norm(nx, ny, duration=hop)
                 self._uinput.click(BTN_RIGHT, 1)
                 return f"Right-clicked at ({px}, {py})"
             if kind == "drag":
@@ -868,7 +964,7 @@ class DesktopInputController:
             if kind == "type":
                 text = str(act.get("text") or "")
                 if has_xy:
-                    self._uinput.move_norm(nx, ny)
+                    self._uinput.move_norm(nx, ny, duration=hop)
                     self._uinput.click(BTN_LEFT, 1)
                     time.sleep(0.05)
                 self._uinput.type_text(text)
@@ -883,7 +979,7 @@ class DesktopInputController:
             if kind == "scroll":
                 amt = int(act.get("scroll_y", -4) or -4)
                 if has_xy:
-                    self._uinput.move_norm(nx, ny, duration=0.10)
+                    self._uinput.move_norm(nx, ny, duration=0.0 if hop is not None else 0.10)
                 self._uinput.scroll(amt)
                 return f"Scrolled {amt:+d}"
             if kind == "wait":
@@ -1014,7 +1110,7 @@ class DesktopInputController:
 
             pyautogui.FAILSAFE = True
             if kind in ("move", "click", "double_click", "right_click"):
-                pyautogui.moveTo(px, py, duration=0.08)
+                pyautogui.moveTo(px, py, duration=0.0 if self.preserve_system_pointer else 0.08)
                 if kind == "click":
                     pyautogui.click()
                 elif kind == "double_click":
@@ -1396,6 +1492,7 @@ class DesktopVisionAgent:
             return True, self._controller.backend
         ok, info = self._controller.ensure_ready(preferred_backend=pref, mcp_server_url=mcp_url)
         self._controller_ready = ok
+        self._controller.preserve_system_pointer = bool(dc_cfg.get("show_virtual_cursor", False))
         return ok, info
 
     def cancel(self) -> None:
@@ -1438,7 +1535,7 @@ class DesktopVisionAgent:
                             return ToolResult(ok=True, title="Playwright DOM", output=str(info), exit_code=0)
             except Exception:
                 _log.debug("Playwright DOM shortcut failed", exc_info=True)
-        if bool(dc_cfg.get("use_atspi_invoke", False)):
+        if bool(dc_cfg.get("use_atspi_invoke", False)) or bool(dc_cfg.get("show_virtual_cursor", False)):
             try:
                 sw, sh = get_screen_size()
                 _title, elements = self.ui_tree.snapshot_active_window(sw, sh)
@@ -1842,7 +1939,11 @@ class DesktopVisionAgent:
         controller = self._controller
         is_remote = self._is_remote_mcp_active()
         dc_cfg = self.config.data.get("desktop_control", {})
-        use_atspi_invoke = bool(dc_cfg.get("use_atspi_invoke", False)) and not is_remote
+        red_cursor = bool(dc_cfg.get("show_virtual_cursor", False))
+        self._controller.preserve_system_pointer = red_cursor
+        if red_cursor:
+            self._controller._emit_cursor("show", 0.5, 0.5, "live")
+        use_atspi_invoke = (bool(dc_cfg.get("use_atspi_invoke", False)) or red_cursor) and not is_remote
         start_t = time.monotonic()
         upgrade = getattr(self, "live_upgrade", None)
         if upgrade is not None:
@@ -2246,7 +2347,11 @@ class DesktopVisionAgent:
         finally:
             with self._lock:
                 self._active = False
-            self._controller._emit_cursor("hide", 0.5, 0.5, "")
+            keep_red = bool(self.config.data.get("live_mode", {}).get("enabled", False)) and bool(
+                self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)
+            )
+            if not keep_red:
+                self._controller._emit_cursor("hide", 0.5, 0.5, "")
             if on_active_change:
                 try:
                     on_active_change(False, "")

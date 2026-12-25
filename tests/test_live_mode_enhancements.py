@@ -112,6 +112,26 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
         self.assertEqual(events[1], ("right_click", 0.1, 0.9))
         self.assertEqual(events[2], ("drag", 0.75, 0.8))
 
+    def test_preserve_system_pointer_restores_after_click(self) -> None:
+        restored: list[tuple[float, float]] = []
+        ctrl = DesktopInputController()
+        ctrl.backend = "none"
+        ctrl.preserve_system_pointer = True
+        ctrl._query_pointer_norm = lambda: (0.12, 0.34)  # type: ignore[method-assign]
+        ctrl._restore_pointer_silent = lambda x, y: restored.append((x, y))  # type: ignore[method-assign]
+        ctrl.execute_action({"action": "click", "x": 500, "y": 250})
+        self.assertEqual(restored, [(0.12, 0.34)])
+
+    def test_preserve_off_does_not_restore(self) -> None:
+        restored: list[tuple[float, float]] = []
+        ctrl = DesktopInputController()
+        ctrl.backend = "none"
+        ctrl.preserve_system_pointer = False
+        ctrl._query_pointer_norm = lambda: (0.12, 0.34)  # type: ignore[method-assign]
+        ctrl._restore_pointer_silent = lambda x, y: restored.append((x, y))  # type: ignore[method-assign]
+        ctrl.execute_action({"action": "click", "x": 500, "y": 250})
+        self.assertEqual(restored, [])
+
     def test_defaults_and_live_mode_prompt_injection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ConfigManager(Path(tmp) / "settings.json")

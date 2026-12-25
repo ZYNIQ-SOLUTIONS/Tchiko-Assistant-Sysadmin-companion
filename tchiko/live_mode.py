@@ -122,6 +122,7 @@ class LiveModeController:
             self.upgrade = LiveUpgradeRuntime(config)
             self.upgrade.desktop_agent = desktop_agent
             voice_engine.on_partial_transcript = self._on_partial_transcript
+            voice_engine.on_speech_onset = self._on_speech_onset
             voice_engine.live_upgrade = self.upgrade
             voice_engine.speech_timer = self.upgrade.speech_timer
         except Exception:
@@ -363,6 +364,12 @@ class LiveModeController:
             self._emit_unified_state()
 
         threading.Thread(target=_arm_vision, daemon=True, name="tchiko-live-arm").start()
+        try:
+            if bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)):
+                self.desktop_agent._controller.preserve_system_pointer = True
+                self.desktop_agent._controller._emit_cursor("show", 0.5, 0.5, "live")
+        except Exception:
+            _log.debug("live-mode red cursor show failed", exc_info=True)
         self._emit_unified_state()
 
         if voice_ok:
@@ -450,8 +457,20 @@ class LiveModeController:
                 _log.warning("live upgrade stop failed", exc_info=True)
         self.desktop_agent.cancel()
         self.desktop_agent.disarm_live_vision()
+        try:
+            self.desktop_agent._controller._emit_cursor("hide", 0.5, 0.5, "")
+        except Exception:
+            _log.debug("live-mode red cursor hide failed", exc_info=True)
         self.voice_engine.stop_live()
         self._emit_unified_state()
+
+    def _on_speech_onset(self) -> None:
+        if self.upgrade is None or not self._active:
+            return
+        try:
+            self.upgrade.on_speech_onset()
+        except Exception:
+            _log.debug("speech onset upgrade hook failed", exc_info=True)
 
     def _on_partial_transcript(self, text: str) -> None:
         cleaned = (text or "").strip()

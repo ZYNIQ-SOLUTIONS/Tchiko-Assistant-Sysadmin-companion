@@ -31,6 +31,7 @@ class TestMatchedVoiceRoutingHelpers(unittest.TestCase):
     def test_scroll_and_type_match_deterministic_executors(self) -> None:
         self.assertTrue(matched_live_desktop_command("scroll down"))
         self.assertTrue(matched_live_desktop_command("type hello"))
+        self.assertTrue(matched_live_desktop_command("click on the settings icon"))
         self.assertFalse(matched_live_desktop_command("check my disk space"))
         self.assertFalse(matched_live_desktop_command("delete the log file"))
 
@@ -141,6 +142,20 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
     def test_destructive_partials_never_early_start(self) -> None:
         self.assertIsNone(classify_early_start("delete the file"))
         self.assertIsNone(classify_early_start("sudo rm -rf /tmp/x"))
+
+    def test_complete_mouse_partial_early_starts_desktop_goal(self) -> None:
+        self.assertIsNone(classify_early_start("click on the"))
+        plan = classify_early_start("click on the settings icon")
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan["kind"], "desktop_goal")
+        ran: list[str] = []
+        ctl = EarlyStartController(action_runner=lambda goal: ran.append(goal))
+        self.assertIsNone(ctl.consider("click on the settings icon"))
+        fired = ctl.consider("click on the settings icon")
+        self.assertIsNotNone(fired)
+        self.assertEqual(ran, ["click on the settings icon"])
+        self.assertTrue(ctl.covers("click on the settings icon"))
 
     def test_smart_launcher_phrase_is_eligible_after_agreement(self) -> None:
         launched: List[List[str]] = []
