@@ -24,7 +24,7 @@ from gi.repository import Gdk, GLib, Gtk
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager, LOCAL_AI_BACKENDS
-from .live_config import apply_voice_enabled
+from .live_config import apply_voice_enabled, want_live_runtime
 from .desktop_agent import DESKTOP_BACKENDS, VISION_MODELS
 from .remote.tunnel import find_cloudflared, install_cloudflared, normalize_tunnel_token
 from .svg_ghost_renderer import SvgGhostRenderer
@@ -797,7 +797,7 @@ class TchikoSettingsWindow(Gtk.Window):
             self.auto_hide_delay_scale.set_value(float(ghost_cfg.get("auto_hide_delay", 15)))
             self.auto_hide_delay_scale.set_sensitive(bool(ghost_cfg.get("auto_hide_edge", True)))
             voice_cfg = data.get("voice", {})
-            self.voice_enabled_switch.set_active(bool(voice_cfg.get("enabled", False)))
+            self.voice_enabled_switch.set_active(want_live_runtime(data))
             self.voice_backend_combo.set_active_id(str(voice_cfg.get("backend", "auto")))
             saved_vtts = str(voice_cfg.get("vllm_tts_base_url", ""))
             if self.vllm_tts_url_entry.get_text() != saved_vtts:
@@ -966,6 +966,7 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg = self.config.data.setdefault("voice", {})
         voice_cfg["backend"] = self.voice_backend_combo.get_active_id() or "auto"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
+        voice_cfg["vllm_tts_url"] = voice_cfg["vllm_tts_base_url"]
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
         voice_cfg["stt_model"] = voice_cfg["model"]
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"

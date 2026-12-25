@@ -212,7 +212,7 @@ Live Mode servers need an NVIDIA GPU and vLLM. `./run_tchiko.sh` starts the four
 ./scripts/serve_live_stack.sh verify   # SmolVLM2 on :8005
 ```
 
-Those serve commands bind `LIVE_HOST` (default `0.0.0.0`). Keep that host off untrusted networks, or set `LIVE_HOST=127.0.0.1`. Missing servers are reported; Tchiko still starts.
+Those serve commands bind `LIVE_HOST` (default `127.0.0.1`). Set `LIVE_HOST=0.0.0.0` only when you intend to expose the servers beyond loopback. Missing servers are reported; Tchiko still starts.
 
 Place a clean 10–30 s WAV of a voice you own, or of a speaker who has consented to cloning, at `config/voice_sample.wav`. Optional Silero weights can live at `models/silero_vad.onnx`.
 

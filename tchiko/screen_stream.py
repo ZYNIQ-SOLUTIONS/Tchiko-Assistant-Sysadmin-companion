@@ -15,6 +15,7 @@ session piped directly into GStreamer (`Gst-1.0` + `pipewiresrc` -> `jpegenc` ->
 from __future__ import annotations
 
 import io
+import logging
 import os
 import threading
 import time
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 from .config_manager import PROJECT_ROOT
+
+_log = logging.getLogger("tchiko.screen_stream")
 
 RESTORE_TOKEN_PATH = PROJECT_ROOT / "config" / "screencast_token.txt"
 
@@ -68,6 +71,7 @@ class LiveScreenStream:
         self._pw_fd: Optional[int] = None
         self._session_handle: str = ""
         self._bus: Any = None
+        self._start_lock = threading.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -115,6 +119,10 @@ class LiveScreenStream:
 
     def start(self, timeout_sec: float = 20.0) -> Tuple[bool, str]:
         """Open a persistent XDG ScreenCast PipeWire stream and start GStreamer capture."""
+        with self._start_lock:
+            return self._start_locked(timeout_sec)
+
+    def _start_locked(self, timeout_sec: float) -> Tuple[bool, str]:
         if self._running:
             return True, "Live PipeWire stream already active"
 
@@ -216,6 +224,7 @@ class LiveScreenStream:
 
             c2, _r2 = _portal_call("SelectSources", "(oa{sv})", (sess_handle, sel_opts), f"tchiko_ss_{uid}")
             if c2 != 0:
+                self.stop()
                 return False, f"ScreenCast SelectSources declined/failed (code={c2})"
 
             # 3. Start
@@ -226,6 +235,7 @@ class LiveScreenStream:
                 f"tchiko_st_{uid}",
             )
             if c3 != 0 or not r3.get("streams"):
+                self.stop()
                 return False, f"ScreenCast Start declined/cancelled (code={c3})"
             if r3.get("restore_token"):
                 self._save_token(str(r3["restore_token"]))
@@ -302,8 +312,32 @@ class LiveScreenStream:
             self.stop()
             return False, f"ScreenCast stream failed: {exc}"
 
+    def _close_portal_session(self) -> None:
+        """Close the XDG ScreenCast session so a failed or stopped start cannot linger."""
+        handle = self._session_handle
+        bus = self._bus
+        self._session_handle = ""
+        if not handle or bus is None:
+            return
+        try:
+            from gi.repository import Gio
+
+            bus.call_sync(
+                "org.freedesktop.portal.Desktop",
+                handle,
+                "org.freedesktop.portal.Session",
+                "Close",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+        except Exception:
+            _log.debug("ScreenCast portal session close failed", exc_info=True)
+
     def stop(self) -> None:
-        """Stop GStreamer pipeline and close PipeWire remote fd."""
+        """Stop GStreamer pipeline, close PipeWire remote fd, and close the portal session."""
         self._running = False
         if self._pipeline is not None:
             try:
@@ -319,6 +353,9 @@ class LiveScreenStream:
             except OSError:
                 pass
             self._pw_fd = None
+        self._close_portal_session()
+        self._latest_jpeg = None
+        self._latest_ts = 0.0
         self._frame_event.clear()
         self._emit_state(False, "Live vision off")
 

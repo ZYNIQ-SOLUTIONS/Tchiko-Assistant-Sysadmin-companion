@@ -820,11 +820,13 @@ class TchikoAgentEngine:
                         dgoal = act.get("goal") or prompt
                         on_state_change("executing")
                         on_tool_call("desktop_control", f"{{'goal': {dgoal!r}}}")
+                        cancel_seq = self.desktop_agent._cancel_seq
                         dres = await asyncio.to_thread(
                             self.desktop_agent.run_goal,
                             dgoal,
                             lambda _i, _k, n: self._on_desktop_narrate and n and self._on_desktop_narrate(n),
                             self._on_desktop_active,
+                            cancel_seq=cancel_seq,
                         )
                         extra_parts.append(dres.output)
                 if extra_parts:
@@ -856,11 +858,13 @@ class TchikoAgentEngine:
                 on_thought(f"Fast-launching via CLI (`{' '.join(argv)}`)...")
                 on_state_change("executing")
                 on_tool_call("run_shell_command", f"{{'command': {' '.join(argv)!r}}}")
+                cancel_seq = self.desktop_agent._cancel_seq
                 res = await asyncio.to_thread(
                     self.desktop_agent.run_goal,
                     prompt,
                     None,
                     self._on_desktop_active,
+                    cancel_seq=cancel_seq,
                 )
                 await self._stream_markdown(res.output, on_token)
                 on_state_change("happy" if res.ok else "alert")
@@ -2507,6 +2511,7 @@ class TchikoAgentEngine:
             if tk == "desktop":
                 g = act.get("goal") or ""
                 on_tool_call("desktop_control", f"{{'goal': {g!r}}}")
+                cancel_seq = self.desktop_agent._cancel_seq
                 res_d = await asyncio.to_thread(
                     self.desktop_agent.run_goal,
                     g,
@@ -2515,6 +2520,7 @@ class TchikoAgentEngine:
                         self._on_desktop_narrate(narr) if self._on_desktop_narrate else None,
                     ),
                     self._on_desktop_active,
+                    cancel_seq=cancel_seq,
                 )
                 return tk, res_d
             if tk == "experience":
@@ -3164,6 +3170,7 @@ class TchikoAgentEngine:
                     except Exception:
                         pass
 
+            cancel_seq = self.desktop_agent._cancel_seq
             res = await asyncio.to_thread(
                 self.desktop_agent.run_goal,
                 goal,
@@ -3171,6 +3178,7 @@ class TchikoAgentEngine:
                 self._on_desktop_active,
                 None,
                 force_vis,
+                cancel_seq=cancel_seq,
             )
             await self._stream_markdown(res.output, on_token)
             on_state_change("happy" if res.ok else "alert")

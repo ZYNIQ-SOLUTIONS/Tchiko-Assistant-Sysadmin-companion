@@ -38,10 +38,24 @@ def default_voice_sample_path(config_data: Optional[Dict[str, Any]] = None) -> s
     return str(PROJECT_ROOT / "config" / "voice_sample.wav")
 
 
+def configured_vllm_tts_url(voice: Optional[Dict[str, Any]] = None) -> str:
+    """Return the configured TTS URL. An explicit empty base URL does not revive the legacy key."""
+    cfg = voice or {}
+    if "vllm_tts_base_url" in cfg:
+        raw = str(cfg.get("vllm_tts_base_url") or "")
+    else:
+        raw = str(cfg.get("vllm_tts_url") or "")
+    return raw.strip().rstrip("/")
+
+
 def tts_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     urls: List[str] = []
     voice = (config_data or {}).get("voice") or {}
-    for key in ("tts_base_url", "vllm_tts_base_url", "cosyvoice_url"):
+    keys = ["tts_base_url", "vllm_tts_base_url"]
+    if "vllm_tts_base_url" not in voice:
+        keys.append("vllm_tts_url")
+    keys.append("cosyvoice_url")
+    for key in keys:
         raw = str(voice.get(key) or "").strip().rstrip("/")
         if not raw:
             continue

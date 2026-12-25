@@ -73,9 +73,9 @@ VLM `8004`, verifier `8005`. `./run_tchiko.sh` starts those four servers
 only when vLLM and an NVIDIA GPU are present and the matching Hugging Face
 weights are already cached. The launcher does not download weights.
 `./scripts/serve_live_stack.sh` calls `vllm serve` and can download an
-uncached model. The serve script binds `LIVE_HOST` (default `0.0.0.0`).
-Set `LIVE_HOST=127.0.0.1` to keep the servers on loopback. Missing servers
-are reported and Tchiko still starts.
+uncached model. The serve script binds `LIVE_HOST` (default `127.0.0.1`).
+Set `LIVE_HOST=0.0.0.0` only when you intend to expose the servers beyond
+loopback. Missing servers are reported and Tchiko still starts.
 
 Parakeet can also be served by Speaches (`voice.speaches_url` or
 `TCHIKO_SPEACHES_URL`) or a local sherpa-onnx directory
@@ -86,7 +86,7 @@ An optional MiniCPM-o path is available through
 `./scripts/serve_vllm_minicpm.sh` (`4.5` on port 8099, `4.5-duplex`, or
 `2.6` on port 8001). That script uses `vllm`, `vllm-omni`, and `python3`
 from `PATH` unless `VLLM_BIN`, `VLLM_OMNI_BIN`, or `VLLM_PY` is set, and
-it binds `--host 0.0.0.0`.
+it binds `LIVE_HOST` (default `127.0.0.1`).
 
 Place a clean 10–30 s WAV of the target voice at `config/voice_sample.wav`
 (or set `TCHIKO_VOICE_SAMPLE`). Use only a voice you own, or a recording whose

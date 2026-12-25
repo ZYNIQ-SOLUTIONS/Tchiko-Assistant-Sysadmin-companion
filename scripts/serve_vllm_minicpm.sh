@@ -13,6 +13,7 @@ MODE="${1:-4.5}"
 VLLM_PY="${VLLM_PY:-python3}"
 VLLM_BIN="${VLLM_BIN:-vllm}"
 VLLM_OMNI_BIN="${VLLM_OMNI_BIN:-vllm-omni}"
+HOST="${LIVE_HOST:-127.0.0.1}"
 
 need_bin() {
   local bin="$1"
@@ -26,7 +27,7 @@ case "$MODE" in
   4.5|4_5|omni)
     PORT="${VLLM_PORT:-8099}"
     CFG_PATH="$("$VLLM_PY" -c 'import vllm_omni, pathlib; p=list(pathlib.Path(vllm_omni.__file__).parent.rglob("minicpmo_4_5.yaml")); print(p[0] if p else "")' 2>/dev/null || true)"
-    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host 0.0.0.0 --port "$PORT")
+    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host "$HOST" --port "$PORT")
     if [[ -n "$CFG_PATH" && -f "$CFG_PATH" ]]; then
       ARGS+=(--deploy-config "$CFG_PATH")
     fi
@@ -41,7 +42,7 @@ case "$MODE" in
   4.5-duplex|duplex)
     PORT="${VLLM_PORT:-8099}"
     CFG_PATH="$("$VLLM_PY" -c 'import vllm_omni, pathlib; p=list(pathlib.Path(vllm_omni.__file__).parent.rglob("minicpmo_4_5_duplex.yaml")); print(p[0] if p else "")' 2>/dev/null || true)"
-    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host 0.0.0.0 --port "$PORT")
+    ARGS=(serve "openbmb/MiniCPM-o-4_5" --omni --trust-remote-code --host "$HOST" --port "$PORT")
     if [[ -n "$CFG_PATH" && -f "$CFG_PATH" ]]; then
       ARGS+=(--deploy-config "$CFG_PATH")
     fi
@@ -59,7 +60,7 @@ case "$MODE" in
     echo "[Tchiko] Launching openbmb/MiniCPM-o-2_6 via vLLM on http://127.0.0.1:${PORT} ..."
     exec "$VLLM_BIN" serve "openbmb/MiniCPM-o-2_6" \
       --trust-remote-code \
-      --host 0.0.0.0 \
+      --host "$HOST" \
       --port "$PORT"
     ;;
 

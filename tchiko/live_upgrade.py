@@ -46,7 +46,10 @@ class LiveUpgradeRuntime:
         self.router = LiveRouter(self.telemetry)
         self.vad = SileroVAD()
         live_cfg = (getattr(config, "data", {}) or {}).get("live_mode") or {}
-        fps = float(live_cfg.get("vision_fps") or 4.0)
+        try:
+            fps = float(live_cfg.get("vision_fps") or 4.0)
+        except (TypeError, ValueError):
+            fps = 4.0
         self.ring = DiffGatedRingBuffer(fps=fps)
         self.kill = KillSwitch()
         self.confirm = VerbalConfirmGate()
@@ -77,7 +80,17 @@ class LiveUpgradeRuntime:
         self.kill.reset()
         self.ring.start()
         self.reflect.start()
-        bind_kill_hotkey(self.kill)
+        bind_kill_hotkey(self.kill, on_trip=self._on_kill_hotkey)
+
+    def _on_kill_hotkey(self) -> None:
+        """Abort in-flight desktop input when the global kill hotkey fires."""
+        agent = self.desktop_agent
+        if agent is None:
+            return
+        try:
+            agent.cancel()
+        except Exception:
+            _log.debug("kill-hotkey desktop cancel failed", exc_info=True)
 
     def stop(self) -> None:
         with self._lock:
@@ -121,11 +134,12 @@ class LiveUpgradeRuntime:
                 return None
             if not bool(self._live_cfg().get("early_start", True)):
                 return None
-            if self.early._action_runner is None and self.desktop_agent is not None:
+            if self.desktop_agent is not None:
                 agent = self.desktop_agent
+                accepted_seq = agent._cancel_seq
 
-                def _run_instant(goal: str) -> Any:
-                    return agent.run_goal(goal)
+                def _run_instant(goal: str, seq: int = accepted_seq) -> Any:
+                    return agent.run_goal(goal, cancel_seq=seq)
 
                 self.early._action_runner = _run_instant
             plan = self.early.consider(text)

@@ -23,6 +23,13 @@ class TestLiveConfig(unittest.TestCase):
         self.assertFalse(data["live_mode"]["enabled"])
         self.assertFalse(want_live_runtime(data))
 
+    def test_voice_on_sets_live_mode(self) -> None:
+        data = {"live_mode": {"enabled": False}, "voice": {"enabled": False}}
+        apply_voice_enabled(data, True)
+        self.assertTrue(data["voice"]["enabled"])
+        self.assertTrue(data["live_mode"]["enabled"])
+        self.assertTrue(want_live_runtime(data))
+
 
 if __name__ == "__main__":
     unittest.main()

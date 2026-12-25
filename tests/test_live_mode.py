@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -128,6 +129,197 @@ class TestLiveModeController(unittest.TestCase):
             self.ctrl._on_partial_transcript("Open Firefox")
         self.assertFalse(launched)
         self.assertFalse(self.ctrl.upgrade.ring.is_running)
+
+    def test_stop_during_arm_disarms_late_screen_stream(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_arm() -> tuple[bool, str]:
+            started.set()
+            release.wait(2.0)
+            self.desktop.is_live_vision_running = True
+            return True, "armed"
+
+        def _disarm() -> None:
+            self.desktop.is_live_vision_running = False
+
+        finished = threading.Event()
+
+        def _slow_arm_and_finish() -> tuple[bool, str]:
+            try:
+                return _slow_arm()
+            finally:
+                finished.set()
+
+        self.desktop.arm_live_vision.side_effect = _slow_arm_and_finish
+        self.desktop.disarm_live_vision.side_effect = _disarm
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(started.wait(1.0))
+        self.ctrl.stop()
+        release.set()
+        self.assertTrue(finished.wait(1.0))
+        deadline = time.monotonic() + 1.0
+        while self.desktop.disarm_live_vision.call_count < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.ctrl.is_active)
+        self.assertFalse(self.desktop.is_live_vision_running)
+        self.assertFalse(self.ctrl.is_vision_active)
+        self.assertGreaterEqual(self.desktop.disarm_live_vision.call_count, 2)
+
+    def test_stale_arm_does_not_stop_newer_live_session(self) -> None:
+        first_started = threading.Event()
+        release_first = threading.Event()
+        first_finished = threading.Event()
+        arm_calls = {"n": 0}
+
+        def _arm() -> tuple[bool, str]:
+            arm_calls["n"] += 1
+            if arm_calls["n"] == 1:
+                first_started.set()
+                release_first.wait(2.0)
+                first_finished.set()
+            self.desktop.is_live_vision_running = True
+            return True, "armed"
+
+        def _disarm() -> None:
+            self.desktop.is_live_vision_running = False
+
+        self.desktop.arm_live_vision.side_effect = _arm
+        self.desktop.disarm_live_vision.side_effect = _disarm
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(first_started.wait(1.0))
+        self.ctrl.stop()
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        release_first.set()
+        self.assertTrue(first_finished.wait(1.0))
+        time.sleep(0.05)
+        self.assertTrue(self.ctrl.is_active)
+        self.assertTrue(self.desktop.is_live_vision_running)
+        self.ctrl.stop()
+
+    def test_arm_live_vision_accepts_bool_and_logs_failures(self) -> None:
+        armed = threading.Event()
+
+        def _bool_arm() -> bool:
+            self.desktop.is_live_vision_running = True
+            armed.set()
+            return True
+
+        self.desktop.arm_live_vision.side_effect = _bool_arm
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(armed.wait(1.0))
+        deadline = time.monotonic() + 1.0
+        while not self.ctrl.is_vision_active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.ctrl.is_vision_active)
+        self.ctrl.stop()
+
+        logged = threading.Event()
+
+        def _fail_arm() -> tuple[bool, str]:
+            logged.set()
+            raise RuntimeError("portal hung")
+
+        self.desktop.arm_live_vision.side_effect = _fail_arm
+        with self.assertLogs("tchiko.live_mode", level="WARNING") as captured:
+            ok, _msg = self.ctrl.start()
+            self.assertTrue(ok)
+            self.assertTrue(logged.wait(1.0))
+            deadline = time.monotonic() + 1.0
+            while not captured.records and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertTrue(any("live vision arm failed" in rec.getMessage() for rec in captured.records))
+        self.assertTrue(self.ctrl.is_active)
+        self.ctrl.stop()
+
+    def test_stop_during_start_does_not_restart_voice(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _save(*_a: object, **_k: object) -> None:
+            entered.set()
+            release.wait(2.0)
+
+        self.cfg.save = _save  # type: ignore[method-assign]
+        result: list[tuple[bool, str]] = []
+
+        def _start() -> None:
+            result.append(self.ctrl.start())
+
+        worker = threading.Thread(target=_start)
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        stopper = threading.Thread(target=self.ctrl.stop)
+        stopper.start()
+        deadline = time.monotonic() + 1.0
+        while self.ctrl.is_active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.ctrl.is_active)
+        release.set()
+        stopper.join(timeout=2.0)
+        worker.join(timeout=2.0)
+        self.assertFalse(stopper.is_alive())
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(self.ctrl.is_active)
+        self.assertEqual(result[0][0], False)
+        self.voice.start_live.assert_not_called()
+
+    def test_voice_notify_during_interrupted_start_does_not_deadlock(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        real_save = self.cfg.save
+
+        def _save(*args: object, **kwargs: object) -> None:
+            if not entered.is_set():
+                entered.set()
+                release.wait(2.0)
+            real_save(*args, **kwargs)
+
+        def _stop_live() -> None:
+            voice_cfg = self.cfg.data.setdefault("voice", {})
+            voice_cfg["enabled"] = False
+            self.cfg.save(notify=True)
+
+        def _sync(data: dict) -> None:
+            live_on = bool((data.get("live_mode") or {}).get("enabled"))
+            voice_on = bool((data.get("voice") or {}).get("enabled"))
+            if (live_on or voice_on) and not self.ctrl.is_active:
+                self.ctrl.start()
+            elif not live_on and not voice_on and self.ctrl.is_active:
+                self.ctrl.stop()
+
+        self.cfg.save = _save  # type: ignore[method-assign]
+        self.voice.stop_live.side_effect = _stop_live
+        self.cfg.subscribe(_sync)
+        result: list[tuple[bool, str]] = []
+
+        worker = threading.Thread(target=lambda: result.append(self.ctrl.start()))
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        stopper = threading.Thread(target=self.ctrl.stop)
+        stopper.start()
+        deadline = time.monotonic() + 1.0
+        while self.ctrl.is_active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.set()
+        worker.join(timeout=2.0)
+        stopper.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertFalse(self.ctrl.is_active)
+        self.assertEqual(result[0][0], False)
+
+    def test_late_vision_callback_stays_off_after_stop(self) -> None:
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.ctrl.stop()
+        self.ctrl.on_vision_state_update(True, "watching")
+        self.assertFalse(self.ctrl.is_vision_active)
+        self.assertEqual(self.states[-1], ("off", "Live Mode off"))
 
 
 class TestLiveModeAgentRouting(unittest.TestCase):

@@ -42,6 +42,7 @@ from ..desktop_agent import DESKTOP_BACKENDS, VISION_MODELS, get_screen_size
 from ..live_mode import LiveModeController
 from ..mood_names import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
+from ..tts_runtime import configured_vllm_tts_url
 from ..voice_engine import (
     VOICE_CHOICES,
     VOICE_MODELS,
@@ -2013,8 +2014,14 @@ class RemoteControlService:
             valid_voices = {k for k, _lbl in VOICE_CHOICES}
             if vp.get("voice") in valid_voices:
                 vc["voice"] = vp["voice"]
-            if "vllm_tts_url" in vp and isinstance(vp["vllm_tts_url"], str):
-                vc["vllm_tts_url"] = vp["vllm_tts_url"].strip()[:200]
+            tts_url = None
+            if "vllm_tts_base_url" in vp and isinstance(vp["vllm_tts_base_url"], str):
+                tts_url = vp["vllm_tts_base_url"].strip()[:200]
+            elif "vllm_tts_url" in vp and isinstance(vp["vllm_tts_url"], str):
+                tts_url = vp["vllm_tts_url"].strip()[:200]
+            if tts_url is not None:
+                vc["vllm_tts_base_url"] = tts_url
+                vc["vllm_tts_url"] = tts_url
             for vk in (
                 "speak_acknowledgements",
                 "wake_word_only",
@@ -2129,7 +2136,7 @@ class RemoteControlService:
                 "backend": str(vc.get("backend") or "auto"),
                 "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
-                "vllm_tts_url": str(vc.get("vllm_tts_url") or ""),
+                "vllm_tts_url": configured_vllm_tts_url(vc),
                 "speak_acknowledgements": bool(vc.get("speak_acknowledgements", True)),
                 "wake_word_only": bool(vc.get("wake_word_only", False)),
                 "barge_in": bool(vc.get("barge_in", True)),

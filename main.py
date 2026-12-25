@@ -481,7 +481,7 @@ class TchikoApplication:
     def toggle_live_mode(self) -> None:
         """Activate or deactivate unified Live Mode (Voice + Screen Stream + Desktop Control)."""
         now_active = self.live_mode.toggle()
-        if now_active:
+        if now_active and self.voice_engine.is_active:
             self.voice_engine.speak("Hey! Live mode is active — I'm listening and ready to help.", blocking=False)
 
     def toggle_voice(self) -> None:
@@ -605,9 +605,10 @@ class TchikoApplication:
         from tchiko.voice_engine import matched_live_desktop_command
 
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
+            cancel_seq = self.engine.desktop_agent._cancel_seq
             threading.Thread(
                 target=self._run_matched_live_desktop,
-                args=(transcript,),
+                args=(transcript, cancel_seq),
                 daemon=True,
                 name="tchiko-live-matched",
             ).start()
@@ -690,7 +691,7 @@ class TchikoApplication:
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
-    def _run_matched_live_desktop(self, transcript: str) -> None:
+    def _run_matched_live_desktop(self, transcript: str, cancel_seq: Optional[int] = None) -> None:
         """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
         upgrade = getattr(self.live_mode, "upgrade", None)
         if upgrade is not None:
@@ -705,6 +706,7 @@ class TchikoApplication:
                 transcript,
                 lambda _i, _k, n: n and self._on_desktop_step_narrate(n),
                 self._on_desktop_control_state,
+                cancel_seq=cancel_seq,
             )
             output = str(getattr(result, "output", "") or "").strip() or "Done."
             if getattr(result, "exit_code", 0) == 409:
@@ -816,7 +818,11 @@ class TchikoApplication:
         self.Gtk.main_quit()
 
     def run(self) -> None:
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        def _stop_from_signal(_signum: int, _frame: object) -> None:
+            self.GLib.idle_add(self.quit)
+
+        signal.signal(signal.SIGINT, _stop_from_signal)
+        signal.signal(signal.SIGTERM, _stop_from_signal)
         self.Gtk.main()
 
 
