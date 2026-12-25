@@ -165,6 +165,27 @@ def get_screen_size() -> Tuple[int, int]:
     return 1920, 1080
 
 
+def get_desktop_size() -> Tuple[int, int]:
+    """Return the full desktop size used to restore the system pointer."""
+    try:
+        import gi
+
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+
+        display = Gdk.Display.get_default()
+        if display is not None:
+            screen = display.get_default_screen()
+            if screen is not None:
+                width = int(screen.get_width())
+                height = int(screen.get_height())
+                if width > 200 and height > 200:
+                    return width, height
+    except Exception:
+        pass
+    return get_screen_size()
+
+
 def unpack_gdk_pointer_xy(pos: Any) -> Optional[Tuple[float, float]]:
     """Parse Gdk.Device.get_position() / get_pointer() into ``(x, y)`` pixels.
 
@@ -662,7 +683,7 @@ class DesktopInputController:
 
     def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
         """Best-effort current system pointer in 0..1, or None if unknown."""
-        sw, sh = get_screen_size()
+        sw, sh = get_desktop_size()
         if sw < 2 or sh < 2:
             return None
         try:
@@ -705,7 +726,7 @@ class DesktopInputController:
         """Snap the system pointer back without moving the red overlay."""
         nx = max(0.0, min(1.0, float(nx)))
         ny = max(0.0, min(1.0, float(ny)))
-        sw, sh = get_screen_size()
+        sw, sh = get_desktop_size()
         px, py = int(nx * sw), int(ny * sh)
         try:
             if self.backend == "uinput":

@@ -609,6 +609,7 @@ class TchikoApplication:
             if upgrade_rt is not None:
                 try:
                     if upgrade_rt.early.covers(transcript):
+                        self._finish_covered_early_start(transcript, upgrade_rt)
                         return
                 except Exception:
                     _log.debug("early-start covers check before matched desktop failed", exc_info=True)
@@ -667,6 +668,7 @@ class TchikoApplication:
                     upgrade_rt.speech_timer.mark_planner()
                     if upgrade_rt.early.covers(transcript):
                         # Partials already started the desktop goal; skip Antigravity.
+                        self._finish_covered_early_start(transcript, upgrade_rt)
                         return
                     upgrade_rt.early.reset()
                 except Exception:
@@ -701,12 +703,44 @@ class TchikoApplication:
 
         threading.Thread(target=_route_and_execute, daemon=True, name="tchiko-voice-router").start()
 
+    def _finish_covered_early_start(self, transcript: str, upgrade: object) -> None:
+        """Wait for an early desktop run, present its result, then clear the fired plan."""
+        try:
+            upgrade.early.wait_for_runner()
+            result = getattr(upgrade.early, "last_result", None)
+            output = str(getattr(result, "output", "") or "").strip() or "Done."
+            if getattr(result, "exit_code", 0) == 409:
+                self.voice_engine.speak(output, blocking=False, interrupt=True)
+            elif getattr(result, "exit_code", 0) == 130:
+                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+            else:
+                if hasattr(self, "ghost_win"):
+                    self.ghost_win.show_speech_bubble(
+                        f"🎙 *\"{transcript}\"*\n\n{output}", is_markup=False, auto_hide_sec=8
+                    )
+                if self.voice_engine.is_active and bool(
+                    self.config.data.get("voice", {}).get("speak_completions", True)
+                ):
+                    spoken = output.splitlines()[0][:180]
+                    self.voice_engine.speak(spoken, blocking=False)
+            self.engine.record_turn("user", transcript)
+            self.engine.record_turn("assistant", output)
+            upgrade.finish_speech_timer()
+        except Exception:
+            _log.debug("covered early-start completion failed", exc_info=True)
+        finally:
+            try:
+                upgrade.early.reset()
+            except Exception:
+                _log.debug("early-start reset after covered transcript failed", exc_info=True)
+
     def _run_matched_live_desktop(self, transcript: str, cancel_seq: Optional[int] = None) -> None:
         """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
         upgrade = getattr(self.live_mode, "upgrade", None)
         if upgrade is not None:
             try:
                 if upgrade.early.covers(transcript):
+                    self._finish_covered_early_start(transcript, upgrade)
                     return
                 upgrade.early.cancel_fired()
             except Exception:

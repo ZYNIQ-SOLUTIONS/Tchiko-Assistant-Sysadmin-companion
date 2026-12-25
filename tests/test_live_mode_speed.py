@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -161,6 +162,37 @@ class TestEarlyStartAgreementAndCancel(unittest.TestCase):
         fired = ctl.consider("scroll down")
         self.assertIsNotNone(fired)
         self.assertEqual(ran, ["scroll down"])
+        self.assertTrue(ctl.covers("scroll down"))
+        ctl.reset()
+        self.assertFalse(ctl.covers("scroll down"))
+        self.assertIsNone(ctl.consider("scroll down"))
+        fired_again = ctl.consider("scroll down")
+        self.assertIsNotNone(fired_again)
+        self.assertEqual(ran, ["scroll down", "scroll down"])
+
+    def test_failed_early_action_does_not_cover_final_transcript(self) -> None:
+        failed = type("R", (), {"ok": False, "exit_code": 1, "output": "nope"})()
+        ctl = EarlyStartController(action_runner=lambda _goal: failed)
+        self.assertIsNone(ctl.consider("scroll down"))
+        self.assertIsNone(ctl.consider("scroll down"))
+        self.assertFalse(ctl.covers("scroll down"))
+
+    def test_in_flight_early_action_covers_final_transcript(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow(_goal: str) -> None:
+            started.set()
+            release.wait(2)
+
+        ctl = EarlyStartController(action_runner=_slow)
+        self.assertIsNone(ctl.consider("scroll down"))
+        worker = threading.Thread(target=lambda: ctl.consider("scroll down"))
+        worker.start()
+        self.assertTrue(started.wait(1))
+        self.assertTrue(ctl.covers("scroll down"))
+        release.set()
+        worker.join(2)
         self.assertTrue(ctl.covers("scroll down"))
 
     def test_smart_launcher_phrase_is_eligible_after_agreement(self) -> None:

@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .live_guardrails import is_destructive_intent
@@ -152,16 +153,36 @@ class EarlyStartController:
         self._agree = 0
         self._fired_plan: Optional[Dict[str, Any]] = None
         self._proc: Any = None
+        self._lock = threading.Lock()
+        self._runner_done = threading.Event()
+        self._runner_done.set()
+        self._in_flight_key = ""
+        self.last_result: Any = None
 
     def reset(self) -> None:
-        self._fired.clear()
-        self._pending_key = ""
-        self._agree = 0
-        self._fired_plan = None
-        self._proc = None
+        self.wait_for_runner()
+        with self._lock:
+            self._fired.clear()
+            self._pending_key = ""
+            self._agree = 0
+            self._fired_plan = None
+            self._proc = None
+            self._in_flight_key = ""
+            self.last_result = None
+
+    def wait_for_runner(self, timeout: float = 30.0) -> bool:
+        """Wait until an in-flight early action finishes."""
+        return bool(self._runner_done.wait(timeout))
 
     def covers(self, goal: str) -> bool:
         """True when the fired early-start plan still matches ``goal``."""
+        if self._in_flight_key:
+            current = classify_early_start(goal)
+            probe = current or {"goal": goal, "kind": "desktop_goal"}
+            return _plan_key(probe) == self._in_flight_key or (
+                re.sub(r"[^a-z0-9]+", " ", str(goal or "").lower()).strip()
+                == re.sub(r"[^a-z0-9]+", " ", str((self._fired_plan or {}).get("goal") or "").lower()).strip()
+            )
         if self._fired_plan is None:
             return False
         current = classify_early_start(goal)
@@ -218,22 +239,54 @@ class EarlyStartController:
                 self._on_reticle(str(plan.get("app") or plan.get("goal") or "target")[:40])
             except Exception:
                 _log.debug("early-start reticle callback failed", exc_info=True)
+        # Publish the plan before the runner so a final transcript can wait
+        # instead of starting a second desktop action.
+        self._fired.add(key)
+        self._fired_plan = plan
+        self._in_flight_key = key
+        self._runner_done.clear()
+        result: Any = None
         try:
             if plan.get("kind") in ("instant", "desktop_goal"):
                 if self._action_runner is None:
+                    self._clear_failed_fire(key)
                     return None
-                self._action_runner(str(plan.get("goal") or partial))
+                result = self._action_runner(str(plan.get("goal") or partial))
             else:
                 argv = list(plan.get("argv") or []) or (_argv_for(plan) or [])
                 if not argv:
+                    self._clear_failed_fire(key)
                     return None
                 launched = self._launcher(argv)
                 self._proc = launched
+                result = launched
         except Exception:
+            self._clear_failed_fire(key)
             return None
-        self._fired.add(key)
-        self._fired_plan = plan
+        finally:
+            self._in_flight_key = ""
+            self._runner_done.set()
+        self.last_result = result
+        if _early_result_failed(result):
+            self._clear_failed_fire(key)
+            return None
         return plan
+
+    def _clear_failed_fire(self, key: str) -> None:
+        self._fired.discard(key)
+        self._fired_plan = None
+        self._proc = None
+
+
+def _early_result_failed(result: Any) -> bool:
+    """True when an action runner reported failure without raising."""
+    if result is None:
+        return False
+    ok = getattr(result, "ok", None)
+    if ok is False:
+        return True
+    exit_code = getattr(result, "exit_code", None)
+    return exit_code not in (None, 0)
 
 
 def _argv_for(plan: Dict[str, Any]) -> Optional[List[str]]:
