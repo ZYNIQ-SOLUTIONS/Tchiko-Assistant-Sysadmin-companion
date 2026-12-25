@@ -1618,7 +1618,7 @@ class TchikoVoiceEngine:
             try:
                 timer.mark_speech_onset()
             except Exception:
-                pass
+                _log.debug("speech onset timer mark failed", exc_info=True)
         onset_cb = self.on_speech_onset
         if onset_cb is None:
             return

@@ -410,6 +410,7 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         engine = TchikoVoiceEngine(cfg)
         seen: list[str] = []
         engine.on_speech_onset = lambda: seen.append("onset")
+        engine.speech_timer = type("Timer", (), {"mark_speech_onset": staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("timer")))})()
         engine._begin_heard_speech()
         self.assertEqual(seen, ["onset"])
 
