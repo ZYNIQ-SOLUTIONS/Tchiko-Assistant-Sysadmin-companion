@@ -268,6 +268,51 @@ class TestLiveModeController(unittest.TestCase):
         self.assertEqual(result[0][0], False)
         self.voice.start_live.assert_not_called()
 
+    def test_voice_notify_during_interrupted_start_does_not_deadlock(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        real_save = self.cfg.save
+
+        def _save(*args: object, **kwargs: object) -> None:
+            if not entered.is_set():
+                entered.set()
+                release.wait(2.0)
+            real_save(*args, **kwargs)
+
+        def _stop_live() -> None:
+            voice_cfg = self.cfg.data.setdefault("voice", {})
+            voice_cfg["enabled"] = False
+            self.cfg.save(notify=True)
+
+        def _sync(data: dict) -> None:
+            live_on = bool((data.get("live_mode") or {}).get("enabled"))
+            voice_on = bool((data.get("voice") or {}).get("enabled"))
+            if (live_on or voice_on) and not self.ctrl.is_active:
+                self.ctrl.start()
+            elif not live_on and not voice_on and self.ctrl.is_active:
+                self.ctrl.stop()
+
+        self.cfg.save = _save  # type: ignore[method-assign]
+        self.voice.stop_live.side_effect = _stop_live
+        self.cfg.subscribe(_sync)
+        result: list[tuple[bool, str]] = []
+
+        worker = threading.Thread(target=lambda: result.append(self.ctrl.start()))
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        stopper = threading.Thread(target=self.ctrl.stop)
+        stopper.start()
+        deadline = time.monotonic() + 1.0
+        while self.ctrl.is_active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.set()
+        worker.join(timeout=2.0)
+        stopper.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertFalse(self.ctrl.is_active)
+        self.assertEqual(result[0][0], False)
+
     def test_late_vision_callback_stays_off_after_stop(self) -> None:
         ok, _msg = self.ctrl.start()
         self.assertTrue(ok)

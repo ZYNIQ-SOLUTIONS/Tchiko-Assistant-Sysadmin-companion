@@ -104,6 +104,7 @@ class LiveModeController:
 
         self._lock = threading.Lock()
         self._startup_lock = threading.Lock()
+        self._startup_owner: Optional[int] = None
         self._active = False
         self._arm_token = 0
         self._voice_state = "off"
@@ -245,8 +246,15 @@ class LiveModeController:
             self._control_detail = detail
         self._emit_unified_state()
 
+    def _startup_held_by_this_thread(self) -> bool:
+        return self._startup_owner == threading.get_ident()
+
     def start(self) -> Tuple[bool, str]:
         """Enable unified Live Mode: start Live Voice + arm Live Screen Stream & Desktop Control."""
+        # stop_live() can notify config listeners, which may call start() again
+        # on this same thread while the startup lock is already held.
+        if self._startup_held_by_this_thread():
+            return self._active, "Live Mode startup already in progress"
         with self._lock:
             if self._active:
                 return True, "Live Mode already active"
@@ -255,7 +263,11 @@ class LiveModeController:
             arm_token = self._arm_token
 
         with self._startup_lock:
-            return self._start_locked(arm_token)
+            self._startup_owner = threading.get_ident()
+            try:
+                return self._start_locked(arm_token)
+            finally:
+                self._startup_owner = None
 
     def _start_locked(self, arm_token: int) -> Tuple[bool, str]:
         stale = self._startup_interrupted(arm_token)
@@ -365,6 +377,15 @@ class LiveModeController:
             superseded = arm_token != self._arm_token and self._active
         if superseded:
             return False, "Live Mode start superseded"
+        # Clear enable flags before stop_live(). That call saves with notify=True,
+        # and a listener may try to start Live Mode again from this thread.
+        lm_cfg = self.config.data.setdefault("live_mode", {})
+        if bool(lm_cfg.get("enabled", False)):
+            lm_cfg["enabled"] = False
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = False
+        self.config.save(notify=False)
         try:
             self.voice_engine.stop_live()
         except Exception:
@@ -379,17 +400,12 @@ class LiveModeController:
             self.desktop_agent.disarm_live_vision()
         except Exception:
             _log.debug("interrupted Live Mode vision stop failed", exc_info=True)
-        lm_cfg = self.config.data.setdefault("live_mode", {})
-        if bool(lm_cfg.get("enabled", False)):
-            lm_cfg["enabled"] = False
-        voice_cfg = self.config.data.setdefault("voice", {})
-        if bool(voice_cfg.get("enabled", False)):
-            voice_cfg["enabled"] = False
-        self.config.save(notify=False)
         return False, "Live Mode stopped during startup"
 
     def stop(self) -> None:
         """Disable unified Live Mode: stop Live Voice, Live Screen Stream, and any desktop control."""
+        if self._startup_held_by_this_thread():
+            return
         with self._lock:
             self._active = False
             self._arm_token += 1
@@ -408,27 +424,34 @@ class LiveModeController:
                 _log.warning("live upgrade kill-switch trip failed", exc_info=True)
 
         with self._startup_lock:
-            with self._lock:
-                superseded = self._active or self._arm_token != stop_token
-            if superseded:
-                return
-            lm_cfg = self.config.data.setdefault("live_mode", {})
-            if bool(lm_cfg.get("enabled", False)):
-                lm_cfg["enabled"] = False
-            voice_cfg = self.config.data.setdefault("voice", {})
-            if bool(voice_cfg.get("enabled", False)):
-                voice_cfg["enabled"] = False
-            self.config.save(notify=False)
+            self._startup_owner = threading.get_ident()
+            try:
+                self._stop_locked(stop_token)
+            finally:
+                self._startup_owner = None
 
-            if self.upgrade is not None:
-                try:
-                    self.upgrade.stop()
-                except Exception:
-                    _log.warning("live upgrade stop failed", exc_info=True)
-            self.desktop_agent.cancel()
-            self.desktop_agent.disarm_live_vision()
-            self.voice_engine.stop_live()
-            self._emit_unified_state()
+    def _stop_locked(self, stop_token: int) -> None:
+        with self._lock:
+            superseded = self._active or self._arm_token != stop_token
+        if superseded:
+            return
+        lm_cfg = self.config.data.setdefault("live_mode", {})
+        if bool(lm_cfg.get("enabled", False)):
+            lm_cfg["enabled"] = False
+        voice_cfg = self.config.data.setdefault("voice", {})
+        if bool(voice_cfg.get("enabled", False)):
+            voice_cfg["enabled"] = False
+        self.config.save(notify=False)
+
+        if self.upgrade is not None:
+            try:
+                self.upgrade.stop()
+            except Exception:
+                _log.warning("live upgrade stop failed", exc_info=True)
+        self.desktop_agent.cancel()
+        self.desktop_agent.disarm_live_vision()
+        self.voice_engine.stop_live()
+        self._emit_unified_state()
 
     def _on_partial_transcript(self, text: str) -> None:
         cleaned = (text or "").strip()
