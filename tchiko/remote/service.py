@@ -2050,7 +2050,10 @@ class RemoteControlService:
                     pass
 
         self.config.save(notify=True)
-        if live_enabled_patch is not None and self._owns_live_mode and self._live_mode is not None:
+        # Start/stop the attached controller even when Tchiko Desktop owns it.
+        # Desktop also reacts to the config notify; LiveModeController.start/stop
+        # are idempotent if the other path already applied the same flag.
+        if live_enabled_patch is not None and self._live_mode is not None:
             if live_enabled_patch and not self._live_mode.is_active:
                 threading.Thread(target=self._live_mode.start, daemon=True).start()
             elif not live_enabled_patch and self._live_mode.is_active:

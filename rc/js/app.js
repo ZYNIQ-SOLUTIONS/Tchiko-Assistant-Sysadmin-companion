@@ -3,6 +3,7 @@
 
 import { BoopFaceAvatar, COATS, MOODS } from './boopface.js';
 import { TchikoChannel } from './channel.js';
+import { HoldToTalkRecorder, LiveTtsPlayer } from './live_audio.js';
 import { renderMarkdownInto } from './markdown.js';
 import { SigilCameraScanner, consumeHashPairToken, decodeManualPairCode, decodeSigilFromBlob } from './scanner.js';
 import { RingGauge, copyText, iconSvg, showToast } from './ui.js';
@@ -134,6 +135,15 @@ class TchikoRCApp {
     this._coatPreviews = {};
     this._pendingClarification = null;
     this._pendingExpEvents = [];
+    this._liveCatalog = null;
+    this._liveSnap = null;
+    this._liveScreenOn = false;
+    this._livePtrMode = 'click';
+    this._liveHoldActive = false;
+    this._liveUtteranceSeq = 0;
+    this._liveHoldTimer = null;
+    this._liveRecorder = null;
+    this._liveTts = null;
   }
 
   init() {
@@ -475,6 +485,7 @@ class TchikoRCApp {
   }
 
   _showPairScreen(reason) {
+    this._teardownLiveSession();
     $('session-modal').hidden = true;
     $('app-shell').hidden = true;
     $('pair-screen').hidden = false;
@@ -659,6 +670,7 @@ class TchikoRCApp {
     $('btn-send').addEventListener('click', () => this._submitComposer());
     this._syncSend = syncSend;
     this._initRcVoice();
+    this._initLiveMode();
     $('app-shell').setAttribute('data-view', this.state.view || 'chat');
 
     // Activity clear & client-side filter chips
@@ -784,6 +796,7 @@ class TchikoRCApp {
     // Select choices
     const fillSelect = (id, list) => {
       const sel = $(id);
+      if (!sel) return;
       sel.innerHTML = '';
       for (const [val, label] of list) {
         const opt = document.createElement('option');
@@ -796,6 +809,8 @@ class TchikoRCApp {
     fillSelect('set-file-access', ACCESS_CHOICES);
     fillSelect('set-net-access', ACCESS_CHOICES);
     fillSelect('set-model', MODELS.map((m) => [m, m]));
+    fillSelect('set-voice-backend', [['auto', 'Auto'], ['vllm', 'vLLM'], ['ollama', 'Ollama']]);
+    this._fillSelect = fillSelect;
 
     // Coat picker
     const coatGrid = $('settings-coat-grid');
@@ -922,6 +937,7 @@ class TchikoRCApp {
 
     $('btn-settings-disconnect').addEventListener('click', () => this._disconnectManual());
     $('btn-settings-unpair').addEventListener('click', () => this._unpairDevice());
+    this._bindLiveSettings();
   }
 
   _makeTile({ icon, title, desc, prompt, code }) {
@@ -945,7 +961,7 @@ class TchikoRCApp {
 
   _switchView(view) {
     if (view !== this.state.view) this._tapHaptic();
-    this.state.view = view;
+    const previous = this.state.view;
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.nav === view);
     });
@@ -953,8 +969,9 @@ class TchikoRCApp {
       view = 'brain';
       this._switchBrainTab('experiences');
     }
+    this.state.view = view;
     $('app-shell')?.setAttribute('data-view', view);
-    for (const v of ['chat', 'system', 'brain', 'activity', 'settings']) {
+    for (const v of ['chat', 'live', 'system', 'brain', 'activity', 'settings']) {
       const panel = $(`view-${v}`);
       if (!panel) continue;
       const show = v === view;
@@ -965,6 +982,8 @@ class TchikoRCApp {
         panel.classList.add('view-enter');
       }
     }
+    if (previous === 'live' && view !== 'live') this._leaveLiveView();
+    if (view === 'live') this._enterLiveView();
     if (view === 'system') this._send({ type: 'request_telemetry' });
     if (view === 'brain') {
       this._renderBrainPage();
@@ -980,8 +999,9 @@ class TchikoRCApp {
     document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.settingsTab === tab);
     });
-    for (const t of ['access', 'agent', 'companion', 'remote']) {
-      $(`settings-panel-${t}`).hidden = t !== tab;
+    for (const t of ['access', 'agent', 'live', 'companion', 'remote']) {
+      const panel = $(`settings-panel-${t}`);
+      if (panel) panel.hidden = t !== tab;
     }
   }
 
@@ -1078,6 +1098,40 @@ class TchikoRCApp {
         break;
       case 'config_updated':
         this._applyConfig(msg.config);
+        break;
+      case 'live_state':
+        this._applyLiveState(msg.live || {});
+        break;
+      case 'live_voice_stage':
+        this._onLiveVoiceStage(msg);
+        break;
+      case 'live_voice_transcript':
+        this._onLiveVoiceTranscript(msg);
+        break;
+      case 'live_tts_chunk':
+        this._onLiveTtsChunk(msg);
+        break;
+      case 'live_tts_done':
+        this._onLiveTtsDone(msg);
+        break;
+      case 'live_tts_stop':
+        this._liveTts?.stop();
+        this._setLiveViewClass('is-speaking', false);
+        break;
+      case 'live_narration':
+        this._setLiveCaption('assistant', msg.text || '');
+        break;
+      case 'live_screen_frame':
+        this._onLiveScreenFrame(msg);
+        break;
+      case 'live_screen_unavailable':
+        this._onLiveScreenUnavailable(msg);
+        break;
+      case 'live_vision_result':
+        if (msg.message) showToast(msg.message, msg.ok ? 'success' : 'warn');
+        break;
+      case 'live_input_ack':
+        if (msg.ok === false && msg.detail) showToast(msg.detail, 'warn');
         break;
       case 'tunnel_status':
         this._applyTransportLabel(msg.tunnel, this.state.viaProxy);
@@ -1227,6 +1281,8 @@ class TchikoRCApp {
     if (sync.cwd) this._setCwd(sync.cwd);
     if (sync.telemetry) this._applyTelemetry(sync.telemetry);
     if (sync.config) this._applyConfig(sync.config);
+    if (sync.live_catalog) this._applyLiveCatalog(sync.live_catalog);
+    if (sync.live) this._applyLiveState(sync.live);
     if (Array.isArray(sync.experiences) || sync.learning_metrics) {
       this._applyExperiencesSync(sync.experiences || [], sync.learning_metrics || null);
     }
@@ -1349,6 +1405,29 @@ class TchikoRCApp {
       syncRangeFill($('set-opacity'));
       $('set-always-top').checked = Boolean(gw.always_on_top);
       $('set-bubble').checked = Boolean(gw.show_speech_bubble);
+
+      const liveOn = Boolean((cfg.live_mode && cfg.live_mode.enabled) || (cfg.voice && cfg.voice.enabled));
+      if ($('set-live-enabled')) $('set-live-enabled').checked = liveOn;
+      const vc = cfg.voice || {};
+      if ($('set-voice-backend') && vc.backend) $('set-voice-backend').value = vc.backend;
+      if ($('set-voice-model') && vc.model) $('set-voice-model').value = vc.model;
+      if ($('set-voice-preset') && vc.voice) $('set-voice-preset').value = vc.voice;
+      if ($('set-voice-ack')) $('set-voice-ack').checked = vc.speak_acknowledgements !== false;
+      if ($('set-voice-progress')) $('set-voice-progress').checked = vc.speak_progress !== false;
+      if ($('set-voice-done')) $('set-voice-done').checked = vc.speak_completions !== false;
+      if ($('set-voice-barge')) $('set-voice-barge').checked = vc.barge_in !== false;
+      if ($('set-voice-wake')) $('set-voice-wake').checked = Boolean(vc.wake_word_only);
+      const dc = cfg.desktop_control || {};
+      if ($('set-vision-model') && dc.vision_model) $('set-vision-model').value = dc.vision_model;
+      if ($('set-desktop-backend') && dc.backend) $('set-desktop-backend').value = dc.backend;
+      if ($('set-desktop-atspi')) $('set-desktop-atspi').checked = Boolean(dc.use_atspi_invoke);
+      if ($('set-vision-steps')) {
+        const steps = Math.max(3, Math.min(25, Number(dc.max_steps) || 10));
+        $('set-vision-steps').value = String(steps);
+        if ($('set-vision-steps-val')) $('set-vision-steps-val').textContent = `${steps} steps`;
+        syncRangeFill($('set-vision-steps'));
+      }
+      this._syncHostLiveChip(liveOn);
     } finally {
       this._updatingSettings = false;
     }
@@ -2380,6 +2459,409 @@ class TchikoRCApp {
     list.append(row);
     while (list.children.length > 300) list.firstElementChild.remove();
     this._applyActivityFilter();
+  }
+
+  _initLiveMode() {
+    const liveFace = $('live-boopface');
+    if (liveFace) {
+      this.avatars.live = new BoopFaceAvatar(liveFace, { size: 92, coat: 'phantom_cyan' });
+    }
+    this._liveRecorder = new HoldToTalkRecorder({
+      onLevel: (level) => {
+        const view = $('view-live');
+        if (view) view.style.setProperty('--live-level', String(level || 0));
+      },
+      onError: (msg) => showToast(msg || 'Microphone permission denied.', 'error'),
+    });
+    this._liveTts = new LiveTtsPlayer({
+      onSpeakingChange: (speaking) => {
+        this._setLiveViewClass('is-speaking', speaking);
+        if (speaking) this._setLiveStatus('speaking', 'Speaking…');
+        else if (!this._liveHoldActive) this._restoreLiveStatusFromSnap();
+      },
+    });
+
+    const ptt = $('btn-live-ptt');
+    if (ptt) {
+      const start = (ev) => {
+        ev.preventDefault();
+        try { ptt.setPointerCapture(ev.pointerId); } catch {}
+        this._startLiveHold();
+      };
+      const end = (ev) => {
+        ev.preventDefault();
+        this._finishLiveHold();
+      };
+      ptt.addEventListener('pointerdown', start);
+      ptt.addEventListener('pointerup', end);
+      ptt.addEventListener('pointercancel', () => this._cancelLiveHold());
+      ptt.addEventListener('lostpointercapture', () => {
+        if (this._liveHoldActive) this._finishLiveHold();
+      });
+    }
+
+    $('btn-live-host-toggle')?.addEventListener('click', () => {
+      const want = !Boolean(this._liveSnap && this._liveSnap.active);
+      this._send({ type: 'live_mode_toggle', enabled: want });
+    });
+    $('btn-live-audio-toggle')?.addEventListener('click', () => this._toggleLiveAudioMute());
+    $('btn-live-stop')?.addEventListener('click', () => {
+      this._liveTts?.stop();
+      this._send({ type: 'live_stop_control' });
+    });
+    $('btn-live-screen-toggle')?.addEventListener('click', () => this._toggleLiveScreen());
+    $('btn-live-screen-refresh')?.addEventListener('click', () => {
+      this._send({ type: 'live_screen_snapshot', allow_portal: false });
+    });
+    $('btn-live-arm-vision')?.addEventListener('click', () => {
+      this._send({ type: 'live_vision_arm', enabled: true });
+    });
+    $('btn-live-ask-screen')?.addEventListener('click', () => {
+      this._send({ type: 'prompt', text: 'look at my screen' });
+    });
+    $('btn-live-type-toggle')?.addEventListener('click', () => {
+      const bar = $('live-key-bar');
+      const btn = $('btn-live-type-toggle');
+      if (!bar || !btn) return;
+      const open = bar.hidden;
+      bar.hidden = !open;
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-live-ptr]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._livePtrMode = btn.dataset.livePtr || 'click';
+        document.querySelectorAll('[data-live-ptr]').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+      });
+    });
+    document.querySelectorAll('[data-live-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const keys = String(btn.dataset.liveKey || '');
+        const action = keys.includes('+') ? 'hotkey' : 'key';
+        this._send({ type: 'live_screen_input', input: { action, keys } });
+      });
+    });
+    $('live-type-form')?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const input = $('live-type-input');
+      const text = (input?.value || '').trim();
+      if (!text) return;
+      input.value = '';
+      this._send({ type: 'live_screen_input', input: { action: 'type', text, press_enter: true } });
+    });
+    $('live-screen-viewport')?.addEventListener('click', (ev) => this._onLiveScreenTap(ev));
+  }
+
+  _bindLiveSettings() {
+    const sendLivePatch = () => {
+      if (this._updatingSettings) return;
+      this._send({
+        type: 'update_config',
+        patch: {
+          live_mode: { enabled: Boolean($('set-live-enabled')?.checked) },
+          voice: {
+            enabled: Boolean($('set-live-enabled')?.checked),
+            backend: $('set-voice-backend')?.value,
+            model: $('set-voice-model')?.value,
+            voice: $('set-voice-preset')?.value,
+            speak_acknowledgements: Boolean($('set-voice-ack')?.checked),
+            speak_progress: Boolean($('set-voice-progress')?.checked),
+            speak_completions: Boolean($('set-voice-done')?.checked),
+            barge_in: Boolean($('set-voice-barge')?.checked),
+            wake_word_only: Boolean($('set-voice-wake')?.checked),
+          },
+          desktop_control: {
+            vision_model: $('set-vision-model')?.value,
+            backend: $('set-desktop-backend')?.value,
+            use_atspi_invoke: Boolean($('set-desktop-atspi')?.checked),
+            max_steps: Number($('set-vision-steps')?.value) || 10,
+          },
+        },
+      });
+    };
+    for (const id of [
+      'set-live-enabled', 'set-voice-backend', 'set-voice-model', 'set-voice-preset',
+      'set-voice-ack', 'set-voice-progress', 'set-voice-done', 'set-voice-barge', 'set-voice-wake',
+      'set-vision-model', 'set-desktop-backend', 'set-desktop-atspi',
+    ]) {
+      $(id)?.addEventListener('change', sendLivePatch);
+    }
+    $('set-vision-steps')?.addEventListener('input', () => {
+      const steps = Number($('set-vision-steps').value) || 10;
+      if ($('set-vision-steps-val')) $('set-vision-steps-val').textContent = `${steps} steps`;
+      syncRangeFill($('set-vision-steps'));
+    });
+    $('set-vision-steps')?.addEventListener('change', sendLivePatch);
+    $('btn-set-test-voice')?.addEventListener('click', () => {
+      this._liveTts?.unlock();
+      this._send({ type: 'live_test_voice', speak_on_host: false });
+    });
+  }
+
+  _applyLiveCatalog(catalog) {
+    this._liveCatalog = catalog || {};
+    const fill = this._fillSelect;
+    if (typeof fill !== 'function') return;
+    const voices = Array.isArray(catalog.voice_choices) ? catalog.voice_choices : [];
+    const models = Array.isArray(catalog.voice_models) ? catalog.voice_models.map((m) => [m, m]) : [];
+    const vision = Array.isArray(catalog.vision_models) ? catalog.vision_models.map((m) => [m, m]) : [];
+    const backends = Array.isArray(catalog.desktop_backends) ? catalog.desktop_backends : [];
+    if (voices.length) fill('set-voice-preset', voices);
+    if (models.length) fill('set-voice-model', models);
+    if (vision.length) fill('set-vision-model', vision);
+    if (backends.length) fill('set-desktop-backend', backends);
+    if (this.config) this._applyConfig(this.config);
+  }
+
+  _applyLiveState(live) {
+    this._liveSnap = live || {};
+    const active = Boolean(live.active);
+    this._syncHostLiveChip(active);
+    const navDot = $('nav-live-dot');
+    if (navDot) navDot.hidden = !active;
+    const stopBtn = $('btn-live-stop');
+    if (stopBtn) stopBtn.hidden = !(live.controlling || live.state === 'speaking' || this._liveTts?.isSpeaking);
+    if (this.state.view === 'live' && !this._liveHoldActive && !this._liveTts?.isSpeaking) {
+      this._setLiveStatus(live.state || (active ? 'listening' : 'ready'), live.detail || (active ? 'Live Mode ready' : 'Ready'));
+    }
+    if (live.vision_active && this._liveScreenOn) {
+      const empty = $('live-screen-empty-text');
+      if (empty && $('live-screen-img')?.hidden) empty.textContent = 'Waiting for live desktop frame…';
+    }
+  }
+
+  _syncHostLiveChip(active) {
+    const btn = $('btn-live-host-toggle');
+    if (!btn) return;
+    btn.classList.toggle('active', Boolean(active));
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+
+  _setLiveStatus(state, detail) {
+    const pill = $('live-status-pill');
+    const label = $('live-status-label');
+    if (pill) {
+      pill.className = `live-status-pill state-${state || 'ready'}`;
+    }
+    if (label) label.textContent = detail || 'Ready';
+  }
+
+  _restoreLiveStatusFromSnap() {
+    const live = this._liveSnap || {};
+    this._setLiveStatus(live.state || 'ready', live.detail || 'Ready');
+  }
+
+  _setLiveViewClass(cls, on) {
+    $('view-live')?.classList.toggle(cls, Boolean(on));
+  }
+
+  _setLiveCaption(which, text) {
+    const user = $('live-user-transcript');
+    const assistant = $('live-assistant-caption');
+    const clean = String(text || '').trim();
+    if (which === 'user' && user) {
+      user.hidden = !clean;
+      user.textContent = clean;
+    }
+    if (which === 'assistant' && assistant) {
+      assistant.hidden = !clean;
+      assistant.textContent = clean;
+    }
+  }
+
+  _enterLiveView() {
+    this.avatars.live?.start();
+    this._liveTts?.unlock();
+    if (this._liveSnap) this._applyLiveState(this._liveSnap);
+    else this._setLiveStatus('ready', 'Ready');
+    if (this._liveScreenOn) this._send({ type: 'live_screen_subscribe', fps: 4 });
+  }
+
+  _leaveLiveView() {
+    this._cancelLiveHold();
+    this.avatars.live?.stop();
+    if (this._liveScreenOn) this._send({ type: 'live_screen_unsubscribe' });
+  }
+
+  _teardownLiveSession() {
+    this._cancelLiveHold();
+    this._liveRecorder?.release();
+    this._liveTts?.stop();
+    this._liveScreenOn = false;
+    this.avatars.live?.stop();
+  }
+
+  async _startLiveHold() {
+    if (this._liveHoldActive) return;
+    this._liveTts?.unlock();
+    this._liveTts?.stop();
+    this._send({ type: 'live_tts_interrupt' });
+    const result = await this._liveRecorder.startHold();
+    if (!result || !result.started) return;
+    this._liveHoldActive = true;
+    this._setLiveViewClass('is-recording', true);
+    this._setLiveStatus('recording', 'Listening…');
+    const hint = $('live-ptt-hint');
+    if (hint) hint.textContent = 'Release to send';
+    const timer = $('live-ptt-timer');
+    if (timer) {
+      timer.hidden = false;
+      timer.textContent = '0:00';
+    }
+    const started = Date.now();
+    if (this._liveHoldTimer) clearInterval(this._liveHoldTimer);
+    this._liveHoldTimer = setInterval(() => {
+      const sec = Math.floor((Date.now() - started) / 1000);
+      if (timer) timer.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+    }, 250);
+  }
+
+  _cancelLiveHold() {
+    this._liveHoldActive = false;
+    this._liveRecorder?.cancelHold();
+    this._clearLiveHoldUi();
+  }
+
+  _finishLiveHold() {
+    if (!this._liveHoldActive) return;
+    this._liveHoldActive = false;
+    const captured = this._liveRecorder.stopHold();
+    this._clearLiveHoldUi();
+    if (!captured || (!captured.wavB64 && !captured.fallbackTranscript)) {
+      this._setLiveStatus('ready', "Didn't catch that — hold center while talking");
+      return;
+    }
+    this._liveUtteranceSeq += 1;
+    const uid = `rc-${this._liveUtteranceSeq}`;
+    this._setLiveStatus('thinking', 'Transcribing…');
+    this._setLiveViewClass('is-thinking', true);
+    this._send({
+      type: 'live_voice_utterance',
+      utterance_id: uid,
+      wav_b64: captured.wavB64 || '',
+      client_transcript: captured.fallbackTranscript || '',
+      speak_on_host: false,
+    });
+  }
+
+  _clearLiveHoldUi() {
+    this._setLiveViewClass('is-recording', false);
+    if (this._liveHoldTimer) {
+      clearInterval(this._liveHoldTimer);
+      this._liveHoldTimer = null;
+    }
+    const timer = $('live-ptt-timer');
+    if (timer) timer.hidden = true;
+    const hint = $('live-ptt-hint');
+    if (hint) hint.textContent = 'Press and hold center to talk · Release to send';
+    const view = $('view-live');
+    if (view) view.style.setProperty('--live-level', '0');
+  }
+
+  _onLiveVoiceStage(msg) {
+    const stage = String(msg.stage || '');
+    const detail = String(msg.detail || stage || 'Ready');
+    this._setLiveViewClass('is-thinking', stage === 'thinking' || stage === 'transcribing');
+    this._setLiveStatus(stage || 'ready', detail);
+    if (stage === 'empty' || stage === 'idle' || stage === 'busy') {
+      this._setLiveViewClass('is-thinking', false);
+    }
+  }
+
+  _onLiveVoiceTranscript(msg) {
+    this._setLiveCaption('user', msg.text || '');
+  }
+
+  _onLiveTtsChunk(msg) {
+    this._setLiveCaption('assistant', msg.text || '');
+    this._liveTts?.enqueue({ wavB64: msg.wav_b64 || '', text: msg.text || '' });
+  }
+
+  _onLiveTtsDone(msg) {
+    if (msg.text) this._setLiveCaption('assistant', msg.text);
+    this._setLiveViewClass('is-thinking', false);
+  }
+
+  _toggleLiveAudioMute() {
+    if (!this._liveTts) return;
+    this._liveTts.muted = !this._liveTts.muted;
+    if (this._liveTts.muted) this._liveTts.stop();
+    const btn = $('btn-live-audio-toggle');
+    const lbl = $('live-audio-lbl');
+    const on = !this._liveTts.muted;
+    btn?.classList.toggle('active', on);
+    btn?.setAttribute('aria-pressed', on ? 'true' : 'false');
+    if (lbl) lbl.textContent = on ? 'Voice' : 'Muted';
+  }
+
+  _toggleLiveScreen() {
+    this._liveScreenOn = !this._liveScreenOn;
+    const btn = $('btn-live-screen-toggle');
+    const card = $('live-screen-card');
+    btn?.classList.toggle('active', this._liveScreenOn);
+    btn?.setAttribute('aria-pressed', this._liveScreenOn ? 'true' : 'false');
+    if (card) card.hidden = !this._liveScreenOn;
+    $('view-live')?.classList.toggle('has-screen', this._liveScreenOn);
+    if (this._liveScreenOn) {
+      this._send({ type: 'live_screen_subscribe', fps: 4 });
+    } else {
+      this._send({ type: 'live_screen_unsubscribe' });
+    }
+  }
+
+  _onLiveScreenFrame(msg) {
+    const img = $('live-screen-img');
+    const empty = $('live-screen-empty');
+    const meta = $('live-screen-meta');
+    if (!img) return;
+    const b64 = String(msg.jpeg_b64 || '');
+    if (!b64) return;
+    img.src = `data:image/jpeg;base64,${b64}`;
+    img.hidden = false;
+    if (empty) empty.hidden = true;
+    if (meta) {
+      const w = msg.width || '?';
+      const h = msg.height || '?';
+      meta.textContent = `${w}×${h}`;
+    }
+    img.dataset.screenW = String(msg.width || '');
+    img.dataset.screenH = String(msg.height || '');
+  }
+
+  _onLiveScreenUnavailable(msg) {
+    const img = $('live-screen-img');
+    const empty = $('live-screen-empty');
+    const emptyText = $('live-screen-empty-text');
+    if (img) img.hidden = true;
+    if (empty) empty.hidden = false;
+    if (emptyText) {
+      emptyText.textContent = msg.vision_armed
+        ? 'Screen capture returned no frame. Try Arm PipeWire ScreenCast.'
+        : 'Waiting for live desktop frame…';
+    }
+  }
+
+  _onLiveScreenTap(ev) {
+    const img = $('live-screen-img');
+    if (!img || img.hidden) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    const mode = this._livePtrMode || 'click';
+    let input;
+    if (mode === 'scroll_up') input = { action: 'scroll', x: nx, y: ny, scroll_y: 4 };
+    else if (mode === 'scroll_down') input = { action: 'scroll', x: nx, y: ny, scroll_y: -4 };
+    else input = { action: mode, x: nx, y: ny };
+    this._send({ type: 'live_screen_input', input });
+    const ripple = $('live-tap-ripple');
+    if (ripple) {
+      ripple.hidden = false;
+      ripple.style.left = `${ev.clientX - rect.left}px`;
+      ripple.style.top = `${ev.clientY - rect.top}px`;
+      setTimeout(() => { ripple.hidden = true; }, 420);
+    }
   }
 
   _initRcVoice() {

@@ -2,7 +2,8 @@
 
 Live Mode is the hands-free path for voice, live screen capture, and desktop
 control. Enable it from Settings, the Chat microphone button, the companion
-dock, the right-click menu, or the system tray.
+dock, the right-click menu, or the system tray. On Tchiko RC, open the Live
+tab for hold-to-talk, the screen stream, and the Host Live toggle.
 
 The default path is the upgrade stack below. Ollama `lfm3-audio:2b` remains
 selectable as **Legacy Ollama** in Settings.
