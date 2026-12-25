@@ -415,15 +415,19 @@ class UtteranceTurnCoalescer:
         """Add a newly transcribed segment and schedule (or extend) the turn completion timer."""
         seg = (text or "").strip()
         with self._lock:
-            self._user_speaking = False
             if seg and not is_bare_wake_phrase(seg):
                 incoming_session = int(session)
                 if self._segment_sessions and int(self._segment_sessions[-1]) != incoming_session:
                     buffered_session = int(self._segment_sessions[-1])
                     if incoming_session < buffered_session:
-                        # Speech may have canceled the flush timer. Keep the newer
-                        # buffered turn moving after this stale segment is ignored.
-                        if self._segments and self._timer is None:
+                        # A delayed older-session transcript is not the current
+                        # speech burst. Leave speaking set so the newer turn
+                        # cannot flush while the user is still talking.
+                        if (
+                            not self._user_speaking
+                            and self._segments
+                            and self._timer is None
+                        ):
                             combined = combine_utterance_segments(self._segments)
                             incomplete = is_utterance_incomplete(combined)
                             self._schedule_timer_locked(incomplete=incomplete)
@@ -434,6 +438,7 @@ class UtteranceTurnCoalescer:
                 self._segments.append(seg)
                 self._segment_gens.append(int(generation))
                 self._segment_sessions.append(incoming_session)
+            self._user_speaking = False
             if not self._segments:
                 return
             combined = combine_utterance_segments(self._segments)

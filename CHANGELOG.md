@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Tchiko RC chat preview**: Assistant replies sit in a readable card, and chat type is larger and higher contrast on phones.
 
 ### Fixed
+- **Live Mode coalescer**: A delayed transcript from an earlier session no longer clears the speaking flag or flushes a newer buffered turn while the user is still talking.
 - **Tchiko RC Live Mode**: The RC Live tab and Settings → Live Mode panel now show and talk to the existing encrypted Live Mode protocol (hold-to-talk, host Live Mode, screen stream, and voice replies). Those controls were present in the HTML but never wired in `rc/js/app.js`.
 
 ## [2.1.1] - 2026-12-24

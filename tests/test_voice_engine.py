@@ -673,7 +673,7 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
             ],
         )
 
-    def test_stale_segment_reschedules_newer_buffered_turn(self) -> None:
+    def test_stale_segment_does_not_flush_while_user_is_speaking(self) -> None:
         flushed: list[str] = []
         coalescer = UtteranceTurnCoalescer(
             on_flush=flushed.append,
@@ -683,6 +683,29 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         self.addCleanup(coalescer.clear)
         coalescer.add_segment("scroll down", 1, 3)
         coalescer.notify_speech_started()
+        coalescer.add_segment("old command", 4, 1)
+        time.sleep(0.2)
+        self.assertEqual(flushed, [])
+        self.assertTrue(coalescer.is_user_speaking)
+        self.assertEqual(coalescer.pending_text, "scroll down")
+        coalescer.notify_speech_ended_no_text()
+        deadline = time.monotonic() + 1.0
+        while not flushed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(flushed, ["scroll down"])
+
+    def test_stale_segment_reschedules_newer_buffered_turn(self) -> None:
+        flushed: list[str] = []
+        coalescer = UtteranceTurnCoalescer(
+            on_flush=flushed.append,
+            get_complete_wait=lambda: 0.05,
+            get_incomplete_wait=lambda: 0.05,
+        )
+        self.addCleanup(coalescer.clear)
+        coalescer.add_segment("scroll down", 1, 3)
+        with coalescer._lock:
+            coalescer._cancel_timer_locked()
+            coalescer._user_speaking = False
         coalescer.add_segment("old command", 4, 1)
         deadline = time.monotonic() + 1.0
         while not flushed and time.monotonic() < deadline:
