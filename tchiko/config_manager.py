@@ -315,6 +315,7 @@ class ConfigManager:
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._last_save_mtime: float = 0.0
         self._secrets_readable = False
+        self._secrets_captured = True
         self._loaded_urls: Dict[str, str] = {}
         from .env_store import bind_store_dir, get_store
 
@@ -601,10 +602,27 @@ class ConfigManager:
                 callback(data_ref)
             except Exception:
                 pass
+        self._secrets_captured = captured
         if not captured:
             # Unrelated settings are already on disk. Raising here would skip
             # caller follow-up such as a tunnel start or a Live Mode change.
             _log.warning("Environment secrets could not be stored.")
+
+    def secrets_captured(self) -> bool:
+        """Return True when the last save wrote environment values to the store."""
+        return self._secrets_captured
+
+    def secret_is_stored(self, name: str, value: str) -> bool:
+        """Return True when the encrypted store holds this exact secret."""
+        from .env_store import _clean_secret
+
+        expected = _clean_secret(value)
+        if not expected:
+            return False
+        try:
+            return self.env_store.get(name) == expected
+        except Exception:
+            return False
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Register a listener invoked whenever settings are updated."""

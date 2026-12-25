@@ -367,6 +367,8 @@ class TestEnvStore(unittest.TestCase):
             self.cfg.save(notify=False)
             continued = True
         self.assertTrue(continued)
+        self.assertFalse(self.cfg.secrets_captured())
+        self.assertFalse(self.cfg.secret_is_stored("gemini_api_key", "edited-gemini-key"))
         disk = self.cfg_path.read_text(encoding="utf-8")
         self.assertNotIn("edited-gemini-key", disk)
         self.assertNotIn("stored-gemini-key", disk)
@@ -459,6 +461,61 @@ class TestEnvironmentWindow(unittest.TestCase):
                 self.assertEqual(entry.get_text(), "")
                 self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Set")
                 self.assertNotIn("window-secret-key", entry.get_text())
+            finally:
+                win.destroy()
+
+    def test_settings_does_not_claim_a_token_was_saved_when_capture_fails(self) -> None:
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "settings.json"
+            cfg = ConfigManager(config_path=cfg_path)
+            win = TchikoSettingsWindow(cfg)
+            try:
+                win.cf_token_entry.set_text("new-tunnel-token-value")
+                with patch.object(cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+                    win._on_save_cf_tunnel()
+                self.assertNotEqual(win.cf_save_btn.get_label(), "Saved!")
+                self.assertIn("not stored", win.cf_feedback_lbl.get_text().lower())
+                self.assertNotEqual(cfg.env_store.get("cloudflare_tunnel_token"), "new-tunnel-token-value")
+                self.assertEqual(cfg.data.get("remote", {}).get("cloudflare_tunnel", {}).get("tunnel_token"), "new-tunnel-token-value")
+                disk = cfg_path.read_text(encoding="utf-8")
+                self.assertNotIn("new-tunnel-token-value", disk)
+            finally:
+                win.destroy()
+            reset_store_cache()
+            reloaded = ConfigManager(config_path=cfg_path)
+            self.assertNotEqual(reloaded.env_store.get("cloudflare_tunnel_token"), "new-tunnel-token-value")
+
+    def test_environment_window_reports_a_failed_secret_write(self) -> None:
+        from tchiko.env_window import TchikoEnvironmentWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            win = TchikoEnvironmentWindow(cfg)
+            try:
+                win._secret_entries["gemini_api_key"].set_text("typed-gemini-key")
+                with patch.object(cfg.env_store, "set", side_effect=OSError("store write failed")):
+                    win._save_secret("gemini_api_key")
+                self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Not saved")
+                self.assertEqual(win._secret_entries["gemini_api_key"].get_text(), "typed-gemini-key")
+                self.assertFalse(cfg.env_store.is_set("gemini_api_key"))
+            finally:
+                win.destroy()
+
+    def test_environment_window_keeps_a_secret_written_before_save_fails(self) -> None:
+        from tchiko.env_window import TchikoEnvironmentWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            win = TchikoEnvironmentWindow(cfg)
+            try:
+                win._secret_entries["gemini_api_key"].set_text("typed-gemini-key")
+                with patch.object(cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+                    win._save_secret("gemini_api_key")
+                self.assertEqual(cfg.env_store.get("gemini_api_key"), "typed-gemini-key")
+                self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Set")
+                self.assertEqual(win._secret_entries["gemini_api_key"].get_text(), "")
             finally:
                 win.destroy()
 

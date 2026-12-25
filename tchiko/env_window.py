@@ -191,9 +191,18 @@ class TchikoEnvironmentWindow(Gtk.Window):
         if not raw.strip():
             self.refresh()
             return
-        with self.config._lock:
-            self.config.env_store.set(name, raw)
-            self._apply_store_to_config()
+        try:
+            with self.config._lock:
+                self.config.env_store.set(name, raw)
+                self._apply_store_to_config()
+        except Exception:
+            self._secret_status[name].set_text("Not saved")
+            return
+        if not self.config.secret_is_stored(name, raw):
+            # set() already failed to leave the value in the store, or a later
+            # read cannot see it. Do not refresh as though the secret persisted.
+            self._secret_status[name].set_text("Not saved")
+            return
         self.refresh()
 
     def _save_url(self, name: str) -> None:
@@ -207,12 +216,25 @@ class TchikoEnvironmentWindow(Gtk.Window):
         self.refresh()
 
     def _clear_value(self, name: str) -> None:
-        with self.config._lock:
-            self.config.env_store.clear(name)
-            field_kind_secret = name in self._secret_entries
-            if field_kind_secret:
-                self._secret_entries[name].set_text("")
-            self._apply_store_to_config(cleared=name)
+        try:
+            with self.config._lock:
+                self.config.env_store.clear(name)
+                field_kind_secret = name in self._secret_entries
+                if field_kind_secret:
+                    self._secret_entries[name].set_text("")
+                self._apply_store_to_config(cleared=name)
+        except Exception:
+            if name in self._secret_status:
+                self._secret_status[name].set_text("Not cleared")
+            return
+        if name in self._secret_entries:
+            try:
+                still_set = self.config.env_store.is_set(name)
+            except Exception:
+                still_set = True
+            if still_set:
+                self._secret_status[name].set_text("Not cleared")
+                return
         self.refresh()
 
     def _apply_store_to_config(self, cleared: Optional[str] = None) -> None:

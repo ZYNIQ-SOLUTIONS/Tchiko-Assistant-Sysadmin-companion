@@ -639,18 +639,21 @@ class TchikoSettingsWindow(Gtk.Window):
             "web-browser-symbolic",
         )
 
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.cf_clear_btn = Gtk.Button(label="Clear Token")
         self.cf_clear_btn.get_style_context().add_class("tchiko-btn")
         self.cf_clear_btn.connect("clicked", self._on_clear_cf_tunnel)
-        btn_box.pack_start(self.cf_clear_btn, False, False, 0)
+        btn_row.pack_start(self.cf_clear_btn, False, False, 0)
 
         self.cf_save_btn = Gtk.Button(label="Save Tunnel Settings")
         self.cf_save_btn.get_style_context().add_class("tchiko-primary")
         self.cf_save_btn.connect("clicked", self._on_save_cf_tunnel)
-        btn_box.pack_start(self.cf_save_btn, False, False, 0)
+        btn_row.pack_start(self.cf_save_btn, False, False, 0)
+        btn_box.pack_start(btn_row, False, False, 0)
 
         self.cf_feedback_lbl = ui.label("", "dim", wrap=True)
+        btn_box.pack_start(self.cf_feedback_lbl, False, False, 0)
         self._row(
             cf_card,
             "Apply changes",
@@ -739,6 +742,15 @@ class TchikoSettingsWindow(Gtk.Window):
             cf["mode"] = "quick"
         self.config.save(notify=True)
 
+        if clean_tok and not self.config.secret_is_stored("cloudflare_tunnel_token", clean_tok):
+            self.cf_save_btn.set_label("Not saved")
+            self.cf_feedback_lbl.set_text(
+                "The tunnel token was not stored. It will be gone after restart."
+            )
+            GLib.timeout_add(2400, lambda: (self.cf_save_btn.set_label("Save Tunnel Settings"), False)[1])
+            return
+
+        self.cf_feedback_lbl.set_text("")
         self.cf_save_btn.set_label("Saved!")
         GLib.timeout_add(1600, lambda: (self.cf_save_btn.set_label("Save Tunnel Settings"), False)[1])
 
@@ -750,6 +762,17 @@ class TchikoSettingsWindow(Gtk.Window):
         cf["enabled"] = False
         cf["mode"] = "quick"
         self.config.save(notify=True)
+        stored = ""
+        try:
+            stored = self.config.env_store.get("cloudflare_tunnel_token")
+        except Exception:
+            stored = "unreadable"
+        if stored:
+            self.cf_feedback_lbl.set_text(
+                "The tunnel token was not cleared from the encrypted store."
+            )
+        else:
+            self.cf_feedback_lbl.set_text("")
 
     def _on_copy_tunnel_origin(self, btn: Gtk.Button) -> None:
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("http://localhost:8766", -1)
