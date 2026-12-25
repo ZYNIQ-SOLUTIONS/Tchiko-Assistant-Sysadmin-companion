@@ -119,6 +119,7 @@ class TchikoSettingsWindow(Gtk.Window):
             GLib.source_remove(self._save_timer_id)
             self._save_timer_id = 0
         self.config.save(notify=True)
+        self._note_url_save_result()
 
     def _flush_config_save(self) -> bool:
         self._save_timer_id = 0
@@ -741,6 +742,7 @@ class TchikoSettingsWindow(Gtk.Window):
             cf["enabled"] = False
             cf["mode"] = "quick"
         self.config.save(notify=True)
+        self._note_url_save_result()
 
         if clean_tok and not self.config.secret_is_stored("cloudflare_tunnel_token", clean_tok):
             self.cf_save_btn.set_label("Not saved")
@@ -762,17 +764,23 @@ class TchikoSettingsWindow(Gtk.Window):
         cf["enabled"] = False
         cf["mode"] = "quick"
         self.config.save(notify=True)
-        stored = ""
-        try:
-            stored = self.config.env_store.get("cloudflare_tunnel_token")
-        except Exception:
-            stored = "unreadable"
-        if stored:
+        stored = self.config.stored_text("cloudflare_tunnel_token")
+        if stored is None or stored:
             self.cf_feedback_lbl.set_text(
                 "The tunnel token was not cleared from the encrypted store."
             )
         else:
             self.cf_feedback_lbl.set_text("")
+
+    def _note_url_save_result(self) -> None:
+        if self.config.urls_stored():
+            self.status_lbl.set_markup(
+                f"<span size='small' foreground='{ui.TEXT_MUTED}'>Changes save automatically</span>"
+            )
+            return
+        self.status_lbl.set_markup(
+            "<span size='small'>A service URL was not stored and will not be kept after restart.</span>"
+        )
 
     def _on_copy_tunnel_origin(self, btn: Gtk.Button) -> None:
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("http://localhost:8766", -1)

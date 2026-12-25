@@ -358,6 +358,55 @@ class TestEnvStore(unittest.TestCase):
         self.assertEqual(self.cfg.env_store.get("gemini_api_key"), "stored-gemini-key")
         self.assertEqual(self.cfg.data.get("agent", {}).get("gemini_api_key"), "stored-gemini-key")
 
+    def test_failed_secret_capture_still_stores_a_url_edit(self) -> None:
+        self.cfg.env_store.set("vllm_base_url", "http://old-vllm.test")
+        self.cfg.data.setdefault("agent", {})["vllm_base_url"] = "http://old-vllm.test"
+        self.cfg.save(notify=False)
+        self.cfg.data["agent"]["vllm_base_url"] = "http://new-vllm.test"
+        real_capture = self.cfg.env_store.capture_config
+
+        def _capture(config_data, include_secrets=True):
+            if include_secrets:
+                raise OSError("capture failed")
+            return real_capture(config_data, include_secrets=False)
+
+        with patch.object(self.cfg.env_store, "capture_config", side_effect=_capture):
+            self.cfg.save(notify=False)
+        self.assertFalse(self.cfg.secrets_captured())
+        self.assertTrue(self.cfg.urls_stored())
+        self.assertEqual(self.cfg.env_store.get("vllm_base_url"), "http://new-vllm.test")
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(reloaded.data.get("agent", {}).get("vllm_base_url"), "http://new-vllm.test")
+        self.assertEqual(reloaded.env_store.get("vllm_base_url"), "http://new-vllm.test")
+
+    def test_failed_url_capture_does_not_leave_a_settings_url_the_store_lacks(self) -> None:
+        self.cfg.env_store.set("vllm_base_url", "http://old-vllm.test")
+        self.cfg.data.setdefault("agent", {})["vllm_base_url"] = "http://old-vllm.test"
+        self.cfg.save(notify=False)
+        self.cfg.data["agent"]["vllm_base_url"] = "http://new-vllm.test"
+        with patch.object(self.cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+            self.cfg.save(notify=False)
+        self.assertFalse(self.cfg.urls_stored())
+        disk = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk.get("agent", {}).get("vllm_base_url"), "http://old-vllm.test")
+        self.assertEqual(self.cfg.env_store.get("vllm_base_url"), "http://old-vllm.test")
+        reset_store_cache()
+        reloaded = ConfigManager(config_path=self.cfg_path)
+        self.assertEqual(reloaded.env_store.get("vllm_base_url"), "http://old-vllm.test")
+        self.assertEqual(reloaded.data.get("agent", {}).get("vllm_base_url"), "http://old-vllm.test")
+
+    def test_unreadable_store_is_not_reported_as_an_empty_secret(self) -> None:
+        self.cfg.env_store.set("cloudflare_tunnel_token", "stored-tunnel-token")
+        db_path = self.cfg.env_store.db_path
+        os.chmod(db_path, 0)
+        try:
+            self.assertIsNone(self.cfg.stored_text("cloudflare_tunnel_token"))
+            self.assertEqual(self.cfg.env_store.get("cloudflare_tunnel_token"), "")
+        finally:
+            os.chmod(db_path, 0o600)
+        self.assertEqual(self.cfg.stored_text("cloudflare_tunnel_token"), "stored-tunnel-token")
+
     def test_failed_capture_keeps_a_newly_entered_secret(self) -> None:
         self.cfg.env_store.set("gemini_api_key", "stored-gemini-key")
         self.cfg.env_store.overlay_config(self.cfg.data)
@@ -516,6 +565,57 @@ class TestEnvironmentWindow(unittest.TestCase):
                 self.assertEqual(cfg.env_store.get("gemini_api_key"), "typed-gemini-key")
                 self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Set")
                 self.assertEqual(win._secret_entries["gemini_api_key"].get_text(), "")
+            finally:
+                win.destroy()
+
+    def test_environment_clear_does_not_say_retained_when_the_secret_is_gone(self) -> None:
+        from tchiko.env_window import TchikoEnvironmentWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            cfg.env_store.set("gemini_api_key", "stored-gemini-key")
+            win = TchikoEnvironmentWindow(cfg)
+            try:
+                with patch.object(cfg, "save", side_effect=OSError("settings write failed")):
+                    win._clear_value("gemini_api_key")
+                self.assertFalse(cfg.env_store.is_set("gemini_api_key"))
+                self.assertNotEqual(win._secret_status["gemini_api_key"].get_text(), "Not cleared")
+                self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Not set")
+            finally:
+                win.destroy()
+
+    def test_settings_clear_does_not_treat_an_unreadable_store_as_cleared(self) -> None:
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            cfg.env_store.set("cloudflare_tunnel_token", "stored-tunnel-token")
+            win = TchikoSettingsWindow(cfg)
+            db_path = cfg.env_store.db_path
+            try:
+                os.chmod(db_path, 0)
+                win._on_clear_cf_tunnel()
+                self.assertIn("not cleared", win.cf_feedback_lbl.get_text().lower())
+            finally:
+                os.chmod(db_path, 0o600)
+                win.destroy()
+            self.assertEqual(cfg.env_store.get("cloudflare_tunnel_token"), "stored-tunnel-token")
+
+    def test_settings_reports_a_url_that_was_not_stored(self) -> None:
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            cfg.env_store.set("vllm_base_url", "http://old-vllm.test")
+            cfg.data.setdefault("agent", {})["vllm_base_url"] = "http://old-vllm.test"
+            cfg.save(notify=False)
+            win = TchikoSettingsWindow(cfg)
+            try:
+                win.vllm_url_entry.set_text("http://new-vllm.test")
+                with patch.object(cfg.env_store, "capture_config", side_effect=OSError("capture failed")):
+                    win._persist_config_now()
+                self.assertIn("not stored", win.status_lbl.get_text().lower())
+                self.assertEqual(cfg.env_store.get("vllm_base_url"), "http://old-vllm.test")
             finally:
                 win.destroy()
 

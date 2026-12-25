@@ -224,18 +224,22 @@ class TchikoEnvironmentWindow(Gtk.Window):
                     self._secret_entries[name].set_text("")
                 self._apply_store_to_config(cleared=name)
         except Exception:
-            if name in self._secret_status:
-                self._secret_status[name].set_text("Not cleared")
-            return
-        if name in self._secret_entries:
-            try:
-                still_set = self.config.env_store.is_set(name)
-            except Exception:
-                still_set = True
-            if still_set:
+            # clear() runs before save(). A later settings write can fail after
+            # the stored secret is already gone.
+            if name in self._secret_status and self._secret_still_stored(name):
                 self._secret_status[name].set_text("Not cleared")
                 return
+            if name in self._secret_entries and self._secret_still_stored(name):
+                self._secret_status[name].set_text("Not cleared")
+                return
+        if name in self._secret_entries and self._secret_still_stored(name):
+            self._secret_status[name].set_text("Not cleared")
+            return
         self.refresh()
+
+    def _secret_still_stored(self, name: str) -> bool:
+        stored = self.config.stored_text(name)
+        return stored is None or bool(stored)
 
     def _apply_store_to_config(self, cleared: Optional[str] = None) -> None:
         store = self.config.env_store

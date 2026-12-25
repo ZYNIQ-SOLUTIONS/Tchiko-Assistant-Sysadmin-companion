@@ -316,6 +316,7 @@ class ConfigManager:
         self._last_save_mtime: float = 0.0
         self._secrets_readable = False
         self._secrets_captured = True
+        self._urls_stored = True
         self._loaded_urls: Dict[str, str] = {}
         from .env_store import bind_store_dir, get_store
 
@@ -575,11 +576,20 @@ class ConfigManager:
             )
             disk_payload = copy.deepcopy(self.data)
             captured = True
+            urls_stored = True
             try:
                 self.env_store.capture_config(disk_payload)
             except Exception as exc:
                 captured = False
                 _log.warning("Environment store capture failed (%s).", type(exc).__name__)
+                try:
+                    # Secrets stay out of this retry. A URL edit still needs the store,
+                    # or the next load would overlay the previous stored URL.
+                    self.env_store.capture_config(disk_payload, include_secrets=False)
+                except Exception as url_exc:
+                    urls_stored = False
+                    _log.warning("Environment URL capture failed (%s).", type(url_exc).__name__)
+                    self._keep_stored_urls_on_disk(disk_payload)
             # Never write a newly entered token or API key to settings.json.
             self.env_store.strip_secrets(disk_payload)
             if not captured:
@@ -603,6 +613,7 @@ class ConfigManager:
             except Exception:
                 pass
         self._secrets_captured = captured
+        self._urls_stored = urls_stored
         if not captured:
             # Unrelated settings are already on disk. Raising here would skip
             # caller follow-up such as a tunnel start or a Live Mode change.
@@ -611,6 +622,47 @@ class ConfigManager:
     def secrets_captured(self) -> bool:
         """Return True when the last save wrote environment values to the store."""
         return self._secrets_captured
+
+    def urls_stored(self) -> bool:
+        """Return True when the last save wrote service URLs to the store."""
+        return self._urls_stored
+
+    def stored_text(self, name: str) -> Optional[str]:
+        """Return a stored value, or None when the encrypted store cannot be read."""
+        try:
+            return self.env_store.read_text(name)
+        except Exception:
+            return None
+
+    def _keep_stored_urls_on_disk(self, disk_payload: Dict[str, Any]) -> None:
+        """Keep settings.json URLs aligned with the store when a URL edit was not saved."""
+        from .env_store import ENV_FIELDS, KIND_URL, _nested_get, _nested_set
+
+        previous: Dict[str, Any] = {}
+        if self._settings_file_state() == "present":
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+            if isinstance(loaded, dict):
+                previous = loaded
+        for field in ENV_FIELDS:
+            if field.kind != KIND_URL or not field.config_path:
+                continue
+            stored = self.stored_text(field.name)
+            if stored:
+                _nested_set(disk_payload, field.config_path, stored)
+                if field.name == "vllm_tts_base_url":
+                    voice = disk_payload.setdefault("voice", {})
+                    if isinstance(voice, dict):
+                        voice["vllm_tts_url"] = stored
+                continue
+            previous_value = _nested_get(previous, field.config_path) if previous else ""
+            _nested_set(disk_payload, field.config_path, previous_value)
+            if field.name == "vllm_tts_base_url":
+                voice = disk_payload.setdefault("voice", {})
+                if isinstance(voice, dict):
+                    voice["vllm_tts_url"] = previous_value
 
     def secret_is_stored(self, name: str, value: str) -> bool:
         """Return True when the encrypted store holds this exact secret."""

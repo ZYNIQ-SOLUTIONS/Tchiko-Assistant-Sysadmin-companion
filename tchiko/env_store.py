@@ -626,9 +626,18 @@ class EnvStore:
 
     def get(self, name: str) -> str:
         """Return the decrypted value, or an empty string when unset."""
+        value = self.read_text(name)
+        return "" if value is None else value
+
+    def read_text(self, name: str) -> Optional[str]:
+        """Return the stored value, or None when the store cannot be read."""
         field = FIELDS_BY_NAME.get(name)
-        if field is None or not self._prepare_read():
-            return ""
+        if field is None:
+            return None
+        if not self._prepare_read():
+            if self.can_read() and _path_state(self.db_path) == "missing":
+                return ""
+            return None
         with self._lock:
             try:
                 conn = self._connect()
@@ -640,12 +649,16 @@ class EnvStore:
                 finally:
                     conn.close()
             except (OSError, sqlite3.Error):
-                return ""
+                return None
         if not row:
             return ""
         secret, payload = int(row[0]), str(row[1] or "")
         if secret or field.kind in SECRET_KINDS:
-            return self._decrypt(name, payload)
+            decrypted = self._decrypt(name, payload)
+            if not decrypted and payload:
+                # A stored secret that cannot be decrypted is not an empty slot.
+                return None
+            return decrypted
         return payload
 
     def _write_row(self, conn: sqlite3.Connection, name: str, value: str) -> None:
@@ -784,7 +797,7 @@ class EnvStore:
     def _secret_undecryptable(self, name: str) -> bool:
         return self.has(name) and not self.get(name)
 
-    def capture_config(self, config_data: Dict[str, Any]) -> None:
+    def capture_config(self, config_data: Dict[str, Any], include_secrets: bool = True) -> None:
         """Persist URL and secret fields from an in-memory settings dict."""
         if not isinstance(config_data, dict):
             return
@@ -806,6 +819,8 @@ class EnvStore:
                 if isinstance(voice, dict) and "vllm_tts_base_url" not in voice:
                     value = str(voice.get("vllm_tts_url") or "").strip()
             if field.kind in SECRET_KINDS:
+                if not include_secrets:
+                    continue
                 cleaned = _clean_secret(value)
                 if cleaned:
                     pending.append((field.name, cleaned))
