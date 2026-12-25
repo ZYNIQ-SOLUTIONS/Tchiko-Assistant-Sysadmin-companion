@@ -104,6 +104,7 @@ class LiveModeController:
 
         self._lock = threading.Lock()
         self._active = False
+        self._arm_token = 0
         self._voice_state = "off"
         self._voice_detail = ""
         self._vision_active = False
@@ -246,6 +247,8 @@ class LiveModeController:
             if self._active:
                 return True, "Live Mode already active"
             self._active = True
+            self._arm_token += 1
+            arm_token = self._arm_token
 
         lm_cfg = self.config.data.setdefault("live_mode", {})
         if not bool(lm_cfg.get("enabled", False)):
@@ -274,9 +277,25 @@ class LiveModeController:
 
         # Arm PipeWire Live Screen Stream + persistent /dev/uinput off-thread so startup is instant.
         def _arm_vision() -> None:
-            if not self._active:
+            if not self._active or arm_token != self._arm_token:
                 return
-            ok, _msg = self.desktop_agent.arm_live_vision()
+            ok = False
+            try:
+                result = self.desktop_agent.arm_live_vision()
+                if isinstance(result, tuple) and result:
+                    ok = bool(result[0])
+                else:
+                    ok = bool(result)
+            except Exception:
+                _log.warning("live vision arm failed", exc_info=True)
+                ok = False
+            # Stop can land while ScreenCast is still waiting on the portal.
+            if not self._active or arm_token != self._arm_token:
+                try:
+                    self.desktop_agent.disarm_live_vision()
+                except Exception:
+                    _log.debug("late live vision disarm failed", exc_info=True)
+                return
             if ok and self.upgrade is not None:
                 try:
                     self.upgrade.prefer_screen_stream(self.desktop_agent.screen_stream)
@@ -297,6 +316,7 @@ class LiveModeController:
         """Disable unified Live Mode: stop Live Voice, Live Screen Stream, and any desktop control."""
         with self._lock:
             self._active = False
+            self._arm_token += 1
             self._controlling = False
             self._vision_active = False
             self._voice_state = "off"

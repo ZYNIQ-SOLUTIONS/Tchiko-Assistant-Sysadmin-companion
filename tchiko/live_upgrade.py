@@ -46,7 +46,10 @@ class LiveUpgradeRuntime:
         self.router = LiveRouter(self.telemetry)
         self.vad = SileroVAD()
         live_cfg = (getattr(config, "data", {}) or {}).get("live_mode") or {}
-        fps = float(live_cfg.get("vision_fps") or 4.0)
+        try:
+            fps = float(live_cfg.get("vision_fps") or 4.0)
+        except (TypeError, ValueError):
+            fps = 4.0
         self.ring = DiffGatedRingBuffer(fps=fps)
         self.kill = KillSwitch()
         self.confirm = VerbalConfirmGate()
@@ -77,7 +80,17 @@ class LiveUpgradeRuntime:
         self.kill.reset()
         self.ring.start()
         self.reflect.start()
-        bind_kill_hotkey(self.kill)
+        bind_kill_hotkey(self.kill, on_trip=self._on_kill_hotkey)
+
+    def _on_kill_hotkey(self) -> None:
+        """Abort in-flight desktop input when the global kill hotkey fires."""
+        agent = self.desktop_agent
+        if agent is None:
+            return
+        try:
+            agent.cancel()
+        except Exception:
+            _log.debug("kill-hotkey desktop cancel failed", exc_info=True)
 
     def stop(self) -> None:
         with self._lock:

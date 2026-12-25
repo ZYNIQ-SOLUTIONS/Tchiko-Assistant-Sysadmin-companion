@@ -40,7 +40,7 @@ from tchiko.live_verify import CorrectionWindow, verify_outcome
 from tchiko.semantic_memory import SemanticMemory
 from tchiko.silero_vad import BargeInDetector, SileroVAD, detect_barge_in_sequence, energy_speech_prob
 from tchiko.streaming_stt import pick_stt_target, should_probe_partial, transcribe_live, transcribe_wav_vllm
-from tchiko.tts_runtime import pick_tts_target, synthesize_clone_wav, tts_catalog
+from tchiko.tts_runtime import pick_tts_target, synthesize_clone_wav, tts_base_urls, tts_catalog
 from tchiko.vision_ring import DiffGatedRingBuffer, frames_differ, perceptual_hash
 from tchiko.vlm_runtime import ground_action, pick_vlm_target, single_model_options, verify_state
 
@@ -996,6 +996,28 @@ class TestLiveReviewFixes(unittest.TestCase):
         memory_dump = json.dumps(hits)
         self.assertNotIn("legacysecretvalue", memory_dump)
         self.assertNotIn(jwt, memory_dump)
+
+
+class TestLiveHardening(unittest.TestCase):
+    def test_tts_urls_accept_legacy_rc_key(self) -> None:
+        urls = tts_base_urls({"voice": {"vllm_tts_url": "http://127.0.0.1:8123"}})
+        self.assertIn("http://127.0.0.1:8123", urls)
+
+    def test_invalid_vision_fps_does_not_drop_upgrade_runtime(self) -> None:
+        from tchiko.live_upgrade import LiveUpgradeRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        cfg.data.setdefault("live_mode", {})["vision_fps"] = "fast"
+        runtime = LiveUpgradeRuntime(
+            cfg,
+            telemetry_path=Path(tmp.name) / "tel.sqlite",
+            memory_path=Path(tmp.name) / "mem.sqlite",
+        )
+        self.addCleanup(runtime.stop)
+        self.assertGreaterEqual(runtime.ring.fps, 2.0)
+        self.assertLessEqual(runtime.ring.fps, 5.0)
 
 
 if __name__ == "__main__":

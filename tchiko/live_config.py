@@ -13,8 +13,7 @@ def want_live_runtime(config_data: Dict[str, Any]) -> bool:
 
 
 def apply_voice_enabled(config_data: Dict[str, Any], enabled: bool) -> None:
-    """Persist voice toggle; turning voice off also disables unified Live Mode."""
-    voice_cfg = config_data.setdefault("voice", {})
-    voice_cfg["enabled"] = bool(enabled)
-    if not enabled:
-        config_data.setdefault("live_mode", {})["enabled"] = False
+    """Keep the unified Live Mode flag aligned with the Settings / voice toggle."""
+    on = bool(enabled)
+    config_data.setdefault("voice", {})["enabled"] = on
+    config_data.setdefault("live_mode", {})["enabled"] = on

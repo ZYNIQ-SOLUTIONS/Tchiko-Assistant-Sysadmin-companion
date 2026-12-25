@@ -167,7 +167,11 @@ def guard_action(
     return "allow"
 
 
-def bind_kill_hotkey(kill: KillSwitch, combo: str = "<Super>Escape") -> bool:
+def bind_kill_hotkey(
+    kill: KillSwitch,
+    combo: str = "<Super>Escape",
+    on_trip: Optional[Callable[[], None]] = None,
+) -> bool:
     """Register a global kill-switch hotkey when Keybinder is available."""
     try:
         import gi
@@ -176,7 +180,16 @@ def bind_kill_hotkey(kill: KillSwitch, combo: str = "<Super>Escape") -> bool:
         from gi.repository import Keybinder
 
         Keybinder.init()
-        Keybinder.bind(combo, lambda _k: kill.trip("hotkey"))
+
+        def _on_hotkey(_key: str) -> None:
+            kill.trip("hotkey")
+            if on_trip is not None:
+                try:
+                    on_trip()
+                except Exception:
+                    pass
+
+        Keybinder.bind(combo, _on_hotkey)
         return True
     except Exception:
         return False

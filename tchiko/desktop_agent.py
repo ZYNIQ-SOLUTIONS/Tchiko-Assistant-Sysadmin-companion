@@ -1336,6 +1336,7 @@ class DesktopVisionAgent:
         self._controller = DesktopInputController(on_cursor_event=on_cursor_event)
         self._controller_ready = False
         self._cancel_event = threading.Event()
+        self._cancel_seq = 0
         self._active = False
         self._lock = threading.Lock()
         self.live_upgrade = None
@@ -1399,7 +1400,21 @@ class DesktopVisionAgent:
 
     def cancel(self) -> None:
         """Emergency kill-switch: immediately abort any running visual desktop control loop."""
+        with self._lock:
+            self._cancel_seq += 1
         self._cancel_event.set()
+
+    def _kill_tripped(self) -> bool:
+        upgrade = getattr(self, "live_upgrade", None)
+        kill = getattr(upgrade, "kill", None) if upgrade is not None else None
+        return bool(kill is not None and getattr(kill, "tripped", False))
+
+    def _abort_requested(self, start_seq: Optional[int] = None) -> bool:
+        if self._cancel_event.is_set():
+            return True
+        if start_seq is not None and self._cancel_seq != start_seq:
+            return True
+        return self._kill_tripped()
 
     def confirm_destructive(self) -> None:
         """Allow the next destructive desktop goal after verbal confirmation."""
@@ -1788,6 +1803,7 @@ class DesktopVisionAgent:
         force_visual: bool = False,
     ) -> ToolResult:
         """Execute a desktop goal using the 3-tier hierarchy: Instant -> AT-SPI -> Live Vision."""
+        start_seq = self._cancel_seq
         if not self.config.can_execute_capability("desktop_automation"):
             return ToolResult(
                 ok=False,
@@ -1837,6 +1853,8 @@ class DesktopVisionAgent:
                     exit_code=409,
                 )
         self._confirmed_destructive = False
+        if self._abort_requested(start_seq):
+            return ToolResult(ok=False, title="Aborted", output="Live mode kill-switch is active.", exit_code=130)
         route_tier = 1
         if upgrade is not None:
             try:
@@ -1862,6 +1880,8 @@ class DesktopVisionAgent:
                 if route.tier == 1:
                     saved_macro = self.recorder.find_match(goal)
                     if saved_macro and saved_macro.get("actions"):
+                        if self._abort_requested(start_seq):
+                            return ToolResult(ok=False, title="Aborted", output="Live mode kill-switch is active.", exit_code=130)
                         if on_step:
                             on_step(1, "replay", f"Tier 1 macro for {goal[:40]}.")
                         descs = [controller.execute_action(a) for a in saved_macro["actions"]]
@@ -2005,7 +2025,13 @@ class DesktopVisionAgent:
         model = self._pick_vision_model()
         history: List[str] = []
         recorded_actions: List[Dict[str, Any]] = []
+        # A stop/kill that landed during instant/macro setup must survive this clear.
+        if self._abort_requested(start_seq):
+            return ToolResult(ok=False, title="Aborted", output="Stopped desktop control at your request.", exit_code=130)
         self._cancel_event.clear()
+        if self._kill_tripped() or self._cancel_seq != start_seq:
+            self._cancel_event.set()
+            return ToolResult(ok=False, title="Aborted", output="Stopped desktop control at your request.", exit_code=130)
         force_vision_next = route_tier >= 3
 
         with self._lock:
@@ -2030,7 +2056,7 @@ class DesktopVisionAgent:
         try:
             sw, sh = get_screen_size()
             for step_i in range(1, steps_limit + 1):
-                if self._cancel_event.is_set():
+                if self._abort_requested(start_seq):
                     final_summary = "Stopped desktop control at your request."
                     break
 
@@ -2089,7 +2115,7 @@ class DesktopVisionAgent:
                         before_hash = None
                 goal_wants_terminal = any(k in goal.lower() for k in ("terminal", "shell", "bash", "console", "command line"))
                 for raw_act in batch[:4]:
-                    if self._cancel_event.is_set():
+                    if self._abort_requested(start_seq):
                         break
                     kind = str(raw_act.get("action") or "").strip().lower()
                     if kind == "done":
@@ -2127,7 +2153,7 @@ class DesktopVisionAgent:
                     final_summary = str(resp.get("summary") or narration or "Done!").strip()
                     if on_step:
                         on_step(step_i, "done", final_summary)
-                    if recorded_actions and not self._cancel_event.is_set():
+                    if recorded_actions and not self._abort_requested(start_seq):
                         self.recorder.record(goal, recorded_actions)
                     break
 
@@ -2162,7 +2188,7 @@ class DesktopVisionAgent:
             )
             steps_md = "\n".join(f"- {h}" for h in history)
             return ToolResult(
-                ok=not self._cancel_event.is_set(),
+                ok=not self._abort_requested(start_seq),
                 title=f"Live Desktop Control ({model} · {elapsed}ms)",
                 output=f"### 🖱️ Live Desktop Control (`{model}` · `{elapsed}ms`)\n**Result:** {final_summary}\n\n**Actions:**\n{steps_md}",
                 command=f"desktop_control:{goal[:80]}",

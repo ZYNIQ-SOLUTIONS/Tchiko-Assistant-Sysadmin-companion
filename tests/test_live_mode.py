@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -128,6 +129,55 @@ class TestLiveModeController(unittest.TestCase):
             self.ctrl._on_partial_transcript("Open Firefox")
         self.assertFalse(launched)
         self.assertFalse(self.ctrl.upgrade.ring.is_running)
+
+    def test_stop_during_arm_disarms_late_screen_stream(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_arm() -> tuple[bool, str]:
+            started.set()
+            release.wait(2.0)
+            self.desktop.is_live_vision_running = True
+            return True, "armed"
+
+        def _disarm() -> None:
+            self.desktop.is_live_vision_running = False
+
+        finished = threading.Event()
+
+        def _slow_arm_and_finish() -> tuple[bool, str]:
+            try:
+                return _slow_arm()
+            finally:
+                finished.set()
+
+        self.desktop.arm_live_vision.side_effect = _slow_arm_and_finish
+        self.desktop.disarm_live_vision.side_effect = _disarm
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        self.assertTrue(started.wait(1.0))
+        self.ctrl.stop()
+        release.set()
+        self.assertTrue(finished.wait(1.0))
+        self.assertFalse(self.ctrl.is_active)
+        self.assertFalse(self.desktop.is_live_vision_running)
+        self.assertGreaterEqual(self.desktop.disarm_live_vision.call_count, 2)
+
+    def test_arm_live_vision_accepts_bool_and_logs_failures(self) -> None:
+        self.desktop.arm_live_vision.return_value = True
+        ok, _msg = self.ctrl.start()
+        self.assertTrue(ok)
+        time.sleep(0.05)
+        self.desktop.arm_live_vision.assert_called()
+        self.ctrl.stop()
+
+        self.desktop.arm_live_vision.side_effect = RuntimeError("portal hung")
+        with self.assertLogs("tchiko.live_mode", level="WARNING"):
+            ok, _msg = self.ctrl.start()
+            self.assertTrue(ok)
+            time.sleep(0.05)
+        self.assertTrue(self.ctrl.is_active)
+        self.ctrl.stop()
 
 
 class TestLiveModeAgentRouting(unittest.TestCase):

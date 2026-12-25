@@ -143,9 +143,16 @@ hf_model_cached() {
         [ -n "$root" ] || continue
         for snap in "$root/$slug/snapshots"/* "$root/hub/$slug/snapshots"/*; do
             [ -d "$snap" ] || continue
-            if [ -n "$(find -L "$snap" -maxdepth 3 -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ] \
-                && { [ -f "$snap/config.json" ] || [ -f "$snap/config.yaml" ] || [ -f "$snap/params.json" ]; }; then
-                return 0
+            if [ -n "$(find -L "$snap" -maxdepth 3 -type f \( -name '*.safetensors' -o -name '*.bin' -o -name '*.gguf' \) -size +10M -print -quit 2>/dev/null)" ]; then
+                if [ -f "$snap/config.json" ]; then
+                    # Incomplete snapshots can contain a 2-byte "{}" config.json and then crash vLLM.
+                    if [ "$(wc -c < "$snap/config.json" | tr -d ' ')" -gt 8 ] \
+                        && grep -q -E 'model_type|architectures|model_name' "$snap/config.json"; then
+                        return 0
+                    fi
+                elif [ -f "$snap/config.yaml" ] || [ -f "$snap/params.json" ]; then
+                    return 0
+                fi
             fi
         done
     done

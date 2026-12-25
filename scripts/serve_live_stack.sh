@@ -17,7 +17,7 @@ set -euo pipefail
 
 MODE="${1:-stt}"
 VLLM_BIN="${VLLM_BIN:-vllm}"
-HOST="${LIVE_HOST:-0.0.0.0}"
+HOST="${LIVE_HOST:-127.0.0.1}"
 
 need_vllm() {
   if ! command -v "$VLLM_BIN" >/dev/null 2>&1; then

@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docs**: README and `docs/` now describe Live Mode, the Chat monitor, and how to start the local stack.
 
 ### Fixed
+- **Live Mode hardening**: Settings Live Mode now keeps `live_mode.enabled` aligned with the toggle. Stopping Live Mode no longer loses a race with a late ScreenCast arm. Desktop cancel/kill-switch survives the vision-loop reset. Mic recorder death marks listening inactive. Serve scripts bind loopback by default. Incomplete Hugging Face `config.json` snapshots are not treated as cached. RC TTS URL writes the key the voice engine actually reads.
 - **Release workflow dependencies (`.github/workflows/release.yml`)**: The tag verify job now installs the same Pillow and mss packages as PR CI, so vision tests that import `PIL` can run during a release.
 
 ## [2.1.0] - 2026-12-20

@@ -481,7 +481,7 @@ class TchikoApplication:
     def toggle_live_mode(self) -> None:
         """Activate or deactivate unified Live Mode (Voice + Screen Stream + Desktop Control)."""
         now_active = self.live_mode.toggle()
-        if now_active:
+        if now_active and self.voice_engine.is_active:
             self.voice_engine.speak("Hey! Live mode is active — I'm listening and ready to help.", blocking=False)
 
     def toggle_voice(self) -> None:
@@ -816,7 +816,11 @@ class TchikoApplication:
         self.Gtk.main_quit()
 
     def run(self) -> None:
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        def _stop_from_signal(_signum: int, _frame: object) -> None:
+            self.GLib.idle_add(self.quit)
+
+        signal.signal(signal.SIGINT, _stop_from_signal)
+        signal.signal(signal.SIGTERM, _stop_from_signal)
         self.Gtk.main()
 
 

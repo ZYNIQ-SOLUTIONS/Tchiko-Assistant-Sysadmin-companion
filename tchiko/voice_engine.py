@@ -1033,7 +1033,8 @@ class TchikoVoiceEngine:
         return self._voice_backend() == "ollama" or model in ("lfm3-audio:2b", "lfm3-omni:2b")
 
     def _vllm_tts_url(self) -> Optional[str]:
-        raw = str(self._voice_cfg().get("vllm_tts_base_url") or "").strip().rstrip("/")
+        cfg = self._voice_cfg()
+        raw = str(cfg.get("vllm_tts_base_url") or cfg.get("vllm_tts_url") or "").strip().rstrip("/")
         if not raw:
             return None
         if raw.endswith("/v1"):
@@ -1202,6 +1203,10 @@ class TchikoVoiceEngine:
         self._turn_coalescer.clear()
         self._terminate_recorder()
         self.stop_speaking()
+        listen_thread = self._listen_thread
+        self._listen_thread = None
+        if listen_thread is not None and listen_thread.is_alive() and listen_thread is not threading.current_thread():
+            listen_thread.join(timeout=1.5)
         if was_active:
             voice_cfg = self.config.data.setdefault("voice", {})
             if bool(voice_cfg.get("enabled", False)):
@@ -1314,6 +1319,7 @@ class TchikoVoiceEngine:
                                 pre_buf.clear()
                                 partial_ms = 0
                                 continue
+                        self._active = False
                         self._emit_state("error", "Microphone recorder exited unexpectedly")
                         break
                     time.sleep(0.01)
@@ -1463,9 +1469,12 @@ class TchikoVoiceEngine:
                             self._emit_state("listening", "Listening…")
         except Exception as exc:
             if self._active:
+                self._active = False
                 self._emit_state("error", f"Mic stream error: {exc}")
         finally:
             self._terminate_recorder()
+            if not self._stop_event.is_set():
+                self._active = False
 
     def _schedule_partial_transcript(self, pcm_bytes: bytes) -> None:
         """Transcribe a growing utterance prefix without waiting for end-of-turn."""

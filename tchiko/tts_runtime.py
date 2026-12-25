@@ -41,7 +41,7 @@ def default_voice_sample_path(config_data: Optional[Dict[str, Any]] = None) -> s
 def tts_base_urls(config_data: Optional[Dict[str, Any]] = None) -> List[str]:
     urls: List[str] = []
     voice = (config_data or {}).get("voice") or {}
-    for key in ("tts_base_url", "vllm_tts_base_url", "cosyvoice_url"):
+    for key in ("tts_base_url", "vllm_tts_base_url", "vllm_tts_url", "cosyvoice_url"):
         raw = str(voice.get(key) or "").strip().rstrip("/")
         if not raw:
             continue
