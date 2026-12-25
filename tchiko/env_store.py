@@ -760,20 +760,34 @@ class EnvStore:
         self,
         config_data: Dict[str, Any],
         loaded_urls: Optional[Dict[str, str]] = None,
+        loaded_secrets: Optional[Dict[str, str]] = None,
+        cleared_secrets: Optional[Iterable[str]] = None,
     ) -> None:
-        """Restore stored values only where memory is empty, leaving pending edits alone."""
+        """Restore stored values, leaving edits made after the failed read alone."""
         if not isinstance(config_data, dict):
             return
         defaults = _shipped_default_urls()
+        cleared = set(cleared_secrets or ())
         for field in ENV_FIELDS:
-            if not field.config_path or not self.has(field.name):
+            if not field.config_path:
                 continue
             current = _nested_get(config_data, field.config_path)
             if field.name == "vllm_tts_base_url" and not current:
                 voice = config_data.get("voice") if isinstance(config_data.get("voice"), dict) else {}
                 current = str((voice or {}).get("vllm_tts_url") or "").strip()
             if field.kind in SECRET_KINDS:
-                if current:
+                if field.name in cleared:
+                    # Settings can clear a secret by blanking memory before save.
+                    _nested_set(config_data, field.config_path, "")
+                    continue
+                if loaded_secrets is not None:
+                    loaded = str(loaded_secrets.get(field.name, "") or "").strip()
+                    if current != loaded:
+                        # The secret changed after the failed read.
+                        continue
+                    # Unchanged memory is the unread settings value. The store wins,
+                    # matching a normal load that ignores a differing legacy secret.
+                elif current:
                     continue
             else:
                 if loaded_urls is not None:
@@ -781,10 +795,12 @@ class EnvStore:
                     if current != loaded:
                         # The URL changed after load, including a clear or a reset to the default.
                         continue
-                if current and current != defaults.get(field.name, ""):
-                    # A custom URL already in memory is a pending edit.
+                    # An unchanged settings URL yields to the store, matching a normal load.
+                elif current and current != defaults.get(field.name, ""):
+                    # Without a load snapshot, a custom URL already in memory is a pending edit.
                     continue
-                # An unchanged empty or shipped-default URL may be restored from the store.
+            if not self.has(field.name):
+                continue
             value = self.get(field.name)
             if not value:
                 continue

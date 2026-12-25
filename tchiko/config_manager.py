@@ -15,7 +15,7 @@ import re
 import shlex
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 _log = logging.getLogger("tchiko.config")
 
@@ -318,6 +318,8 @@ class ConfigManager:
         self._secrets_captured = True
         self._urls_stored = True
         self._loaded_urls: Dict[str, str] = {}
+        self._loaded_secrets: Dict[str, str] = {}
+        self._cleared_secrets: Set[str] = set()
         from .env_store import bind_store_dir, get_store
 
         bind_store_dir(self.config_path.parent)
@@ -359,7 +361,7 @@ class ConfigManager:
                     self.data = copy.deepcopy(DEFAULT_SETTINGS)
                     self.data["permissions"] = supervised_permissions_template()
             elif settings_state == "missing":
-                self._remember_loaded_urls()
+                self._remember_loaded_values()
                 try:
                     self.save(notify=False)
                 except OSError as exc:
@@ -368,23 +370,28 @@ class ConfigManager:
                 # An inaccessible settings file is not a missing file. Do not rewrite it.
                 _log.warning("Cannot read %s; leaving the file unchanged.", self.config_path)
             self._sync_env_store()
-            self._remember_loaded_urls()
+            self._remember_loaded_values()
             return self.data
 
-    def _remember_loaded_urls(self) -> None:
-        """Record URL values present after load so a later recovery save can spot edits."""
-        from .env_store import ENV_FIELDS, KIND_URL, _nested_get
+    def _remember_loaded_values(self) -> None:
+        """Record URL and secret values present after load for a later recovery save."""
+        from .env_store import ENV_FIELDS, KIND_URL, SECRET_KINDS, _clean_secret, _nested_get
 
-        loaded: Dict[str, str] = {}
+        loaded_urls: Dict[str, str] = {}
+        loaded_secrets: Dict[str, str] = {}
         for field in ENV_FIELDS:
-            if field.kind != KIND_URL or not field.config_path:
+            if not field.config_path:
                 continue
             current = _nested_get(self.data, field.config_path)
             if field.name == "vllm_tts_base_url" and not current:
                 voice = self.data.get("voice") if isinstance(self.data.get("voice"), dict) else {}
                 current = str((voice or {}).get("vllm_tts_url") or "").strip()
-            loaded[field.name] = current
-        self._loaded_urls = loaded
+            if field.kind == KIND_URL:
+                loaded_urls[field.name] = current
+            elif field.kind in SECRET_KINDS:
+                loaded_secrets[field.name] = _clean_secret(current)
+        self._loaded_urls = loaded_urls
+        self._loaded_secrets = loaded_secrets
 
     def _settings_file_state(self) -> str:
         """Return present, missing, or unreadable. Permission errors are not absence."""
@@ -408,6 +415,10 @@ class ConfigManager:
             if field.kind not in SECRET_KINDS or not field.config_path:
                 continue
             disk_value = _clean_secret(_nested_get(loaded, field.config_path))
+            memory_value = _clean_secret(_nested_get(self.data, field.config_path))
+            if field.name in self._cleared_secrets or not memory_value:
+                # An explicit clear must not put the previous settings secret back.
+                continue
             if disk_value and not self.env_store.get(field.name):
                 _nested_set(disk_payload, field.config_path, disk_value)
 
@@ -461,7 +472,7 @@ class ConfigManager:
                 return False
             self._deep_merge(self.data, loaded)
             self._sync_env_store()
-            self._remember_loaded_urls()
+            self._remember_loaded_values()
             self._note_config_mtime()
             return True
 
@@ -562,11 +573,16 @@ class ConfigManager:
         with self._lock:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             if not self._secrets_readable:
-                # A failed startup read left secrets empty in memory. Fill only
-                # unread fields so a pending edit, including a cleared URL, stays.
+                # A failed startup read left store values unread. Restore those,
+                # and leave a pending edit, including an explicit secret clear.
                 try:
                     self.env_store.import_legacy(self.data)
-                    self.env_store.fill_empty_config(self.data, self._loaded_urls)
+                    self.env_store.fill_empty_config(
+                        self.data,
+                        self._loaded_urls,
+                        self._loaded_secrets,
+                        self._cleared_secrets,
+                    )
                 except Exception as exc:
                     _log.warning("Environment store recovery failed (%s).", type(exc).__name__)
                 self._secrets_readable = self.env_store.can_read()
@@ -603,6 +619,14 @@ class ConfigManager:
             if captured:
                 self.env_store.overlay_config(self.data)
                 self._secrets_readable = self.env_store.can_read()
+                self._remember_loaded_values()
+                self._cleared_secrets.clear()
+            else:
+                # A clear that did not reach the store must not delete the secret on a later save.
+                for name in list(self._cleared_secrets):
+                    stored = self.stored_text(name)
+                    if stored:
+                        self._cleared_secrets.discard(name)
             self._note_config_mtime()
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
@@ -734,6 +758,10 @@ class ConfigManager:
                 continue
             previous_value = self._catalog_url(previous, field) if previous else ""
             self._write_catalog_url(disk_payload, field, previous_value)
+
+    def note_secret_cleared(self, name: str) -> None:
+        """Remember that the caller cleared a secret before the next save."""
+        self._cleared_secrets.add(name)
 
     def secret_is_stored(self, name: str, value: str) -> bool:
         """Return True when the encrypted store holds this exact secret."""

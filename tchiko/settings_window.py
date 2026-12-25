@@ -768,6 +768,7 @@ class TchikoSettingsWindow(Gtk.Window):
     def _on_clear_cf_tunnel(self, *_args: Any) -> None:
         rem = self.config.data.setdefault("remote", {})
         cf = rem.setdefault("cloudflare_tunnel", {})
+        self.config.note_secret_cleared("cloudflare_tunnel_token")
         cf["tunnel_token"] = ""
         cf["public_url"] = ""
         cf["enabled"] = False
