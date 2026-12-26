@@ -1,0 +1,11 @@
+{
+  "e2e-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/e2e_stop_hook.sh",
+        "timeout": 1800
+      }
+    ]
+  }
+}

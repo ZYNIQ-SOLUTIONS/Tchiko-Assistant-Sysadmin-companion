@@ -75,3 +75,5 @@ tchiko-landing/memory/
 *.swp
 *.swo
 .DS_Store
+
+.agents/logs/
