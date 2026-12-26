@@ -46,7 +46,7 @@ from .config_manager import (
     vllm_api_key,
     vllm_base_urls,
 )
-from .screen_stream import LiveScreenStream
+from .screen_stream import LiveScreenStream, portal_response
 from .system_tools import LinuxSystemToolkit, ToolResult
 from .live_models import VISION_MODELS as LIVE_VISION_MODELS
 from .ui_grounding import DesktopUITree
@@ -128,12 +128,20 @@ SHIFT_CHAR_MAP: Dict[str, str] = {
 }
 
 
+_SIZE_CACHE_TTL_SEC = 5.0
 _CACHED_SCREEN_SIZE: Optional[Tuple[int, int]] = None
+_CACHED_SCREEN_SIZE_TS: float = 0.0
+_CACHED_DESKTOP_SIZE: Optional[Tuple[int, int]] = None
+_CACHED_DESKTOP_SIZE_TS: float = 0.0
+_XRANDR_COOLDOWN_UNTIL: float = 0.0
 
 
 def get_screen_size() -> Tuple[int, int]:
     """Return primary desktop (width, height) in logical pixels (thread-safe)."""
-    global _CACHED_SCREEN_SIZE
+    global _CACHED_SCREEN_SIZE, _CACHED_SCREEN_SIZE_TS, _XRANDR_COOLDOWN_UNTIL
+    now = time.monotonic()
+    if _CACHED_SCREEN_SIZE is not None and (now - _CACHED_SCREEN_SIZE_TS) < _SIZE_CACHE_TTL_SEC:
+        return _CACHED_SCREEN_SIZE
     if threading.current_thread() is threading.main_thread():
         try:
             import gi
@@ -148,12 +156,13 @@ def get_screen_size() -> Tuple[int, int]:
                     geo = mon.get_geometry()
                     if geo.width > 200 and geo.height > 200:
                         _CACHED_SCREEN_SIZE = (int(geo.width), int(geo.height))
+                        _CACHED_SCREEN_SIZE_TS = now
                         return _CACHED_SCREEN_SIZE
         except Exception:
             pass
     if _CACHED_SCREEN_SIZE is not None:
         return _CACHED_SCREEN_SIZE
-    if shutil.which("xrandr"):
+    if detect_display_session() != "headless" and now >= _XRANDR_COOLDOWN_UNTIL and shutil.which("xrandr"):
         try:
             out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2, stderr=subprocess.DEVNULL)
             m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
@@ -161,18 +170,20 @@ def get_screen_size() -> Tuple[int, int]:
                 w, h = int(m.group(1)), int(m.group(2))
                 if w > 200 and h > 200:
                     _CACHED_SCREEN_SIZE = (w, h)
+                    _CACHED_SCREEN_SIZE_TS = now
                     return _CACHED_SCREEN_SIZE
+            _XRANDR_COOLDOWN_UNTIL = now + 10.0
         except Exception:
-            pass
+            _XRANDR_COOLDOWN_UNTIL = now + 10.0
     return 1920, 1080
-
-
-_CACHED_DESKTOP_SIZE: Optional[Tuple[int, int]] = None
 
 
 def get_desktop_size() -> Tuple[int, int]:
     """Return the full desktop size used to restore the system pointer."""
-    global _CACHED_DESKTOP_SIZE
+    global _CACHED_DESKTOP_SIZE, _CACHED_DESKTOP_SIZE_TS, _XRANDR_COOLDOWN_UNTIL
+    now = time.monotonic()
+    if _CACHED_DESKTOP_SIZE is not None and (now - _CACHED_DESKTOP_SIZE_TS) < _SIZE_CACHE_TTL_SEC:
+        return _CACHED_DESKTOP_SIZE
     if threading.current_thread() is threading.main_thread():
         try:
             import gi
@@ -182,18 +193,23 @@ def get_desktop_size() -> Tuple[int, int]:
 
             display = Gdk.Display.get_default()
             if display is not None:
-                screen = display.get_default_screen()
-                if screen is not None:
-                    width = int(screen.get_width())
-                    height = int(screen.get_height())
-                    if width > 200 and height > 200:
-                        _CACHED_DESKTOP_SIZE = (width, height)
-                        return _CACHED_DESKTOP_SIZE
+                n_mon = int(display.get_n_monitors())
+                max_w, max_h = 0, 0
+                for idx in range(n_mon):
+                    mon = display.get_monitor(idx)
+                    if mon is not None:
+                        geo = mon.get_geometry()
+                        max_w = max(max_w, int(geo.x) + int(geo.width))
+                        max_h = max(max_h, int(geo.y) + int(geo.height))
+                if max_w > 200 and max_h > 200:
+                    _CACHED_DESKTOP_SIZE = (max_w, max_h)
+                    _CACHED_DESKTOP_SIZE_TS = now
+                    return _CACHED_DESKTOP_SIZE
         except Exception:
             _log.debug("GDK desktop size query failed", exc_info=True)
     if _CACHED_DESKTOP_SIZE is not None:
         return _CACHED_DESKTOP_SIZE
-    if shutil.which("xrandr"):
+    if detect_display_session() != "headless" and now >= _XRANDR_COOLDOWN_UNTIL and shutil.which("xrandr"):
         try:
             out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2, stderr=subprocess.DEVNULL)
             m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
@@ -201,8 +217,11 @@ def get_desktop_size() -> Tuple[int, int]:
                 width, height = int(m.group(1)), int(m.group(2))
                 if width > 200 and height > 200:
                     _CACHED_DESKTOP_SIZE = (width, height)
+                    _CACHED_DESKTOP_SIZE_TS = now
                     return _CACHED_DESKTOP_SIZE
+            _XRANDR_COOLDOWN_UNTIL = now + 10.0
         except Exception:
+            _XRANDR_COOLDOWN_UNTIL = now + 10.0
             _log.debug("xrandr desktop size query failed", exc_info=True)
     return get_screen_size()
 
@@ -606,13 +625,15 @@ class _UInputDriver:
             if idx + 1 < count:
                 time.sleep(0.055)
 
-    def drag_norm(self, x1: float, y1: float, x2: float, y2: float) -> None:
-        self.move_norm(x1, y1, duration=0.14)
+    def drag_norm(self, x1: float, y1: float, x2: float, y2: float, duration: Optional[float] = None) -> None:
+        start_dur = duration if duration is not None else 0.14
+        drag_dur = duration if duration is not None else 0.22
+        self.move_norm(x1, y1, duration=start_dur)
         self._emit(EV_KEY, BTN_LEFT, 1)
         self._sync()
-        time.sleep(0.045)
-        self.move_norm(x2, y2, duration=0.22)
-        time.sleep(0.04)
+        time.sleep(0.015 if (duration is not None and duration <= 0.02) else 0.045)
+        self.move_norm(x2, y2, duration=drag_dur)
+        time.sleep(0.015 if (duration is not None and duration <= 0.02) else 0.04)
         self._emit(EV_KEY, BTN_LEFT, 0)
         self._sync()
 
@@ -693,6 +714,8 @@ class DesktopInputController:
         # When True, Tchiko's red overlay is the visible pointer; the user's
         # system cursor is restored after each injected click/move.
         self.preserve_system_pointer = False
+        self._gdk_query_cooldown_until: float = 0.0
+        self._xdotool_query_cooldown_until: float = 0.0
 
     def _emit_cursor(self, event: str, nx: float, ny: float, detail: str = "") -> None:
         cb = self.on_cursor_event
@@ -721,24 +744,41 @@ class DesktopInputController:
 
     def _read_gdk_pointer_xy_on_main(self) -> Optional[Tuple[float, float]]:
         """Ask the GTK main thread for the pointer, then wait briefly for the answer."""
+        now = time.monotonic()
+        if now < self._gdk_query_cooldown_until:
+            return None
+        try:
+            from gi.repository import Gdk, GLib
+        except Exception:
+            _log.debug("GDK pointer main-thread schedule failed", exc_info=True)
+            return None
+        if Gdk.Display.get_default() is None:
+            return None
+        ctx = GLib.MainContext.default()
+        if ctx.acquire():
+            # No Gtk.main() / GLib.MainLoop owns the context; idle_add would block until timeout.
+            ctx.release()
+            return None
+
         done = threading.Event()
         box: Dict[str, Optional[Tuple[float, float]]] = {}
 
         def _read() -> bool:
-            box["xy"] = self._read_gdk_pointer_xy()
-            done.set()
+            if not done.is_set():
+                box["xy"] = self._read_gdk_pointer_xy()
+                done.set()
             return False
 
         try:
-            from gi.repository import GLib
-
-            GLib.idle_add(_read)
+            GLib.idle_add(_read, priority=GLib.PRIORITY_HIGH)
         except Exception:
             _log.debug("GDK pointer main-thread schedule failed", exc_info=True)
             return None
-        if not done.wait(0.3):
+        if not done.wait(0.08):
+            self._gdk_query_cooldown_until = time.monotonic() + 2.0
             _log.debug("GDK pointer main-thread query timed out")
             return None
+        self._gdk_query_cooldown_until = 0.0
         return box.get("xy")
 
     def _query_pointer_norm(self) -> Optional[Tuple[float, float]]:
@@ -756,11 +796,15 @@ class DesktopInputController:
                 max(0.0, min(1.0, float(x) / float(sw))),
                 max(0.0, min(1.0, float(y) / float(sh))),
             )
-        if shutil.which("xdotool"):
+        if (
+            detect_display_session() != "headless"
+            and time.monotonic() >= self._xdotool_query_cooldown_until
+            and shutil.which("xdotool")
+        ):
             try:
                 out = subprocess.check_output(
                     ["xdotool", "getmouselocation", "--shell"],
-                    timeout=0.4,
+                    timeout=0.25,
                     text=True,
                     stderr=subprocess.DEVNULL,
                 )
@@ -772,6 +816,7 @@ class DesktopInputController:
                     max(0.0, min(1.0, float(y) / float(sh))),
                 )
             except Exception:
+                self._xdotool_query_cooldown_until = time.monotonic() + 5.0
                 _log.debug("xdotool pointer query failed", exc_info=True)
         return None
 
@@ -783,22 +828,26 @@ class DesktopInputController:
         px, py = int(nx * sw), int(ny * sh)
         try:
             if self.backend == "uinput":
-                # Restore the saved desktop pixel, then keep uinput's last position in sync.
-                if shutil.which("xdotool"):
-                    subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
-                if self._uinput is not None:
+                uinput_active = self._uinput is not None and (
+                    getattr(self._uinput, "_fd", None) is not None
+                    or not isinstance(self._uinput, _UInputDriver)
+                )
+                if uinput_active:
                     self._uinput.move_norm(nx, ny, duration=0.0)
                     self._uinput._cur_x = nx
                     self._uinput._cur_y = ny
+                    return
+                if detect_display_session() == "x11" and shutil.which("xdotool"):
+                    subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=1.0)
                 return
             if self.backend == "xdotool":
-                subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=2)
+                subprocess.run(["xdotool", "mousemove", str(px), str(py)], check=False, timeout=1.0)
                 return
             if self.backend == "ydotool":
                 subprocess.run(
                     ["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)],
                     check=False,
-                    timeout=2,
+                    timeout=1.0,
                 )
                 return
             if self.backend == "pyautogui":
@@ -980,6 +1029,14 @@ class DesktopInputController:
         if len(cmd) > 1:
             subprocess.run(cmd, check=False, timeout=5)
 
+    @staticmethod
+    def _normalize_coord_pair(raw_x: Any, raw_y: Any, *, has_xy: bool = True) -> Tuple[float, float]:
+        fx = float(500 if raw_x is None else raw_x)
+        fy = float(500 if raw_y is None else raw_y)
+        if has_xy and 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0:
+            return fx, fy
+        return max(0.0, min(1000.0, fx)) / 1000.0, max(0.0, min(1000.0, fy)) / 1000.0
+
     def execute_action(self, act: Dict[str, Any]) -> str:
         """Execute one structured desktop action with normalized 0..1000 coordinates."""
         if self.backend in ("mcp", "screenenv") and self._mcp_client is not None:
@@ -996,13 +1053,7 @@ class DesktopInputController:
                 act = dict(act)
                 act["x"], act["y"] = coord[0], coord[1]
         has_xy = act.get("x") is not None and act.get("y") is not None
-        raw_x = float(act.get("x", 500) or 500)
-        raw_y = float(act.get("y", 500) or 500)
-        if has_xy and 0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0:
-            nx, ny = raw_x, raw_y
-        else:
-            nx = max(0.0, min(1000.0, raw_x)) / 1000.0
-            ny = max(0.0, min(1000.0, raw_y)) / 1000.0
+        nx, ny = self._normalize_coord_pair(act.get("x"), act.get("y"), has_xy=has_xy)
         sw, sh = get_screen_size()
         px, py = int(nx * sw), int(ny * sh)
 
@@ -1018,8 +1069,8 @@ class DesktopInputController:
         if kind in ("move", "click", "double_click", "right_click"):
             self._emit_cursor(kind, nx, ny, f"({px}, {py})")
         elif kind == "drag":
-            nx2_ev = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
-            ny2_ev = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+            has_xy2 = act.get("x2") is not None and act.get("y2") is not None
+            nx2_ev, ny2_ev = self._normalize_coord_pair(act.get("x2"), act.get("y2"), has_xy=has_xy2)
             self._emit_cursor("drag", nx2_ev, ny2_ev, f"({int(nx2_ev*sw)}, {int(ny2_ev*sh)})")
         elif kind == "scroll" and has_xy:
             self._emit_cursor("scroll", nx, ny, "")
@@ -1062,9 +1113,9 @@ class DesktopInputController:
                 self._uinput.click(BTN_RIGHT, 1)
                 return f"Right-clicked at ({px}, {py})"
             if kind == "drag":
-                nx2 = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
-                ny2 = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
-                self._uinput.drag_norm(nx, ny, nx2, ny2)
+                has_xy2 = act.get("x2") is not None and act.get("y2") is not None
+                nx2, ny2 = self._normalize_coord_pair(act.get("x2"), act.get("y2"), has_xy=has_xy2)
+                self._uinput.drag_norm(nx, ny, nx2, ny2, duration=hop)
                 return f"Dragged to ({int(nx2*sw)}, {int(ny2*sh)})"
             if kind == "type":
                 text = str(act.get("text") or "")
@@ -1104,8 +1155,8 @@ class DesktopInputController:
                     subprocess.run(["xdotool", "click", "3"], check=False, timeout=5)
                 return f"{kind} at ({px}, {py})"
             if kind == "drag":
-                nx2 = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
-                ny2 = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+                has_xy2 = act.get("x2") is not None and act.get("y2") is not None
+                nx2, ny2 = self._normalize_coord_pair(act.get("x2"), act.get("y2"), has_xy=has_xy2)
                 px2, py2 = int(nx2 * sw), int(ny2 * sh)
                 subprocess.run(
                     ["xdotool", "mousemove", str(px), str(py), "mousedown", "1", "mousemove", str(px2), str(py2), "mouseup", "1"],
@@ -1150,14 +1201,15 @@ class DesktopInputController:
                     subprocess.run(["ydotool", "click", "0xC1"], check=False, timeout=5)
                 return f"{kind} at ({px}, {py})"
             if kind == "drag":
-                nx2 = max(0.0, min(1000.0, float(act.get("x2", 500) or 500))) / 1000.0
-                ny2 = max(0.0, min(1000.0, float(act.get("y2", 500) or 500))) / 1000.0
+                has_xy2 = act.get("x2") is not None and act.get("y2") is not None
+                nx2, ny2 = self._normalize_coord_pair(act.get("x2"), act.get("y2"), has_xy=has_xy2)
                 px2, py2 = int(nx2 * sw), int(ny2 * sh)
+                settle = 0.015 if self.preserve_system_pointer else 0.04
                 subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px), "-y", str(py)], check=False, timeout=5)
                 subprocess.run(["ydotool", "click", "0x40"], check=False, timeout=5)  # left button down
-                time.sleep(0.04)
+                time.sleep(settle)
                 subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(px2), "-y", str(py2)], check=False, timeout=5)
-                time.sleep(0.04)
+                time.sleep(settle)
                 subprocess.run(["ydotool", "click", "0x80"], check=False, timeout=5)  # left button up
                 return f"Dragged to ({px2}, {py2})"
             if kind == "type":
@@ -1214,8 +1266,9 @@ class DesktopInputController:
             import pyautogui  # type: ignore[import-not-found]
 
             pyautogui.FAILSAFE = True
+            pya_dur = 0.0 if self.preserve_system_pointer else 0.08
             if kind in ("move", "click", "double_click", "right_click"):
-                pyautogui.moveTo(px, py, duration=0.0 if self.preserve_system_pointer else 0.08)
+                pyautogui.moveTo(px, py, duration=pya_dur)
                 if kind == "click":
                     pyautogui.click()
                 elif kind == "double_click":
@@ -1223,8 +1276,19 @@ class DesktopInputController:
                 elif kind == "right_click":
                     pyautogui.rightClick()
                 return f"{kind} at ({px}, {py})"
+            if kind == "drag":
+                has_xy2 = act.get("x2") is not None and act.get("y2") is not None
+                nx2, ny2 = self._normalize_coord_pair(act.get("x2"), act.get("y2"), has_xy=has_xy2)
+                px2, py2 = int(nx2 * sw), int(ny2 * sh)
+                pyautogui.moveTo(px, py, duration=pya_dur)
+                pyautogui.dragTo(px2, py2, duration=0.0 if self.preserve_system_pointer else 0.2)
+                return f"Dragged to ({px2}, {py2})"
             if kind == "type":
                 txt = str(act.get("text") or "")
+                if has_xy:
+                    pyautogui.moveTo(px, py, duration=pya_dur)
+                    pyautogui.click()
+                    time.sleep(0.05)
                 pyautogui.write(txt, interval=0.02)
                 if act.get("press_enter"):
                     pyautogui.press("enter")
@@ -1237,6 +1301,8 @@ class DesktopInputController:
                 return f"Pressed {'+'.join(keys)}"
             if kind == "scroll":
                 amt = int(act.get("scroll_y", -4) or -4)
+                if has_xy:
+                    pyautogui.moveTo(px, py, duration=pya_dur)
                 pyautogui.scroll(amt)
                 return f"Scrolled {amt:+d}"
         return f"Skipped ({kind})"
@@ -1379,17 +1445,7 @@ def capture_wayland_portal_png(timeout_sec: float = 5.0) -> Optional[bytes]:
             finally:
                 done.set()
 
-        sub_id = bus.signal_subscribe(
-            "org.freedesktop.portal.Desktop",
-            "org.freedesktop.portal.Request",
-            "Response",
-            req_path,
-            None,
-            Gio.DBusSignalFlags.NO_MATCH_RULE,
-            _on_response,
-            None,
-        )
-        try:
+        with portal_response(bus, req_path, _on_response) as wait:
             opts = {
                 "handle_token": GLib.Variant("s", token),
                 "modal": GLib.Variant("b", False),
@@ -1406,19 +1462,7 @@ def capture_wayland_portal_png(timeout_sec: float = 5.0) -> Optional[bytes]:
                 4000,
                 None,
             )
-            deadline = time.monotonic() + timeout_sec
-            ctx = GLib.MainContext.default()
-            while not done.is_set() and time.monotonic() < deadline:
-                if ctx.acquire():
-                    try:
-                        ctx.iteration(False)
-                    finally:
-                        ctx.release()
-                    time.sleep(0.02)
-                else:
-                    done.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
-        finally:
-            bus.signal_unsubscribe(sub_id)
+            wait(done, timeout_sec)
 
         uri = result_uri["uri"]
         if not uri:
@@ -1586,18 +1630,22 @@ class DesktopVisionAgent:
         self._controller_ready = False
 
     def _ensure_persistent_controller(self) -> Tuple[bool, str]:
+        from .live_config import should_use_virtual_red_cursor
+
         dc_cfg = self.config.data.get("desktop_control", {})
         pref = str(dc_cfg.get("backend") or "auto").strip().lower()
         mcp_url = str(dc_cfg.get("mcp_server_url") or "").strip()
+        red_cursor = should_use_virtual_red_cursor(self.config.data)
         cfg_mode = getattr(self._controller, "_configured_mode", None)
         cfg_url = getattr(self._controller, "_configured_mcp_url", None)
         mode_matches = not isinstance(cfg_mode, str) or cfg_mode == pref
         url_matches = not isinstance(cfg_url, str) or cfg_url == mcp_url
         if self._controller_ready and self._controller.backend != "none" and mode_matches and url_matches:
+            self._controller.preserve_system_pointer = red_cursor
             return True, self._controller.backend
         ok, info = self._controller.ensure_ready(preferred_backend=pref, mcp_server_url=mcp_url)
         self._controller_ready = ok
-        self._controller.preserve_system_pointer = bool(dc_cfg.get("show_virtual_cursor", False))
+        self._controller.preserve_system_pointer = red_cursor
         return ok, info
 
     def cancel(self) -> None:
@@ -2044,7 +2092,9 @@ class DesktopVisionAgent:
         controller = self._controller
         is_remote = self._is_remote_mcp_active()
         dc_cfg = self.config.data.get("desktop_control", {})
-        red_cursor = bool(dc_cfg.get("show_virtual_cursor", False))
+        from .live_config import should_use_virtual_red_cursor
+
+        red_cursor = should_use_virtual_red_cursor(self.config.data)
         self._controller.preserve_system_pointer = red_cursor
         if red_cursor:
             self._controller._emit_cursor("show", 0.5, 0.5, "live")
@@ -2452,9 +2502,9 @@ class DesktopVisionAgent:
         finally:
             with self._lock:
                 self._active = False
-            keep_red = bool(self.config.data.get("live_mode", {}).get("enabled", False)) and bool(
-                self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)
-            )
+            from .live_config import should_use_virtual_red_cursor
+
+            keep_red = should_use_virtual_red_cursor(self.config.data)
             if not keep_red:
                 self._controller._emit_cursor("hide", 0.5, 0.5, "")
             if on_active_change:

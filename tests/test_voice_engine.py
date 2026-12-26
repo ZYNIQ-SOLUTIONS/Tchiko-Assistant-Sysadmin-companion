@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tchiko.config_manager import ConfigManager
+from tchiko.model_probe_cache import invalidate_model_probe_cache
 from tchiko.voice_engine import (
     VOICE_CHOICES,
     TchikoVoiceEngine,
@@ -47,6 +48,7 @@ def _ollama_has_lfm3_audio() -> bool:
 
 class TestVoiceEngineUnit(unittest.TestCase):
     def setUp(self) -> None:
+        invalidate_model_probe_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = ConfigManager(config_path=Path(self.tmp.name) / "settings.json")
         self.engine = TchikoVoiceEngine(self.cfg)
@@ -54,6 +56,7 @@ class TestVoiceEngineUnit(unittest.TestCase):
     def tearDown(self) -> None:
         self.engine.stop_live()
         self.tmp.cleanup()
+        invalidate_model_probe_cache()
 
     def test_vllm_tts_url_keeps_legacy_only_when_base_key_absent(self) -> None:
         self.cfg.data.setdefault("voice", {})["vllm_tts_url"] = "http://127.0.0.1:8123"
@@ -405,6 +408,12 @@ class TestVoiceEngineUnit(unittest.TestCase):
 
 
 class TestUtteranceGenerationHooks(unittest.TestCase):
+    def setUp(self) -> None:
+        invalidate_model_probe_cache()
+
+    def tearDown(self) -> None:
+        invalidate_model_probe_cache()
+
     def test_barge_in_and_onset_share_speech_start_hook(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -713,5 +722,819 @@ class TestUtteranceGenerationHooks(unittest.TestCase):
         self.assertEqual(flushed, ["scroll down"])
 
 
+class TestM1LatencyAndCacheOptimizations(unittest.TestCase):
+    def setUp(self) -> None:
+        invalidate_model_probe_cache()
+
+    def tearDown(self) -> None:
+        from tchiko.streaming_stt import close_realtime_ws_pool
+
+        close_realtime_ws_pool()
+        invalidate_model_probe_cache()
+
+    def test_direct_execute_mode_flushes_unmatched_and_phrasal_commands_immediately(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        engine = TchikoVoiceEngine(cfg, on_transcript=lambda text, _gen=0: flushed.append(text))
+        engine._active = True
+        engine.set_direct_execute_mode(True)
+
+        # Unmatched commands, phrasal verbs, WH-questions ending in prepositions, and trailing "please" flush immediately
+        for phrase in (
+            "tell me why the server is slow",
+            "turn dark mode on",
+            "what port is nginx running on",
+            "check disk space please",
+        ):
+            flushed.clear()
+            with patch.object(engine, "transcribe_wav", return_value=phrase):
+                engine._handle_captured_pcm(b"\x00\x00" * 1600)
+            self.assertEqual(flushed, [phrase], f"Expected immediate flush for {phrase!r}")
+
+        # Genuine incomplete fragments and bare wake phrases still wait
+        for incomplete in ("open firefox and", "install docker on"):
+            flushed.clear()
+            engine._turn_coalescer.clear()
+            with patch.object(engine, "transcribe_wav", return_value=incomplete):
+                engine._handle_captured_pcm(b"\x00\x00" * 1600)
+            self.assertEqual(flushed, [], f"Expected wait for {incomplete!r}")
+            self.assertTrue(engine._turn_coalescer.pending_text)
+
+        engine._turn_coalescer.clear()
+        flushed.clear()
+        with patch.object(engine, "transcribe_wav", return_value="Hey Tchiko"):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        self.assertEqual(flushed, [])
+
+        # Disabling direct-execute restores grace wait for unmatched conversational queries
+        engine.set_direct_execute_mode(False)
+        with patch.object(engine, "transcribe_wav", return_value="tell me why the server is slow"):
+            engine._handle_captured_pcm(b"\x00\x00" * 1600)
+        self.assertEqual(flushed, [])
+        engine._turn_coalescer.clear()
+
+    def test_stt_sem_busy_queues_concurrent_utterances_without_dropping(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        done = threading.Event()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+
+        def _on_tx(text: str, _gen: int = 0) -> None:
+            flushed.append(text)
+            if len(flushed) >= 2:
+                done.set()
+
+        engine = TchikoVoiceEngine(cfg, on_transcript=_on_tx)
+        engine._active = True
+        engine.set_direct_execute_mode(True)
+        call_idx = 0
+
+        def _fake_transcribe(_wav: bytes, on_partial=None) -> str:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                first_entered.set()
+                release_first.wait(2.0)
+                return "first command"
+            return "second command"
+
+        with patch.object(engine, "transcribe_wav", side_effect=_fake_transcribe):
+            engine._enqueue_or_start_stt(b"\x00\x00" * 1600, 200.0, 1, 0)
+            self.assertTrue(first_entered.wait(1.0))
+            # While worker 1 holds _stt_sem, enqueue a second utterance
+            engine._enqueue_or_start_stt(b"\x00\x00" * 1600, 200.0, 2, 0)
+            release_first.set()
+            self.assertTrue(done.wait(2.0))
+        self.assertEqual(flushed, ["first command", "second command"])
+
+    def test_realtime_ws_preserves_final_on_idle_close_eof_and_reuses_socket(self) -> None:
+        import base64
+        import hashlib
+        import json
+        import socket as _sock
+        import struct as _struct
+
+        from tchiko.streaming_stt import close_realtime_ws_pool, transcribe_realtime
+
+        def _ws_recv_frame(conn: _sock.socket) -> tuple[int, bytes]:
+            hdr = conn.recv(2)
+            while len(hdr) < 2:
+                c = conn.recv(2 - len(hdr))
+                if not c:
+                    return 0x8, b""
+                hdr += c
+            opcode = hdr[0] & 0x0F
+            masked = bool(hdr[1] & 0x80)
+            n = hdr[1] & 0x7F
+            if n == 126:
+                n = _struct.unpack("!H", conn.recv(2))[0]
+            elif n == 127:
+                n = _struct.unpack("!Q", conn.recv(8))[0]
+            mask = conn.recv(4) if masked else b""
+            buf = b""
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            if masked:
+                buf = bytes(b ^ mask[i % 4] for i, b in enumerate(buf))
+            return opcode, buf
+
+        def _ws_send_frame(conn: _sock.socket, opcode: int, payload: bytes) -> None:
+            hdr = bytearray([0x80 | (opcode & 0x0F)])
+            n = len(payload)
+            if n < 126:
+                hdr.append(n)
+            elif n < 65536:
+                hdr.append(126)
+                hdr.extend(_struct.pack("!H", n))
+            else:
+                hdr.append(127)
+                hdr.extend(_struct.pack("!Q", n))
+            conn.sendall(bytes(hdr) + payload)
+
+        def _run_ws_server(behavior: str):
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(8)
+            port = srv.getsockname()[1]
+            accepts = {"n": 0}
+            stop_flag = threading.Event()
+
+            def _serve() -> None:
+                srv.settimeout(0.2)
+                while not stop_flag.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    accepts["n"] += 1
+                    try:
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        key = ""
+                        for line in buf.decode("latin1").splitlines():
+                            if line.lower().startswith("sec-websocket-key:"):
+                                key = line.split(":", 1)[1].strip()
+                        accept_val = base64.b64encode(
+                            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                        ).decode()
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+                            ).encode()
+                        )
+                        conn.settimeout(2.0)
+                        while not stop_flag.is_set():
+                            op, data = _ws_recv_frame(conn)
+                            if op == 0x8:
+                                break
+                            msg = json.loads(data.decode("utf-8"))
+                            if msg.get("type") == "input_audio_buffer.commit":
+                                if behavior == "close_frame":
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps({"type": "transcript", "text": "check disk space"}).encode(),
+                                    )
+                                    _ws_send_frame(conn, 0x8, b"")
+                                    break
+                                if behavior == "tcp_eof":
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps({"type": "transcript", "text": "check disk space"}).encode(),
+                                    )
+                                    break
+                                if behavior == "unrecognized_idle":
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps({"type": "custom.transcript", "text": "check disk space"}).encode(),
+                                    )
+                                    time.sleep(0.5)
+                                    break
+                                # reuse_done: send completion event and keep socket open for next turn
+                                _ws_send_frame(
+                                    conn,
+                                    0x1,
+                                    json.dumps({"type": "transcription.done", "text": "check disk space"}).encode(),
+                                )
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            return srv, port, accepts, stop_flag, t
+
+        for mode in ("close_frame", "tcp_eof", "unrecognized_idle"):
+            close_realtime_ws_pool()
+            srv, port, _acc, stop_flag, t = _run_ws_server(mode)
+            try:
+                t0 = time.monotonic()
+                txt = transcribe_realtime(
+                    b"RIFF",
+                    base_url=f"http://127.0.0.1:{port}",
+                    model="voxtral",
+                    timeout=3.0,
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertEqual(txt, "check disk space", f"mode={mode}")
+                self.assertLess(elapsed_ms, 800.0, f"mode={mode} took {elapsed_ms:.1f}ms")
+            finally:
+                stop_flag.set()
+                srv.close()
+                t.join(timeout=1.0)
+
+        # Persistent WS reuse across consecutive turns
+        close_realtime_ws_pool()
+        srv, port, accepts, stop_flag, t = _run_ws_server("reuse_done")
+        try:
+            for _ in range(3):
+                txt = transcribe_realtime(
+                    b"RIFF",
+                    base_url=f"http://127.0.0.1:{port}",
+                    model="voxtral",
+                    timeout=2.0,
+                )
+                self.assertEqual(txt, "check disk space")
+            self.assertEqual(accepts["n"], 1)
+        finally:
+            close_realtime_ws_pool()
+            stop_flag.set()
+            srv.close()
+            t.join(timeout=1.0)
+
+    def test_transcribe_live_preserves_other_endpoints_and_fails_over(self) -> None:
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from tchiko.model_probe_cache import get_cached_models, is_probe_in_backoff, store_cached_models, store_probe_failure
+        from tchiko.streaming_stt import transcribe_live
+
+        class _FailHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                body = b"error"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _OkHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps({"data": [{"id": "ibm-granite/granite-speech-3.3-2b"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                body = b'{"text":"open terminal"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        fail_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FailHandler)
+        ok_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+        threading.Thread(target=fail_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ok_srv.serve_forever, daemon=True).start()
+        self.addCleanup(fail_srv.server_close)
+        self.addCleanup(fail_srv.shutdown)
+        self.addCleanup(ok_srv.server_close)
+        self.addCleanup(ok_srv.shutdown)
+
+        fail_url = f"http://127.0.0.1:{fail_srv.server_address[1]}"
+        ok_url = f"http://127.0.0.1:{ok_srv.server_address[1]}"
+        dead_url = "http://127.0.0.1:9"
+
+        store_cached_models("stt", fail_url, ["ibm-granite/granite-speech-3.3-2b"])
+        store_probe_failure("stt", dead_url, cooldown_sec=30.0)
+        cfg = {"voice": {"stt_base_url": fail_url, "speaches_url": ok_url}}
+
+        # Primary fails -> backs off ONLY fail_url, preserves dead_url backoff, and fails over to ok_url
+        text = transcribe_live(b"RIFF", cfg, timeout=2)
+        self.assertEqual(text, "open terminal")
+        self.assertTrue(is_probe_in_backoff("stt", fail_url))
+        self.assertIsNone(get_cached_models("stt", fail_url))
+        self.assertTrue(is_probe_in_backoff("stt", dead_url))
+        self.assertIsNotNone(get_cached_models("stt", ok_url))
+
+    def test_http_keepalive_reuse_for_transcribe_wav_vllm(self) -> None:
+        import socketserver
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from tchiko.streaming_stt import transcribe_wav_vllm
+
+        accepts = {"n": 0}
+
+        class _CountingServer(ThreadingHTTPServer):
+            def get_request(self):
+                accepts["n"] += 1
+                return super().get_request()
+
+        class _KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                body = b'{"text":"check disk"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _CountingServer(("127.0.0.1", 0), _KeepAliveHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        for _ in range(10):
+            self.assertEqual(
+                transcribe_wav_vllm(b"RIFF", base_url=url, model="granite", timeout=2),
+                "check disk",
+            )
+        self.assertEqual(accepts["n"], 1)
+
+    def test_vllm_and_tts_probes_share_model_probe_cache_and_backoff(self) -> None:
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from tchiko.tts_runtime import pick_tts_target, probe_tts_models
+
+        hits = {"models": 0, "health": 0}
+
+        class _CosyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/v1/models"):
+                    hits["models"] += 1
+                    body = b"not found"
+                    self.send_response(404)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/health"):
+                    hits["health"] += 1
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CosyHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        cosy_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        # 1. Offline TTS endpoints enter negative backoff after first attempt -> 0 repeat calls
+        offline_cfg = {"voice": {"tts_base_url": "http://127.0.0.1:9"}}
+        with patch("tchiko.tts_runtime.tts_base_urls", return_value=["http://127.0.0.1:9"]):
+            self.assertIsNone(pick_tts_target(offline_cfg))
+            with patch("tchiko.tts_runtime.urllib.request.urlopen", side_effect=AssertionError("should be backed off")):
+                self.assertIsNone(pick_tts_target(offline_cfg))
+                self.assertEqual(probe_tts_models("http://127.0.0.1:9"), [])
+
+        # 2. CosyVoice 404 /v1/models -> /health cached as tts_health
+        with patch("tchiko.tts_runtime.tts_base_urls", return_value=[cosy_url]):
+            t1 = pick_tts_target({})
+            t2 = pick_tts_target({})
+            self.assertIsNotNone(t1)
+            self.assertEqual(t1, t2)
+            self.assertEqual(hits["health"], 1)
+
+        # 3. TchikoVoiceEngine._find_vllm_models shares model_probe_cache across instances
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg1 = ConfigManager(config_path=Path(tmp.name) / "s1.json")
+        cfg2 = ConfigManager(config_path=Path(tmp.name) / "s2.json")
+        e1 = TchikoVoiceEngine(cfg1)
+        e2 = TchikoVoiceEngine(cfg2)
+        with patch("tchiko.voice_engine.vllm_base_urls", return_value=["http://127.0.0.1:9"]):
+            self.assertIsNone(e1._find_vllm_models())
+            with patch("tchiko.voice_engine.urllib.request.urlopen", side_effect=AssertionError("should be backed off")):
+                self.assertIsNone(e2._find_vllm_models())
+
+    def test_silero_vad_zero_copy_onnx_matches_reference_floats(self) -> None:
+        import numpy as np
+
+        from tchiko.silero_vad import SILERO_WINDOW, SileroVAD, _pcm16_to_floats
+
+        captured_inputs: list[np.ndarray] = []
+
+        class _FakeInput:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [_FakeInput("input"), _FakeInput("sr"), _FakeInput("state")]
+
+            def run(self, _out, feed):
+                captured_inputs.append(feed["input"].copy())
+                val = float(np.clip(np.mean(np.abs(feed["input"])) * 2.0, 0.0, 1.0))
+                return [np.array([[val]], dtype=np.float32), feed["state"]]
+
+        pcm = b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 16000))) for i in range(320))
+        ref_floats = np.array(_pcm16_to_floats(pcm), dtype=np.float32)
+        ref_pad = np.zeros((1, SILERO_WINDOW), dtype=np.float32)
+        ref_pad[0, : len(ref_floats)] = ref_floats
+
+        vad = SileroVAD(scorer=None)
+        if vad.backend == "silero-onnx" and vad._session is not None:
+            real_prob = vad.speech_prob(pcm)
+            ref_feed = {
+                "input": ref_pad.reshape(1, -1),
+                "sr": np.array(vad.sample_rate, dtype=np.int64),
+                "state": np.zeros((2, 1, 128), dtype=np.float32),
+            }
+            ref_prob = float(np.asarray(vad._session.run(None, ref_feed)[0]).flat[0])
+            self.assertAlmostEqual(real_prob, max(0.0, min(1.0, ref_prob)), places=6)
+
+        vad._session = _FakeSession()
+        vad._input_names = None
+        vad._state = None
+        vad.backend = "silero-onnx"
+        prob = vad.speech_prob(pcm)
+        self.assertGreater(prob, 0.1)
+        self.assertEqual(len(captured_inputs), 1)
+        self.assertEqual(float(np.max(np.abs(captured_inputs[0] - ref_pad))), 0.0)
+
+    def test_realtime_ws_partial_close_delta_empty_done_silent_timeout_and_checkout_timeout(self) -> None:
+        import base64
+        import hashlib
+        import json
+        import socket as _sock
+        import struct as _struct
+
+        from tchiko.streaming_stt import (
+            _checkout_ws,
+            _transcribe_realtime_with_status,
+            _ws_pool,
+            close_realtime_ws_pool,
+        )
+
+        def _ws_recv_frame(conn: _sock.socket) -> tuple[int, bytes]:
+            hdr = conn.recv(2)
+            while len(hdr) < 2:
+                c = conn.recv(2 - len(hdr))
+                if not c:
+                    return 0x8, b""
+                hdr += c
+            opcode = hdr[0] & 0x0F
+            masked = bool(hdr[1] & 0x80)
+            n = hdr[1] & 0x7F
+            if n == 126:
+                n = _struct.unpack("!H", conn.recv(2))[0]
+            elif n == 127:
+                n = _struct.unpack("!Q", conn.recv(8))[0]
+            mask = conn.recv(4) if masked else b""
+            buf = b""
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            if masked:
+                buf = bytes(b ^ mask[i % 4] for i, b in enumerate(buf))
+            return opcode, buf
+
+        def _ws_send_frame(conn: _sock.socket, opcode: int, payload: bytes) -> None:
+            hdr = bytearray([0x80 | (opcode & 0x0F)])
+            n = len(payload)
+            if n < 126:
+                hdr.append(n)
+            elif n < 65536:
+                hdr.append(126)
+                hdr.extend(_struct.pack("!H", n))
+            else:
+                hdr.append(127)
+                hdr.extend(_struct.pack("!Q", n))
+            conn.sendall(bytes(hdr) + payload)
+
+        def _start_ws(behavior: str):
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(8)
+            port = srv.getsockname()[1]
+            accepts = {"n": 0}
+            stop_flag = threading.Event()
+
+            def _serve() -> None:
+                srv.settimeout(0.2)
+                while not stop_flag.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    accepts["n"] += 1
+                    try:
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        key = ""
+                        for line in buf.decode("latin1").splitlines():
+                            if line.lower().startswith("sec-websocket-key:"):
+                                key = line.split(":", 1)[1].strip()
+                        accept_val = base64.b64encode(
+                            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                        ).decode()
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+                            ).encode()
+                        )
+                        conn.settimeout(2.0)
+                        while not stop_flag.is_set():
+                            op, data = _ws_recv_frame(conn)
+                            if op == 0x8:
+                                break
+                            msg = json.loads(data.decode("utf-8"))
+                            if msg.get("type") == "input_audio_buffer.commit":
+                                if behavior == "partial_eof":
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps(
+                                            {"type": "conversation.item.input_audio_transcription.partial", "transcript": "open"}
+                                        ).encode(),
+                                    )
+                                    break
+                                if behavior == "delta_empty_done":
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps(
+                                            {"type": "response.audio_transcript.delta", "delta": {"text": "open "}}
+                                        ).encode(),
+                                    )
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps(
+                                            {"type": "response.audio_transcript.delta", "delta": {"transcript": "terminal"}}
+                                        ).encode(),
+                                    )
+                                    _ws_send_frame(
+                                        conn,
+                                        0x1,
+                                        json.dumps({"type": "response.done", "transcript": ""}).encode(),
+                                    )
+                                if behavior == "silent_timeout":
+                                    time.sleep(0.5)
+                                    break
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            return srv, port, accepts, stop_flag, t
+
+        # 1. Partial followed by TCP EOF returns partial text immediately and does not pool closed socket
+        close_realtime_ws_pool()
+        srv, port, _acc, stop_flag, t = _start_ws("partial_eof")
+        try:
+            t0 = time.monotonic()
+            txt, failed = _transcribe_realtime_with_status(
+                b"RIFF",
+                base_url=f"http://127.0.0.1:{port}",
+                model="voxtral",
+                timeout=3.0,
+            )
+            self.assertEqual(txt, "open")
+            self.assertFalse(failed)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(len(_ws_pool), 0)
+        finally:
+            stop_flag.set()
+            srv.close()
+            t.join(timeout=1.0)
+
+        # 2. .delta frames + empty response.done breaks immediately, returns accumulated text, and reuses socket with reset timeout
+        close_realtime_ws_pool()
+        srv, port, accepts, stop_flag, t = _start_ws("delta_empty_done")
+        try:
+            partials: list[str] = []
+            txt, failed = _transcribe_realtime_with_status(
+                b"RIFF",
+                base_url=f"http://127.0.0.1:{port}",
+                model="voxtral",
+                on_partial=partials.append,
+                timeout=2.5,
+            )
+            self.assertEqual(partials, ["open", "terminal"])
+            self.assertEqual(txt, "open terminal")
+            self.assertFalse(failed)
+            self.assertEqual(len(_ws_pool), 1)
+
+            # Simulate leftover short recv_event slice timeout on pooled socket, verify _checkout_ws resets it
+            pooled_ws = next(iter(_ws_pool.values()))
+            assert pooled_ws._sock is not None
+            pooled_ws._sock.settimeout(0.05)
+            checked, reused = _checkout_ws(f"ws://127.0.0.1:{port}/v1/realtime?model=voxtral", {}, 7.5)
+            self.assertTrue(reused)
+            assert checked._sock is not None
+            self.assertAlmostEqual(checked._sock.gettimeout() or 0.0, 7.5, places=2)
+            # Return via close pool cleanup or run a second turn on a clean pool
+            checked.close()
+
+            txt2, failed2 = _transcribe_realtime_with_status(
+                b"RIFF",
+                base_url=f"http://127.0.0.1:{port}",
+                model="voxtral",
+                timeout=2.5,
+            )
+            self.assertEqual(txt2, "open terminal")
+            self.assertFalse(failed2)
+            txt3, failed3 = _transcribe_realtime_with_status(
+                b"RIFF",
+                base_url=f"http://127.0.0.1:{port}",
+                model="voxtral",
+                timeout=2.5,
+            )
+            self.assertEqual(txt3, "open terminal")
+            self.assertFalse(failed3)
+            self.assertEqual(accepts["n"], 2)
+        finally:
+            close_realtime_ws_pool()
+            stop_flag.set()
+            srv.close()
+            t.join(timeout=1.0)
+
+        # 3. Silent timeout with zero server messages sets transport_failed=True
+        close_realtime_ws_pool()
+        srv, port, _acc, stop_flag, t = _start_ws("silent_timeout")
+        try:
+            txt, failed = _transcribe_realtime_with_status(
+                b"RIFF",
+                base_url=f"http://127.0.0.1:{port}",
+                model="voxtral",
+                timeout=0.12,
+            )
+            self.assertIsNone(txt)
+            self.assertTrue(failed)
+        finally:
+            close_realtime_ws_pool()
+            stop_flag.set()
+            srv.close()
+            t.join(timeout=1.0)
+
+    def test_sherpa_onnx_cache_key_distinguishes_recognizer_classes(self) -> None:
+        import sys
+        from types import ModuleType
+
+        from tchiko.streaming_stt import _sherpa_recognizers, transcribe_sherpa_onnx
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        _sherpa_recognizers.clear()
+        self.addCleanup(_sherpa_recognizers.clear)
+
+        calls: list[str] = []
+
+        class _RecA:
+            @classmethod
+            def from_transducer(cls, _model_dir: str):
+                calls.append("A")
+                return type("InstA", (), {"decode_wav_bytes": staticmethod(lambda _w: "alpha")})()
+
+        class _RecB:
+            @classmethod
+            def from_transducer(cls, _model_dir: str):
+                calls.append("B")
+                return type("InstB", (), {"decode_wav_bytes": staticmethod(lambda _w: "beta")})()
+
+        fake_mod = ModuleType("sherpa_onnx")
+        fake_mod.OfflineRecognizer = _RecA  # type: ignore[attr-defined]
+        cfg = {"voice": {"sherpa_model_dir": tmp.name}}
+
+        with patch.dict(sys.modules, {"sherpa_onnx": fake_mod}):
+            self.assertEqual(transcribe_sherpa_onnx(b"RIFF", cfg), "alpha")
+            self.assertEqual(transcribe_sherpa_onnx(b"RIFF", cfg), "alpha")
+            fake_mod.OfflineRecognizer = _RecB  # type: ignore[attr-defined]
+            self.assertEqual(transcribe_sherpa_onnx(b"RIFF", cfg), "beta")
+            self.assertIn((id(_RecA), tmp.name), _sherpa_recognizers)
+            self.assertIn((id(_RecB), tmp.name), _sherpa_recognizers)
+        self.assertEqual(calls, ["A", "B"])
+
+    def test_stt_worker_exception_does_not_strand_queued_utterances(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        flushed: list[str] = []
+        done = threading.Event()
+
+        def _on_tx(text: str, _gen: int = 0) -> None:
+            flushed.append(text)
+            done.set()
+
+        engine = TchikoVoiceEngine(cfg, on_transcript=_on_tx)
+        engine._active = True
+        engine.set_direct_execute_mode(True)
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        call_idx = 0
+
+        def _boom_then_ok(_wav: bytes, on_partial=None) -> str:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                first_entered.set()
+                release_first.wait(2.0)
+                raise RuntimeError("boom on first utterance")
+            return "recovered queued utterance"
+
+        with patch.object(engine, "transcribe_wav", side_effect=_boom_then_ok):
+            engine._enqueue_or_start_stt(b"\x00\x00" * 1600, 200.0, 1, 0)
+            self.assertTrue(first_entered.wait(1.0))
+            engine._enqueue_or_start_stt(b"\x00\x00" * 1600, 200.0, 2, 0)
+            release_first.set()
+            self.assertTrue(done.wait(2.0))
+
+        self.assertEqual(flushed, ["recovered queued utterance"])
+        self.assertTrue(engine._stt_sem.acquire(blocking=False))
+        engine._stt_sem.release()
+
+    def test_is_utterance_incomplete_tightened_wh_and_punctuation_rules(self) -> None:
+        self.assertFalse(is_utterance_incomplete("what port is nginx running on"))
+        self.assertFalse(is_utterance_incomplete("what port is nginx running on?"))
+        self.assertFalse(is_utterance_incomplete("turn dark mode on!"))
+        self.assertTrue(is_utterance_incomplete("install docker on?"))
+        self.assertTrue(is_utterance_incomplete("how do i install docker on"))
+        self.assertTrue(is_utterance_incomplete("how do i install docker on?"))
+        self.assertTrue(is_utterance_incomplete("what is the status of"))
+        self.assertTrue(is_utterance_incomplete("what is the status of?"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

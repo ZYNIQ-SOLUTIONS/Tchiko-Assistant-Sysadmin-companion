@@ -116,6 +116,8 @@ class FloatingGhostWidget(Gtk.Window):
 
         self.renderer = SvgGhostRenderer()
         self._dragging = False
+        self._chat_click_timer = 0
+        self.connect("destroy", self._cancel_chat_click)
         self._drag_moved = False
         self._press_root_x = 0.0
         self._press_root_y = 0.0
@@ -160,7 +162,8 @@ class FloatingGhostWidget(Gtk.Window):
         self.config.subscribe(self._on_config_updated)
 
         self._render_frame()
-        self._anim_source_id = GLib.timeout_add(36, self._on_tick)
+        self._last_frame_us = 0
+        self._anim_tick_id = self.add_tick_callback(self._on_frame)
 
     def _apply_transparent_css(self) -> None:
         ui.apply_theme()
@@ -321,7 +324,7 @@ class FloatingGhostWidget(Gtk.Window):
             | Gdk.EventMask.SCROLL_MASK
         )
 
-        self.image = Gtk.Image()
+        self.image = ui.AvatarImage(self.renderer, self._width)
         self.event_box.add(self.image)
 
         self.event_box.connect("button-press-event", self._on_button_press)
@@ -863,14 +866,9 @@ class FloatingGhostWidget(Gtk.Window):
     # ── Rendering & state ─────────────────────────────────────────────────────
     def _render_frame(self) -> None:
         ghost_cfg = self.config.data.get("ghost_widget", {})
-        scale = max(1, self.get_scale_factor())
-        pixbuf = self.renderer.render_to_pixbuf(
-            width=self._width * scale,
-            height=self._height * scale,
-            theme_name=ghost_cfg.get("theme", "phantom_cyan"),
-            opacity=float(ghost_cfg.get("opacity", 0.98)),
+        self.image.refresh(
+            self._width, ghost_cfg.get("theme", "phantom_cyan"), float(ghost_cfg.get("opacity", 0.98)),
         )
-        ui.set_hidpi_pixbuf(self.image, pixbuf, self._width)
 
     def set_agent_state(self, state: str, _speech: Optional[str] = None) -> None:
         """Update Tchiko pet animation state."""
@@ -923,11 +921,16 @@ class FloatingGhostWidget(Gtk.Window):
         if visual_changed:
             self._render_frame()
 
-    def _on_tick(self) -> bool:
-        dt = 0.036
+    def _on_frame(self, _widget: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
+        now = frame_clock.get_frame_time()
+        elapsed = (now - self._last_frame_us) / 1_000_000
+        self._last_frame_us = now
+        return self._on_tick(min(elapsed, 0.05) if 0 < elapsed < 1 else 1 / 60)
+
+    def _on_tick(self, dt: float = 0.036) -> bool:
         ghost_cfg = self.config.data.get("ghost_widget", {})
         speed = float(ghost_cfg.get("animation_speed", 1.0))
-        self._shake_energy = max(0.0, self._shake_energy - 1.5)
+        self._shake_energy = max(0.0, self._shake_energy - 1.5 * dt / 0.036)
 
         # Auto-hide to nearest horizontal screen edge after idle timeout
         if not self._edge_hidden and self._should_auto_hide():
@@ -960,27 +963,14 @@ class FloatingGhostWidget(Gtk.Window):
         return True
 
     def _should_render_anim_frame(self) -> bool:
-        """Skip some idle frames when Live Mode keeps the GTK loop busy."""
+        """Keep smooth ~60 FPS motion; only throttle when tucked at the edge or sleepy."""
         if self._pet_hovered or self._dragging or self._sliding_edge:
             return True
-        live_on = getattr(self, "_voice_active", False) or getattr(self, "_live_vision_active", False)
-        if live_on:
-            if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
-                return True
-            if self._agent_state not in ("idle", "sleepy"):
-                return True
-            # Live Mode on but visually idle: ~14 FPS to leave headroom for mic/vision work.
-            return int(getattr(self, "_anim_tick", 0)) % 2 == 0
-        if self._agent_state not in ("idle", "sleepy"):
-            return True
-        if self.renderer.state not in ("idle", "sleepy"):
-            return True
-        if getattr(self.renderer, "speaking", False) or getattr(self.renderer, "listening", False):
-            return True
-        if abs(self.renderer.peek_progress - self.renderer.target_peek) > 0.02:
-            return True
-        # ~9 FPS when fully idle (36 ms tick, every 3rd frame).
-        return int(getattr(self, "_anim_tick", 0)) % 3 == 0
+        if self._edge_hidden and abs(self.renderer.peek_progress - self.renderer.target_peek) <= 0.02:
+            return self._anim_tick % 4 == 0
+        if self.renderer.state == "sleepy" and self._agent_state == "sleepy":
+            return self._anim_tick % 2 == 0
+        return True
 
     # ── Pointer interactions ──────────────────────────────────────────────────
     def _on_enter_notify(self, _widget: Gtk.Widget, event: Gdk.EventCrossing) -> bool:
@@ -1051,11 +1041,22 @@ class FloatingGhostWidget(Gtk.Window):
                 self.renderer.register_petting(pet_dist)
         return True
 
+    def _cancel_chat_click(self, *_args: Any) -> None:
+        if self._chat_click_timer:
+            GLib.source_remove(self._chat_click_timer)
+            self._chat_click_timer = 0
+
+    def _open_chat_on_single_click(self) -> bool:
+        self._chat_click_timer = 0
+        self.on_toggle_chat()
+        return False
+
     def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
         self._touch_activity(wake=True)
         self.renderer.trigger_boop_squish()
         if event.button == 1:
             if event.type == Gdk.EventType._2BUTTON_PRESS:
+                self._cancel_chat_click()
                 self._dragging = False
                 self.renderer.set_emotion("excited", duration=3.0)
                 self.on_open_settings()
@@ -1098,7 +1099,11 @@ class FloatingGhostWidget(Gtk.Window):
                     self.renderer.set_emotion("happy", duration=2.0)
             else:
                 self.renderer.set_emotion("happy", duration=2.2)
-                self.on_toggle_chat()
+                # GTK emits a full press/release before the double-click
+                # signal. Don't map Chat and start its probes under Settings.
+                self._cancel_chat_click()
+                delay = self.get_settings().get_property("gtk-double-click-time")
+                self._chat_click_timer = GLib.timeout_add(delay, self._open_chat_on_single_click)
             return True
         return False
 

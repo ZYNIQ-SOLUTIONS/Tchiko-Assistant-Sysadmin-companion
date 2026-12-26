@@ -25,7 +25,6 @@ from .live_telemetry import LiveTelemetryStore, OutcomeTimer, normalize_intent
 from .system_tools import redact_secrets
 from .live_verify import CorrectionWindow, verify_outcome
 from .semantic_memory import SemanticMemory
-from .silero_vad import SileroVAD
 from .vision_ring import DiffGatedRingBuffer
 
 
@@ -44,7 +43,8 @@ class LiveUpgradeRuntime:
         self.telemetry = LiveTelemetryStore(telemetry_path) if telemetry_path else LiveTelemetryStore()
         self.memory = SemanticMemory(memory_path) if memory_path else SemanticMemory()
         self.router = LiveRouter(self.telemetry)
-        self.vad = SileroVAD()
+        # The voice listener loads Silero on demand. Do not create a second
+        # ONNX session (and its CPU thread pool) when constructing the UI.
         live_cfg = (getattr(config, "data", {}) or {}).get("live_mode") or {}
         try:
             fps = float(live_cfg.get("vision_fps") or 4.0)
@@ -61,6 +61,7 @@ class LiveUpgradeRuntime:
         self.reflect = IdleReflectionScheduler(self.telemetry)
         self._on_reticle = on_reticle
         self._started = False
+        self._hotkey_bound = False
         self._partials_open = True
         self._utterance_gen = 0
         self._partial_seq = 0
@@ -100,7 +101,18 @@ class LiveUpgradeRuntime:
         self.kill.reset()
         self.ring.start()
         self.reflect.start()
-        bind_kill_hotkey(self.kill, on_trip=self._on_kill_hotkey)
+        if threading.current_thread() is threading.main_thread():
+            self._bind_hotkey()
+        else:
+            try:
+                from gi.repository import GLib
+            except ImportError:
+                return
+            GLib.idle_add(self._bind_hotkey)
+
+    def _bind_hotkey(self) -> None:
+        if self._started and not self._hotkey_bound:
+            self._hotkey_bound = bind_kill_hotkey(self.kill, on_trip=self._on_kill_hotkey)
 
     def _on_kill_hotkey(self) -> None:
         """Abort in-flight desktop input when the global kill hotkey fires."""
@@ -202,9 +214,9 @@ class LiveUpgradeRuntime:
             except Exception:
                 _log.debug("speech-onset reticle failed", exc_info=True)
         agent = self.desktop_agent
-        if agent is not None and bool(
-            (getattr(self.config, "data", {}) or {}).get("desktop_control", {}).get("show_virtual_cursor", False)
-        ):
+        from .live_config import should_use_virtual_red_cursor
+
+        if agent is not None and should_use_virtual_red_cursor(getattr(self.config, "data", None) or {}):
             try:
                 if not self._onset_still_live():
                     return

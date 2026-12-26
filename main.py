@@ -10,10 +10,15 @@ Launches the Floating SVG Companion on Ubuntu Linux with:
 from __future__ import annotations
 
 import argparse
+import contextvars
+import inspect
 import logging
 import os
 import signal
 import sys
+import threading
+import time
+from collections import deque
 from typing import Any, Optional
 
 import config
@@ -23,6 +28,14 @@ config.set_defaults()
 
 from tchiko.agent_engine import TchikoAgentEngine
 from tchiko.config_manager import CONFIG_PATH, ConfigManager, PROJECT_ROOT, supervised_permissions_template
+from tchiko.live_config import (
+    is_live_casual_talk,
+    should_speak_casual_talk,
+    should_speak_live_action,
+    should_use_direct_live_fast_path,
+    silent_actions_enabled,
+    wants_live_brief_or_followup,
+)
 from tchiko.system_tools import LinuxSystemToolkit
 
 _log = logging.getLogger("tchiko.main")
@@ -169,6 +182,186 @@ def run_desktop_smoke(timeout_sec: float = 5.0) -> int:
     return 0
 
 
+_BRIEF_STATE_INIT_LOCK = threading.Lock()
+_MAX_PENDING_VOICE_TURNS = 8
+_BOUND_VOICE_TURN: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "_tchiko_bound_voice_turn", default=None
+)
+
+
+def _callable_accepts_kwargs(fn: Any, *names: str) -> bool:
+    """True when callable ``fn`` accepts all keyword argument ``names`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in names)
+
+
+def _voice_turn_is_muted_locked(app: Any, turn_id: Optional[int]) -> bool:
+    mute_turn = int(getattr(app, "_voice_speech_mute_turn", 0) or 0)
+    if turn_id is not None and mute_turn > 0 and int(turn_id) <= mute_turn:
+        return True
+    if (
+        turn_id is None
+        and getattr(app, "_voice_zero_turn_muted", False)
+        and int(getattr(app, "_live_voice_turn", 0) or 0) == 0
+    ):
+        return True
+    return False
+
+
+def _voice_turn_is_muted(app: Any, turn_id: Optional[int]) -> bool:
+    with app._get_brief_state_lock():
+        return _voice_turn_is_muted_locked(app, turn_id)
+
+
+def _talk_is_stopped(app: Any) -> bool:
+    return (
+        getattr(getattr(app, "live_mode", None), "is_active", True) is False
+        and not getattr(getattr(app, "voice_engine", None), "is_active", True)
+    )
+
+
+class _StandbyWorker:
+    """Reusable daemon worker thread parked on an Event for zero-spawn fast dispatch."""
+
+    __slots__ = ("event", "ready", "done", "fn", "args", "kwargs", "skip_events", "pool")
+
+    def __init__(self, pool: "_StandbyDispatchPool") -> None:
+        self.event = threading.Event()
+        self.ready = threading.Event()
+        self.done = threading.Event()
+        self.fn: Any = None
+        self.args: tuple[Any, ...] = ()
+        self.kwargs: dict[str, Any] = {}
+        self.skip_events: tuple[threading.Event, ...] = ()
+        self.pool = pool
+        t = threading.Thread(target=self._run, daemon=True, name="tchiko-voice-direct")
+        t.start()
+
+    def _run(self) -> None:
+        self.ready.set()
+        while True:
+            self.event.wait()
+            self.event.clear()
+            with self.pool._lock:
+                closed = self.pool._closed
+                fn = self.fn
+                args = self.args
+                kwargs = self.kwargs
+                skip_events = self.skip_events
+                self.fn = None
+                self.args = ()
+                self.kwargs = {}
+                self.skip_events = ()
+                if closed or fn is None:
+                    self.pool._in_flight.discard(self)
+            if closed or fn is None:
+                for ev in skip_events:
+                    ev.set()
+                self.done.set()
+                return
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                _log.debug("direct voice dispatch worker failed", exc_info=True)
+            finally:
+                for ev in skip_events:
+                    ev.set()
+                self.done.set()
+                with self.pool._lock:
+                    self.pool._in_flight.discard(self)
+                    reusable = not self.pool._closed and len(self.pool._idle) < self.pool._max_idle
+                    if reusable:
+                        self.pool._idle.append(self)
+            if not reusable:
+                return
+
+
+class _StandbyDispatchPool:
+    """Pool of pre-warmed standby threads avoiding per-turn OS thread creation."""
+
+    def __init__(self, prewarm: int = 4, max_idle: int = 12) -> None:
+        self._lock = threading.Lock()
+        self._idle: list[_StandbyWorker] = []
+        self._in_flight: set[_StandbyWorker] = set()
+        self._max_idle = max(0, int(max_idle))
+        self._closed = False
+        for _ in range(max(0, int(prewarm))):
+            self._idle.append(_StandbyWorker(self))
+        for w in self._idle:
+            w.ready.wait(timeout=0.05)
+
+    def _dispatch(
+        self,
+        fn: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        skip_events: tuple[threading.Event, ...] = (),
+    ) -> Optional[_StandbyWorker]:
+        with self._lock:
+            if self._closed:
+                return None
+            w = self._idle.pop() if self._idle else _StandbyWorker(self)
+            self._in_flight.add(w)
+            w.done.clear()
+            w.fn = fn
+            w.args = args
+            w.kwargs = kwargs
+            w.skip_events = skip_events
+            w.event.set()
+            return w
+
+    def submit(self, fn: Any, *args: Any, handover_sec: float = 0.001, **kwargs: Any) -> None:
+        w = self._dispatch(fn, args, kwargs)
+        if w is None:
+            return
+        if handover_sec > 0.0:
+            w.done.wait(timeout=handover_sec)
+
+    def submit_handover(
+        self,
+        fn: Any,
+        *args: Any,
+        pre_event: threading.Event,
+        handover_event: threading.Event,
+        pre_timeout_sec: float = 0.02,
+        handover_sec: float = 0.001,
+        **kwargs: Any,
+    ) -> None:
+        w = self._dispatch(fn, args, kwargs, skip_events=(pre_event, handover_event))
+        if w is None:
+            pre_event.set()
+            handover_event.set()
+            return
+        if pre_timeout_sec > 0.0:
+            pre_event.wait(timeout=pre_timeout_sec)
+        if handover_sec > 0.0:
+            handover_event.wait(timeout=handover_sec)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            workers = list(self._idle)
+            self._idle.clear()
+            in_flight = list(self._in_flight)
+            for w in workers:
+                w.fn = None
+                w.args = ()
+                w.kwargs = {}
+                w.skip_events = ()
+                w.event.set()
+        if in_flight:
+            deadline = time.monotonic() + 0.05
+            for w in in_flight:
+                rem = max(0.0, deadline - time.monotonic())
+                if rem > 0.0:
+                    w.done.wait(timeout=rem)
+
+
 class TchikoApplication:
     """Coordinates the Floating Tchiko Companion, Quick Input Bubble, Chat Window, Settings, and RC."""
 
@@ -238,6 +431,7 @@ class TchikoApplication:
             voice_engine=self.voice_engine,
             desktop_agent=self.engine.desktop_agent,
             on_state_change=self._on_live_mode_state,
+            on_warm_agent=self.engine.warm_antigravity_session,
         )
         self.voice_engine.on_voice_state = self.live_mode.on_voice_state_update
         self.remote_service.attach_live_mode(self.live_mode, self.voice_engine)
@@ -263,9 +457,23 @@ class TchikoApplication:
         )
         self.assistant_win.attach_live_mode(self.live_mode)
         self._active_voice_stream = None
+        self._active_voice_stream_turn_id: Optional[int] = None
+        self._voice_stream_cancel_epoch = 0
+        self._voice_speech_mute_turn = 0
+        self._voice_zero_turn_muted = False
+        self._quitting = False
         self._tchiko_response_spoken = False
+        self._live_brief_requested = False
+        self._pending_brief_prompts: list[str] = []
+        self._brief_state_lock = threading.Lock()
+        self._voice_turns: list[dict[str, Any]] = []
+        self._suppressed_tchiko_resp_refs: deque[object] = deque(maxlen=16)
+        self._retired_tchiko_resp_refs: deque[object] = deque(maxlen=16)
+        self._direct_dispatch_pool = _StandbyDispatchPool(prewarm=4, max_idle=12)
+        from tchiko.live_config import should_use_virtual_red_cursor
+
         self.virtual_cursor = VirtualRedCursor(
-            is_enabled=lambda: bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)),
+            is_enabled=lambda: should_use_virtual_red_cursor(self.config.data),
             color=str(self.config.data.get("desktop_control", {}).get("virtual_cursor_color") or "#ff2d3d"),
         )
         self.engine.desktop_agent.set_cursor_callback(self.virtual_cursor.handle_cursor_event)
@@ -309,7 +517,7 @@ class TchikoApplication:
 
         # Start the encrypted RC server so previously paired clients reconnect seamlessly.
         try:
-            self.remote_service.start()
+            self.remote_service.start(background=True)
         except Exception as exc:
             print(f"[Tchiko RC] Warning: failed to auto-start remote server: {exc}", file=sys.stderr)
 
@@ -320,7 +528,7 @@ class TchikoApplication:
         self.ghost_win.show_all()
         self.ghost_win.present()
         if self.config.data.get("live_mode", {}).get("enabled", False) or self.config.data.get("voice", {}).get("enabled", False):
-            self.live_mode.start()
+            self.live_mode.start(background=True)
         if open_chat:
             self.toggle_chat()
         if open_settings:
@@ -381,9 +589,8 @@ class TchikoApplication:
         self.env_win.present()
 
     def show_settings(self) -> None:
-        self._center_window(self.settings_win)
-        self.settings_win.show_all()
-        self._center_window(self.settings_win)
+        if not self.settings_win.get_visible():
+            self._center_window(self.settings_win)
         self.settings_win.present()
 
     def show_remote_settings(self) -> None:
@@ -433,7 +640,7 @@ class TchikoApplication:
             self.ghost_win.show_all()
         self.ghost_win.present()
         if self.config.data.get("live_mode", {}).get("enabled", False) or self.config.data.get("voice", {}).get("enabled", False):
-            self.live_mode.start()
+            self.live_mode.start(background=True)
         self.ghost_win.show_quick_input()
         return False
 
@@ -505,14 +712,29 @@ class TchikoApplication:
             self.ghost_win.present()
 
     def _deliver_watchdog_alert(self, msg: str) -> bool:
+        if getattr(self, "_quitting", False):
+            return False
         trace = getattr(self.watchdog, "last_trace", "") or msg
         self.ghost_win.show_watchdog_alert(msg, trace)
         return False
 
     def toggle_live_mode(self) -> None:
         """Activate or deactivate unified Live Mode (Voice + Screen Stream + Desktop Control)."""
-        now_active = self.live_mode.toggle()
-        if now_active and self.voice_engine.is_active:
+        if self.live_mode.is_active:
+            self.live_mode.stop(background=True)
+        else:
+            self.live_mode.start(background=True, on_started=self._greet_live)
+        self.settings_win.sync_live_switch()
+
+    def _greet_live(self) -> None:
+        with self._get_brief_state_lock():
+            if (
+                getattr(self, "_quitting", False)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                or _voice_turn_is_muted_locked(self, getattr(self, "_live_voice_turn", 0) or None)
+            ):
+                return
+        if self.voice_engine.is_active and not silent_actions_enabled(self.config.data):
             self.voice_engine.speak("Hey! Live mode is active — I'm listening and ready to help.", blocking=False)
 
     def toggle_voice(self) -> None:
@@ -526,11 +748,38 @@ class TchikoApplication:
             blocking=False,
         )
 
-    def _on_agent_tool_progress(self, tool_name: str, tool_args: str) -> None:
+    def _on_agent_tool_progress(
+        self,
+        tool_name: str,
+        tool_args: str,
+        *,
+        turn_entry: Optional[dict[str, Any]] = None,
+        turn_id: Optional[int] = None,
+    ) -> None:
         """Give a brief, friendly spoken update whenever Tchiko runs an action/tool."""
-        if not self.voice_engine.is_active:
-            return
-        if not bool(self.config.data.get("voice", {}).get("speak_progress", True)):
+        with self._get_brief_state_lock():
+            if getattr(self, "_quitting", False):
+                return
+            if getattr(getattr(self, "live_mode", None), "is_active", True) is False:
+                return
+            if not getattr(getattr(self, "voice_engine", None), "is_active", False):
+                return
+            effective_tid: Optional[int] = (
+                turn_entry.get("turn_id")
+                if turn_entry is not None
+                else (turn_id if turn_id is not None else (getattr(self, "_live_voice_turn", 0) or None))
+            )
+            if _voice_turn_is_muted_locked(self, effective_tid):
+                return
+            if turn_entry is not None and (
+                turn_entry.get("completed")
+                or turn_entry.get("speech_muted")
+                or turn_entry.get("stream_cancelled")
+            ):
+                return
+            if turn_id is not None and not self._live_turn_is_current(turn_id):
+                return
+        if not should_speak_live_action(self.config.data, "speak_progress"):
             return
         self.voice_engine.narrate_action(tool_name, tool_args)
 
@@ -546,30 +795,129 @@ class TchikoApplication:
         if hasattr(self, "ghost_win"):
             self.ghost_win.set_desktop_control_active(active, label)
 
-    def _on_desktop_step_narrate(self, narration: str) -> None:
+    def _on_desktop_step_narrate(self, narration: str, *, turn_id: Optional[int] = None) -> None:
         """Show and speak each live visual desktop control step."""
+        if getattr(self, "_quitting", False):
+            return
         if hasattr(self, "assistant_win"):
             self.assistant_win.record_live_log("DESKTOP", narration)
-        self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
+        if hasattr(self, "ghost_win"):
+            self.ghost_win.show_speech_bubble(f"🖱️ {narration}", is_markup=False, auto_hide_sec=10)
         if hasattr(self, "remote_service"):
             self.remote_service.notify_live_narration(narration)
-        if self.voice_engine.is_active and bool(self.config.data.get("voice", {}).get("speak_progress", True)):
+        with self._get_brief_state_lock():
+            if getattr(self, "_quitting", False):
+                return
+            if getattr(getattr(self, "live_mode", None), "is_active", True) is False:
+                return
+            if not getattr(getattr(self, "voice_engine", None), "is_active", False):
+                return
+            effective_tid: Optional[int] = (
+                turn_id if turn_id is not None else (getattr(self, "_live_voice_turn", 0) or None)
+            )
+            if _voice_turn_is_muted_locked(self, effective_tid):
+                return
+            if turn_id is not None and not self._live_turn_is_current(turn_id):
+                return
+        if should_speak_live_action(self.config.data, "speak_progress"):
             self.voice_engine.speak(narration, blocking=False)
 
     def _on_voice_config_sync(self, new_data: dict) -> None:
+        if getattr(self, "_quitting", False):
+            return
         from tchiko.live_config import want_live_runtime
 
         want = want_live_runtime(new_data)
         if want and not self.live_mode.is_active:
-            self.live_mode.start()
+            self.live_mode.start(background=True)
         elif not want and self.live_mode.is_active:
-            self.live_mode.stop()
+            self.live_mode.stop(background=True)
+
+    def _ensure_direct_dispatch_pool(self, *, prewarm: int = 4, max_idle: int = 12) -> _StandbyDispatchPool:
+        pool = getattr(self, "_direct_dispatch_pool", None)
+        if pool is None or getattr(pool, "_closed", False):
+            pool = _StandbyDispatchPool(prewarm=prewarm, max_idle=max_idle)
+            self._direct_dispatch_pool = pool
+        return pool
+
+    def _cancel_active_voice_stream(self, *, mute_pending: bool = False) -> None:
+        with self._get_brief_state_lock():
+            self._voice_stream_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0)) + 1
+            if mute_pending:
+                cur_live = int(getattr(self, "_live_voice_turn", 0) or 0)
+                self._voice_speech_mute_turn = max(
+                    int(getattr(self, "_voice_speech_mute_turn", 0) or 0),
+                    cur_live,
+                )
+                if cur_live == 0:
+                    self._voice_zero_turn_muted = True
+            stream = getattr(self, "_active_voice_stream", None)
+            self._active_voice_stream = None
+            self._active_voice_stream_turn_id = None
+            for item in self._get_voice_turns_locked():
+                if stream is not None and item.get("stream") is stream:
+                    item["stream"] = None
+                    item["stream_cancelled"] = True
+                item_ack = item.get("ack_cancel")
+                if item_ack is not None:
+                    item_ack.set()
+                if mute_pending:
+                    item["speech_muted"] = True
+            ack_ev = getattr(self, "_ack_cancel_event", None)
+            if ack_ev is not None:
+                ack_ev.set()
+                self._ack_cancel_event = None
+        if stream is not None:
+            try:
+                stream.cancel()
+            except Exception:
+                pass
 
     def _on_live_mode_state(self, state: str, detail: str) -> None:
-        if hasattr(self, "ghost_win"):
+        if state not in ("off", "", "stopped"):
+            self._ensure_direct_dispatch_pool(prewarm=4)
+        else:
+            self._cancel_active_voice_stream(mute_pending=True)
+            extra_stream = None
+            with self._get_brief_state_lock():
+                self._live_voice_turn = int(getattr(self, "_live_voice_turn", 0) or 0) + 1
+                self._voice_stream_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0)) + 1
+                turns = self._get_voice_turns_locked()
+                for item in turns:
+                    item["stream_cancelled"] = True
+                    item["speech_muted"] = True
+                    item["completed"] = True
+                    item["stream"] = None
+                    item_ack = item.get("ack_cancel")
+                    if item_ack is not None:
+                        item_ack.set()
+                turns.clear()
+                self._get_suppressed_resp_refs_locked().clear()
+                self._get_retired_resp_refs_locked().clear()
+                self._sync_brief_state_attrs_locked(turns)
+                extra_stream = getattr(self, "_active_voice_stream", None)
+                self._active_voice_stream = None
+                self._active_voice_stream_turn_id = None
+                self._tchiko_response_spoken = False
+                ack_ev = getattr(self, "_ack_cancel_event", None)
+                if ack_ev is not None:
+                    ack_ev.set()
+                    self._ack_cancel_event = None
+            if extra_stream is not None:
+                try:
+                    extra_stream.cancel()
+                except Exception:
+                    pass
+            ve = getattr(self, "voice_engine", None)
+            if ve is not None and callable(getattr(ve, "set_agent_busy", None)):
+                try:
+                    ve.set_agent_busy(False)
+                except Exception:
+                    pass
+        if getattr(self, "ghost_win", None) is not None:
             self.ghost_win.set_voice_state(state, detail)
-        if hasattr(self, "assistant_win"):
-            self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", ""))
+        if getattr(self, "assistant_win", None) is not None:
+            self.GLib.idle_add(self.assistant_win.set_voice_active, state not in ("off", "", "stopped"))
 
     def _voice_transcript_is_stale(self, utterance_gen: Optional[int]) -> bool:
         """True when a newer transcript has already been accepted.
@@ -588,8 +936,6 @@ class TchikoApplication:
 
     def _voice_transcript_guard(self) -> Any:
         """Serialize transcript acceptance so an older callback cannot overwrite a newer turn."""
-        import threading
-
         lock = getattr(self, "_voice_transcript_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -630,7 +976,6 @@ class TchikoApplication:
 
     def _route_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Accept one transcript and start its live routing. Caller holds the transcript lock."""
-        import threading
         from tchiko.voice_engine import detect_instant_voice_control
 
         if self._voice_transcript_is_stale(utterance_gen):
@@ -638,15 +983,13 @@ class TchikoApplication:
         if utterance_gen is not None and int(utterance_gen) > 0:
             self._last_voice_utterance_gen = int(utterance_gen)
 
-        if hasattr(self, "assistant_win"):
+        if getattr(self, "assistant_win", None) is not None:
             self.assistant_win.record_live_log("STT", transcript)
 
         # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
         ctrl = detect_instant_voice_control(transcript)
         if ctrl == "mute_speech":
-            if self._active_voice_stream is not None:
-                self._active_voice_stream.cancel()
-                self._active_voice_stream = None
+            self._cancel_active_voice_stream(mute_pending=True)
             self.voice_engine.stop_speaking()
             return
         if ctrl == "stop_desktop":
@@ -659,6 +1002,7 @@ class TchikoApplication:
             self.voice_engine.speak(last or "I haven't said anything yet.", blocking=False, interrupt=True)
             return
 
+        confirmed_destructive = False
         upgrade = getattr(self.live_mode, "upgrade", None)
         if upgrade is not None:
             corrected = upgrade.observe_correction(transcript)
@@ -674,9 +1018,15 @@ class TchikoApplication:
             if resolved == "confirm":
                 pending = upgrade.confirm.take_confirmed()
                 if pending:
-                    self.engine.desktop_agent.confirm_destructive()
                     transcript = pending
-            gate = upgrade.check_guard(transcript)
+                    confirmed_destructive = True
+            if confirmed_destructive:
+                try:
+                    gate = upgrade.check_guard(transcript, confirmed=True)
+                except TypeError:
+                    gate = "abort" if getattr(getattr(upgrade, "kill", None), "tripped", False) else "allow"
+            else:
+                gate = upgrade.check_guard(transcript)
             if gate == "confirm":
                 prompt = upgrade.confirm.request(transcript)
                 self.voice_engine.speak(prompt, blocking=False, interrupt=True)
@@ -693,9 +1043,7 @@ class TchikoApplication:
                 _log.debug("speech-to-action classify mark failed", exc_info=True)
 
         # Stop any previous speech/stream
-        if self._active_voice_stream is not None:
-            self._active_voice_stream.cancel()
-            self._active_voice_stream = None
+        self._cancel_active_voice_stream()
         self.voice_engine.stop_speaking()
 
         from tchiko.voice_engine import matched_live_desktop_command
@@ -712,6 +1060,7 @@ class TchikoApplication:
                         threading.Thread(
                             target=self._settle_covered_early_start,
                             args=(transcript, upgrade_rt, cancel_seq, True, turn_id, turn_gen),
+                            kwargs={"confirmed_destructive": confirmed_destructive},
                             daemon=True,
                             name="tchiko-live-early",
                         ).start()
@@ -722,46 +1071,143 @@ class TchikoApplication:
             threading.Thread(
                 target=self._run_matched_live_desktop,
                 args=(transcript, cancel_seq, turn_id, turn_gen),
+                kwargs={"confirmed_destructive": confirmed_destructive},
                 daemon=True,
                 name="tchiko-live-matched",
             ).start()
             return
 
-        def _route_and_execute() -> None:
+        # Default Live Mode fast path: dispatch unmatched spoken commands straight to Antigravity
+        # with zero classifier or NOCA overhead unless user asked for a brief/chat or opted into NOCA.
+        if should_use_direct_live_fast_path(self.config.data, transcript):
+            pre_ev = threading.Event()
+            done_ev = threading.Event()
+            self._ensure_direct_dispatch_pool(prewarm=4).submit_handover(
+                self._dispatch_live_prompt_to_agent,
+                transcript,
+                turn_id,
+                turn_gen,
+                pre_event=pre_ev,
+                handover_event=done_ev,
+                pre_timeout_sec=0.02,
+                handover_sec=0.001,
+                live_direct=True,
+                speak_done_override=False,
+                _pre_dispatch_event=pre_ev,
+                _handover_event=done_ev,
+            )
+            return
+
+        def _route_and_execute(preclassified_intent: Optional[str] = None) -> None:
             if not self._live_turn_is_current(turn_id):
                 return
             voice_cfg = self.config.data.get("voice", {})
-            speak_ack = bool(voice_cfg.get("speak_acknowledgements", True))
-            speak_done = bool(voice_cfg.get("speak_completions", True))
+            speak_talk = should_speak_casual_talk(self.config.data)
             history = self.engine.memory.get("history", [])
+            brief_requested = wants_live_brief_or_followup(transcript)
 
-            # 2. Understand meaning: is this casual talk (answer locally in ~90ms) or a real task for Gemini?
-            intent = self.voice_engine.classify_voice_turn(transcript, history=history)
+            if preclassified_intent is not None:
+                intent = preclassified_intent
+            elif brief_requested:
+                intent = "task"
+            elif is_live_casual_talk(transcript):
+                intent = "talk"
+            else:
+                intent = self.voice_engine.classify_voice_turn(transcript, history=history)
             if not self._live_turn_is_current(turn_id):
                 return
             if intent == "talk":
+                with self._get_brief_state_lock():
+                    if (
+                        not self._live_turn_is_current(turn_id)
+                        or _talk_is_stopped(self)
+                        or _voice_turn_is_muted_locked(self, turn_id)
+                    ):
+                        return
+                    talk_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0))
                 stream = (
                     self.voice_engine.start_stream_session()
-                    if (speak_done and bool(voice_cfg.get("stream_tts", True)))
+                    if (speak_talk and bool(voice_cfg.get("stream_tts", True)))
                     else None
                 )
-                self._active_voice_stream = stream
+                stale_talk_stream = None
+                aborted_talk = False
+                with self._get_brief_state_lock():
+                    cur_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0))
+                    if (
+                        not self._live_turn_is_current(turn_id)
+                        or cur_cancel_epoch != talk_cancel_epoch
+                        or _talk_is_stopped(self)
+                        or _voice_turn_is_muted_locked(self, turn_id)
+                    ):
+                        stale_talk_stream = stream
+                        stream = None
+                        aborted_talk = True
+                    else:
+                        self._active_voice_stream = stream
+                        self._active_voice_stream_turn_id = turn_id if stream is not None else None
+                if aborted_talk:
+                    if stale_talk_stream is not None:
+                        try:
+                            stale_talk_stream.cancel()
+                        except Exception:
+                            pass
+                    return
                 tokens: list[str] = []
 
                 def _on_talk_tok(tok: str) -> None:
                     tokens.append(tok)
                     if stream is not None:
-                        stream.feed(tok)
+                        with self._get_brief_state_lock():
+                            active_ok = (
+                                getattr(self, "_active_voice_stream", None) is stream
+                                and int(getattr(self, "_voice_stream_cancel_epoch", 0)) == talk_cancel_epoch
+                                and not getattr(self, "_quitting", False)
+                                and self._live_turn_is_current(turn_id)
+                                and not _talk_is_stopped(self)
+                                and not _voice_turn_is_muted_locked(self, turn_id)
+                            )
+                        if active_ok:
+                            stream.feed(tok)
 
                 reply = self.voice_engine.stream_casual_reply(transcript, on_token=_on_talk_tok, history=history, timeout=3.0)
+                with self._get_brief_state_lock():
+                    was_cancelled = (
+                        getattr(self, "_quitting", False)
+                        or not self._live_turn_is_current(turn_id)
+                        or int(getattr(self, "_voice_stream_cancel_epoch", 0)) != talk_cancel_epoch
+                        or _talk_is_stopped(self)
+                        or _voice_turn_is_muted_locked(self, turn_id)
+                    )
+                    if was_cancelled and getattr(self, "_active_voice_stream", None) is stream:
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+                if was_cancelled:
+                    if stream is not None:
+                        try:
+                            stream.cancel()
+                        except Exception:
+                            pass
+                    return
                 if not reply:
                     reply = "I'm right here! Let me know if you want me to do something on your system."
                     if stream is not None:
                         stream.feed(reply)
                 spoke_live = stream.finish() if stream is not None else False
-                if self._active_voice_stream is stream:
-                    self._active_voice_stream = None
-                if speak_done and not spoke_live:
+                with self._get_brief_state_lock():
+                    if getattr(self, "_active_voice_stream", None) is stream:
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+                    post_finish_cancelled = (
+                        getattr(self, "_quitting", False)
+                        or not self._live_turn_is_current(turn_id)
+                        or int(getattr(self, "_voice_stream_cancel_epoch", 0)) != talk_cancel_epoch
+                        or _talk_is_stopped(self)
+                        or _voice_turn_is_muted_locked(self, turn_id)
+                    )
+                if post_finish_cancelled:
+                    return
+                if speak_talk and not spoke_live:
                     self.voice_engine.speak(reply, blocking=False)
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*\n\n{reply}", is_markup=False, auto_hide_sec=8
@@ -770,72 +1216,41 @@ class TchikoApplication:
                 self.engine.record_turn("assistant", reply)
                 return
 
-            # 3. Actionable task -> hand off ONCE as a clean combined prompt to Gemini / Antigravity SDK
-            upgrade_rt = getattr(self.live_mode, "upgrade", None)
-            if upgrade_rt is not None:
-                try:
-                    self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
-                    upgrade_rt.speech_timer.mark_planner()
-                    if upgrade_rt.early.covers(transcript):
-                        # Wait off the STT worker; retry the full goal if the early run failed.
-                        if self._settle_covered_early_start(
-                            transcript, upgrade_rt, None, False, turn_id, turn_gen
-                        ):
-                            return
-                        if not self._live_turn_is_current(turn_id):
-                            self._release_unowned_early_start(upgrade_rt, turn_id)
-                            return
-                    self._release_unowned_early_start(upgrade_rt, turn_id)
-                except Exception:
-                    _log.debug("speech-to-action planner mark failed", exc_info=True)
-                    self._release_unowned_early_start(upgrade_rt, turn_id)
-            if not self._live_turn_is_current(turn_id):
-                return
-            self.voice_engine.set_agent_busy(True)
-            self._tchiko_response_spoken = False
-            ack_cancel = threading.Event()
-            self._ack_cancel_event = ack_cancel
-
-            prefer_tag = bool(voice_cfg.get("prefer_tchiko_response_tag", True))
-            if speak_done and bool(voice_cfg.get("stream_tts", True)) and not prefer_tag:
-                self._active_voice_stream = self.voice_engine.start_stream_session(
-                    on_first_spoken=ack_cancel.set,
-                )
-            else:
-                self._active_voice_stream = None
-
-            self.GLib.idle_add(self.assistant_win.submit_inline_prompt, transcript, True)
-
-            if speak_ack and self.voice_engine.should_speak_ack(transcript):
-                ack = self.voice_engine.generate_start_ack(transcript)
-                self.ghost_win.show_speech_bubble(
-                    f"🎙 *\"{transcript}\"*\n\n{ack}", is_markup=False, auto_hide_sec=0
-                )
-                # Wait briefly so ultra-fast (<180ms) commands or immediate streamed tokens skip redundant acks
-                if not ack_cancel.wait(timeout=0.18):
-                    self.voice_engine.speak_ack(ack)
-            else:
-                self.ghost_win.show_speech_bubble(
-                    f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
-                )
+            # Actionable task or explicit brief/follow-up -> hand off immediately to Antigravity
+            self._dispatch_live_prompt_to_agent(
+                transcript,
+                turn_id,
+                turn_gen,
+                live_direct=False,
+                speak_done_override=brief_requested,
+            )
 
         def _maybe_noca_then_route() -> None:
+            preclassified: Optional[str] = None
             try:
                 from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
 
-                if noca_experiment_enabled() and self._live_turn_is_current(turn_id):
-                    history = self.engine.memory.get("history", [])
-                    try:
-                        intent = self.voice_engine.classify_voice_turn(transcript, history=history)
-                    except Exception:
-                        intent = "talk"
-                    if intent != "talk" and self._live_turn_is_current(turn_id):
+                live_cfg = (self.config.data.get("live_mode") or {}) if isinstance(self.config.data, dict) else {}
+                noca_opt_in = (
+                    str(live_cfg.get("command_path") or "").strip().lower() == "noca"
+                    or noca_experiment_enabled()
+                )
+                if noca_opt_in and not getattr(self, "_quitting", False) and self._live_turn_is_current(turn_id):
+                    if wants_live_brief_or_followup(transcript):
+                        preclassified = "task"
+                    else:
+                        history = self.engine.memory.get("history", [])
+                        try:
+                            preclassified = self.voice_engine.classify_voice_turn(transcript, history=history)
+                        except Exception:
+                            preclassified = "talk"
+                    if preclassified != "talk" and not getattr(self, "_quitting", False) and self._live_turn_is_current(turn_id):
                         outcome = try_noca_live_command(
                             transcript,
-                            should_continue=lambda: self._live_turn_is_current(turn_id),
+                            should_continue=lambda: not getattr(self, "_quitting", False) and self._live_turn_is_current(turn_id),
                         )
                         if outcome.handled:
-                            if not self._live_turn_is_current(turn_id):
+                            if getattr(self, "_quitting", False) or not self._live_turn_is_current(turn_id):
                                 return
                             spoken = (outcome.output or "Done.").splitlines()[0][:180]
                             self.ghost_win.show_speech_bubble(
@@ -843,8 +1258,15 @@ class TchikoApplication:
                                 is_markup=False,
                                 auto_hide_sec=8,
                             )
-                            if self.voice_engine.is_active and bool(
-                                self.config.data.get("voice", {}).get("speak_completions", True)
+                            if (
+                                not getattr(self, "_quitting", False)
+                                and self.voice_engine.is_active
+                                and self._live_turn_is_current(turn_id)
+                                and not _voice_turn_is_muted(self, turn_id)
+                                and (
+                                    wants_live_brief_or_followup(transcript)
+                                    or should_speak_live_action(self.config.data, "speak_completions")
+                                )
                             ):
                                 self.voice_engine.speak(spoken, blocking=False)
                             self.engine.record_turn("user", transcript)
@@ -854,17 +1276,397 @@ class TchikoApplication:
                             return
             except Exception:
                 _log.debug("optional NOCA Live Mode path failed; using the current command path", exc_info=True)
-            _route_and_execute()
+            _route_and_execute(preclassified_intent=preclassified)
 
         threading.Thread(target=_maybe_noca_then_route, daemon=True, name="tchiko-voice-router").start()
 
+    def _dispatch_live_prompt_to_agent(
+        self,
+        transcript: str,
+        turn_id: int,
+        turn_gen: int,
+        *,
+        live_direct: bool,
+        speak_done_override: bool = False,
+        _pre_dispatch_event: Optional[threading.Event] = None,
+        _handover_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Dispatch a Live Mode command off-GTK to the agent, settling early-start only if active."""
+        try:
+            if not (transcript or "").strip():
+                return
+            if (
+                getattr(self, "_quitting", False)
+                or not self._live_turn_is_current(turn_id)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+            ):
+                return
+            upgrade_rt = getattr(getattr(self, "live_mode", None), "upgrade", None)
+            has_early = False
+            if upgrade_rt is not None:
+                early = getattr(upgrade_rt, "early", None)
+                has_early = bool(
+                    early is not None
+                    and (
+                        not hasattr(early, "_fired_plan")
+                        or getattr(early, "_fired_plan", None) is not None
+                        or getattr(early, "_in_flight_key", "")
+                    )
+                )
+                if has_early:
+                    try:
+                        self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
+                        upgrade_rt.speech_timer.mark_planner()
+                        if early.covers(transcript):
+                            if _pre_dispatch_event is not None:
+                                _pre_dispatch_event.set()
+                            if _handover_event is not None:
+                                _handover_event.set()
+                            if self._settle_covered_early_start(
+                                transcript, upgrade_rt, None, False, turn_id, turn_gen
+                            ):
+                                return
+                            if (
+                                getattr(self, "_quitting", False)
+                                or not self._live_turn_is_current(turn_id)
+                                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                            ):
+                                self._release_unowned_early_start(upgrade_rt, turn_id)
+                                return
+                        self._release_unowned_early_start(upgrade_rt, turn_id)
+                    except Exception:
+                        _log.debug("speech-to-action planner mark failed", exc_info=True)
+                        self._release_unowned_early_start(upgrade_rt, turn_id)
+                    if (
+                        getattr(self, "_quitting", False)
+                        or not self._live_turn_is_current(turn_id)
+                        or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                    ):
+                        return
+
+            assistant_win = getattr(self, "assistant_win", None)
+            if assistant_win is not None and getattr(assistant_win, "_destroyed", False):
+                return
+
+            turn_entry = self._register_voice_turn_brief_state(
+                turn_id=turn_id,
+                prompt=transcript,
+                brief_requested=bool(speak_done_override),
+                require_active=True,
+            )
+            if turn_entry is None:
+                return
+
+            dispatched = False
+            ack_cancel: Optional[threading.Event] = None
+            turn_stream: Any = None
+            speak_ack = False
+
+            def _cleanup_aborted_turn() -> None:
+                has_remaining = self._rollback_voice_turn_brief_state(turn_entry)
+                if turn_stream is not None:
+                    try:
+                        turn_stream.cancel()
+                    except Exception:
+                        pass
+                    with self._get_brief_state_lock():
+                        if getattr(self, "_active_voice_stream", None) is turn_stream:
+                            self._active_voice_stream = None
+                            self._active_voice_stream_turn_id = None
+                if ack_cancel is not None:
+                    ack_cancel.set()
+                    with self._get_brief_state_lock():
+                        if getattr(self, "_ack_cancel_event", None) is ack_cancel:
+                            self._ack_cancel_event = None
+                if not has_remaining:
+                    with self._get_brief_state_lock():
+                        stream = getattr(self, "_active_voice_stream", None)
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+                        self._ack_cancel_event = None
+                    if stream is not None:
+                        try:
+                            stream.cancel()
+                        except Exception:
+                            pass
+                    try:
+                        self.voice_engine.set_agent_busy(False)
+                    except Exception:
+                        pass
+
+            try:
+                with self._get_brief_state_lock():
+                    aborted = bool(
+                        turn_entry.get("completed")
+                        or getattr(self, "_quitting", False)
+                        or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                    )
+                if aborted:
+                    return
+                self.voice_engine.set_agent_busy(True)
+
+                silent_mode = silent_actions_enabled(self.config.data)
+                speak_ack = False if silent_mode else should_speak_live_action(self.config.data, "speak_acknowledgements")
+                speak_done = bool(speak_done_override) or (
+                    False if silent_mode else should_speak_live_action(self.config.data, "speak_completions")
+                )
+                if speak_ack or speak_done:
+                    ack_cancel = threading.Event()
+                    voice_cfg = self.config.data.get("voice", {})
+                    prefer_tag = bool(voice_cfg.get("prefer_tchiko_response_tag", True))
+                    stream_cancel_epoch = 0
+                    can_start_stream = False
+                    with self._get_brief_state_lock():
+                        if not (
+                            turn_entry.get("completed")
+                            or turn_entry.get("speech_muted")
+                            or turn_entry.get("stream_cancelled")
+                            or getattr(self, "_quitting", False)
+                            or not self._live_turn_is_current(turn_id)
+                            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                        ):
+                            self._ack_cancel_event = ack_cancel
+                            stream_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0))
+                            can_start_stream = bool(speak_done and bool(voice_cfg.get("stream_tts", True)) and not prefer_tag)
+                        else:
+                            ack_cancel.set()
+                    if can_start_stream:
+                        turn_stream = self.voice_engine.start_stream_session(
+                            on_first_spoken=ack_cancel.set,
+                        )
+                        if turn_stream is not None:
+                            prev_stream = None
+                            stale_stream = None
+                            with self._get_brief_state_lock():
+                                active_tid = getattr(self, "_active_voice_stream_turn_id", None)
+                                cur_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0))
+                                if (
+                                    turn_entry.get("completed")
+                                    or turn_entry.get("speech_muted")
+                                    or turn_entry.get("stream_cancelled")
+                                    or getattr(self, "_quitting", False)
+                                    or not self._live_turn_is_current(turn_id)
+                                    or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                                    or cur_cancel_epoch != stream_cancel_epoch
+                                    or (active_tid is not None and int(active_tid) > int(turn_id))
+                                ):
+                                    stale_stream = turn_stream
+                                    turn_stream = None
+                                    turn_entry["stream_cancelled"] = True
+                                else:
+                                    prev_stream = getattr(self, "_active_voice_stream", None)
+                                    if prev_stream is not None and prev_stream is not turn_stream:
+                                        for item in self._get_voice_turns_locked():
+                                            if item.get("stream") is prev_stream:
+                                                item["stream"] = None
+                                                item["stream_cancelled"] = True
+                                    self._active_voice_stream = turn_stream
+                                    self._active_voice_stream_turn_id = int(turn_id)
+                            if stale_stream is not None:
+                                try:
+                                    stale_stream.cancel()
+                                except Exception:
+                                    pass
+                            elif prev_stream is not None and prev_stream is not turn_stream:
+                                try:
+                                    prev_stream.cancel()
+                                except Exception:
+                                    pass
+                    with self._get_brief_state_lock():
+                        turn_entry["ack_cancel"] = ack_cancel
+                        if turn_entry.get("speech_muted") or turn_entry.get("stream_cancelled"):
+                            ack_cancel.set()
+                        turn_entry["stream"] = turn_stream
+
+                def _turn_on_token(win_tid: int, tok: str, fv: bool) -> None:
+                    self._on_agent_response_token(win_tid, tok, fv, turn_entry=turn_entry)
+
+                def _turn_on_done(p: str, full: str, fv: bool) -> None:
+                    tok_ctx = _BOUND_VOICE_TURN.set(turn_entry)
+                    try:
+                        self._on_agent_response_done(p, full, fv)
+                    finally:
+                        _BOUND_VOICE_TURN.reset(tok_ctx)
+
+                def _turn_on_tchiko_resp(resp: object) -> None:
+                    self._on_tchiko_response_ready(resp, turn_entry=turn_entry)
+
+                def _turn_on_tool_progress(name: str, args: str) -> None:
+                    self._on_agent_tool_progress(name, args, turn_entry=turn_entry, turn_id=turn_id)
+
+                def _should_abort_submit() -> bool:
+                    with self._get_brief_state_lock():
+                        return bool(
+                            turn_entry.get("completed")
+                            or getattr(self, "_quitting", False)
+                            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                        )
+
+                if _should_abort_submit():
+                    return
+
+                if _pre_dispatch_event is not None:
+                    _pre_dispatch_event.set()
+
+                off_gtk_submit = getattr(assistant_win, "submit_live_prompt_off_gtk", None)
+                if callable(off_gtk_submit):
+                    if getattr(assistant_win, "_destroyed", False) or _should_abort_submit():
+                        return
+                    accepts_callbacks = _callable_accepts_kwargs(
+                        off_gtk_submit, "on_response_token", "on_response_done", "on_tchiko_response"
+                    )
+                    accepts_abort = _callable_accepts_kwargs(off_gtk_submit, "should_abort")
+                    accepts_tool_progress = _callable_accepts_kwargs(off_gtk_submit, "on_tool_progress")
+                    if getattr(assistant_win, "_destroyed", False) or _should_abort_submit():
+                        return
+                    if accepts_callbacks:
+                        submit_kwargs: dict[str, Any] = {
+                            "from_voice": True,
+                            "live_direct": live_direct,
+                            "on_response_token": _turn_on_token,
+                            "on_response_done": _turn_on_done,
+                            "on_tchiko_response": _turn_on_tchiko_resp,
+                        }
+                        if accepts_abort:
+                            submit_kwargs["should_abort"] = _should_abort_submit
+                        if accepts_tool_progress:
+                            submit_kwargs["on_tool_progress"] = _turn_on_tool_progress
+                        res = off_gtk_submit(transcript, **submit_kwargs)
+                        if isinstance(res, int) and not isinstance(res, bool):
+                            with self._get_brief_state_lock():
+                                turn_entry["win_tid"] = res
+                    else:
+                        extra_submit_kwargs: dict[str, Any] = {}
+                        if accepts_abort:
+                            extra_submit_kwargs["should_abort"] = _should_abort_submit
+                        if accepts_tool_progress:
+                            extra_submit_kwargs["on_tool_progress"] = _turn_on_tool_progress
+                        res = off_gtk_submit(
+                            transcript,
+                            from_voice=True,
+                            live_direct=live_direct,
+                            **extra_submit_kwargs,
+                        )
+                    if (
+                        res is False
+                        or getattr(assistant_win, "_destroyed", False)
+                        or (res is None and _should_abort_submit())
+                    ):
+                        return
+                    dispatched = True
+                elif assistant_win is not None:
+                    if getattr(assistant_win, "_destroyed", False) or _should_abort_submit():
+                        return
+                    inline_aborted = False
+
+                    def _run_inline_idle() -> bool:
+                        nonlocal inline_aborted
+                        if getattr(assistant_win, "_destroyed", False) or _should_abort_submit():
+                            inline_aborted = True
+                            _cleanup_aborted_turn()
+                            return False
+                        assistant_win.submit_inline_prompt(transcript, True)
+                        return False
+
+                    self.GLib.idle_add(_run_inline_idle)
+                    if getattr(assistant_win, "_destroyed", False) or inline_aborted:
+                        return
+                    dispatched = True
+                else:
+                    extra_kwargs: dict[str, Any] = {}
+                    if _callable_accepts_kwargs(self.engine.process_prompt_async, "on_tchiko_response"):
+                        extra_kwargs["on_tchiko_response"] = _turn_on_tchiko_resp
+                    if _should_abort_submit():
+                        return
+                    self.engine.process_prompt_async(
+                        prompt=transcript,
+                        on_thought=lambda _t: None,
+                        on_tool_call=lambda n, a: self._on_agent_tool_progress(
+                            n, a, turn_entry=turn_entry, turn_id=turn_id
+                        ),
+                        on_token=lambda tok: _turn_on_token(0, tok, True),
+                        on_complete=lambda full: _turn_on_done(transcript, full, True),
+                        on_state_change=lambda _s: None,
+                        live_direct=live_direct,
+                        **extra_kwargs,
+                    )
+                    dispatched = True
+            except Exception:
+                _log.debug("live prompt dispatch failed", exc_info=True)
+                return
+            finally:
+                if _handover_event is not None:
+                    _handover_event.set()
+                if not dispatched:
+                    _cleanup_aborted_turn()
+
+            if upgrade_rt is not None and not has_early:
+                try:
+                    upgrade_rt.speech_timer.mark_planner()
+                except Exception:
+                    _log.debug("speech-to-action planner mark failed", exc_info=True)
+
+            with self._get_brief_state_lock():
+                suppress_ack = bool(
+                    getattr(self, "_quitting", False)
+                    or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                    or not getattr(getattr(self, "voice_engine", None), "is_active", True)
+                    or not self._live_turn_is_current(turn_id)
+                    or _voice_turn_is_muted_locked(self, turn_id)
+                    or turn_entry.get("completed")
+                    or turn_entry.get("speech_muted")
+                    or turn_entry.get("stream_cancelled")
+                )
+            if speak_ack and not suppress_ack and self.voice_engine.should_speak_ack(transcript):
+                ack = self.voice_engine.generate_start_ack(transcript)
+                self.ghost_win.show_speech_bubble(
+                    f"🎙 *\"{transcript}\"*\n\n{ack}", is_markup=False, auto_hide_sec=0
+                )
+                if ack_cancel is None or not ack_cancel.wait(timeout=0.18):
+                    with self._get_brief_state_lock():
+                        suppress_ack = bool(
+                            getattr(self, "_quitting", False)
+                            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                            or not getattr(getattr(self, "voice_engine", None), "is_active", True)
+                            or not self._live_turn_is_current(turn_id)
+                            or _voice_turn_is_muted_locked(self, turn_id)
+                            or turn_entry.get("completed")
+                            or turn_entry.get("speech_muted")
+                            or turn_entry.get("stream_cancelled")
+                        )
+                    if not suppress_ack:
+                        self.voice_engine.speak_ack(ack)
+            else:
+                with self._get_brief_state_lock():
+                    show_bubble = not (
+                        getattr(self, "_quitting", False)
+                        or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                        or not self._live_turn_is_current(turn_id)
+                    )
+                if show_bubble:
+                    self.ghost_win.show_speech_bubble(
+                        f"🎙 *\"{transcript}\"*", is_markup=False, auto_hide_sec=0
+                    )
+        finally:
+            if _pre_dispatch_event is not None:
+                _pre_dispatch_event.set()
+            if _handover_event is not None:
+                _handover_event.set()
+
     def _bump_live_voice_turn(self) -> int:
         """Advance the live voice turn so a waiting early-start cannot retry a superseded command."""
-        self._live_voice_turn = int(getattr(self, "_live_voice_turn", 0)) + 1
-        return self._live_voice_turn
+        with self._get_brief_state_lock():
+            self._live_voice_turn = int(getattr(self, "_live_voice_turn", 0)) + 1
+            self._voice_zero_turn_muted = False
+            return self._live_voice_turn
 
     def _live_turn_is_current(self, turn_id: Optional[int]) -> bool:
         return turn_id is None or int(getattr(self, "_live_voice_turn", 0)) == int(turn_id)
+
+    def _is_voice_turn_muted(self, turn_id: Optional[int]) -> bool:
+        with self._get_brief_state_lock():
+            mute_turn = int(getattr(self, "_voice_speech_mute_turn", 0) or 0)
+            return turn_id is not None and mute_turn > 0 and int(turn_id) <= mute_turn
 
     def _cancel_seq_is_current(self, cancel_seq: Optional[int]) -> bool:
         if cancel_seq is None:
@@ -926,6 +1728,8 @@ class TchikoApplication:
         retry_matched: bool,
         turn_id: Optional[int] = None,
         turn_gen: Optional[int] = None,
+        *,
+        confirmed_destructive: bool = False,
     ) -> bool:
         """Wait for early start. Present success, or retry only if this turn is still current."""
         try:
@@ -937,7 +1741,13 @@ class TchikoApplication:
             return False
         if not upgrade.early.covers(transcript):
             if retry_matched:
-                self._run_matched_live_desktop(transcript, cancel_seq, turn_id, turn_gen)
+                self._run_matched_live_desktop(
+                    transcript,
+                    cancel_seq,
+                    turn_id,
+                    turn_gen,
+                    confirmed_destructive=confirmed_destructive,
+                )
             return False
         self._finish_covered_early_start(transcript, upgrade, turn_id)
         return True
@@ -946,24 +1756,38 @@ class TchikoApplication:
         self, transcript: str, upgrade: object, turn_id: Optional[int] = None
     ) -> None:
         """Present an early desktop run, then clear the fired plan."""
-        if not self._live_turn_is_current(turn_id):
+        if (
+            getattr(self, "_quitting", False)
+            or not self._live_turn_is_current(turn_id)
+            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+        ):
             self._release_unowned_early_start(upgrade, turn_id)
             return
         try:
             result = getattr(upgrade.early, "last_result", None)
             narration = str(getattr(upgrade.early, "last_narration", "") or "").strip()
             output = str(getattr(result, "output", "") or "").strip() or narration or "Done."
+            can_speak_turn = (
+                not getattr(self, "_quitting", False)
+                and not _voice_turn_is_muted(self, turn_id)
+                and self._live_turn_is_current(turn_id)
+                and getattr(getattr(self, "live_mode", None), "is_active", True) is not False
+            )
             if getattr(result, "exit_code", 0) == 409:
-                self.voice_engine.speak(output, blocking=False, interrupt=True)
+                if can_speak_turn:
+                    self.voice_engine.speak(output, blocking=False, interrupt=True)
             elif getattr(result, "exit_code", 0) == 130:
-                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+                if can_speak_turn and should_speak_live_action(self.config.data, "speak_completions"):
+                    self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
             else:
                 if hasattr(self, "ghost_win"):
                     self.ghost_win.show_speech_bubble(
                         f"🎙 *\"{transcript}\"*\n\n{output}", is_markup=False, auto_hide_sec=8
                     )
-                if self.voice_engine.is_active and bool(
-                    self.config.data.get("voice", {}).get("speak_completions", True)
+                if (
+                    can_speak_turn
+                    and self.voice_engine.is_active
+                    and should_speak_live_action(self.config.data, "speak_completions")
                 ):
                     spoken = output.splitlines()[0][:180]
                     self.voice_engine.speak(spoken, blocking=False)
@@ -982,21 +1806,37 @@ class TchikoApplication:
         cancel_seq: Optional[int] = None,
         turn_id: Optional[int] = None,
         turn_gen: Optional[int] = None,
+        *,
+        confirmed_destructive: bool = False,
     ) -> None:
         """Run a matcher-hit live command through ``run_goal`` without an Antigravity plan."""
-        if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(cancel_seq):
-            self._release_unowned_early_start(getattr(self.live_mode, "upgrade", None), turn_id)
+        if (
+            getattr(self, "_quitting", False)
+            or not self._live_turn_is_current(turn_id)
+            or not self._cancel_seq_is_current(cancel_seq)
+            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+        ):
+            self._release_unowned_early_start(getattr(getattr(self, "live_mode", None), "upgrade", None), turn_id)
             return
-        upgrade = getattr(self.live_mode, "upgrade", None)
+        upgrade = getattr(getattr(self, "live_mode", None), "upgrade", None)
         if upgrade is not None:
             try:
                 if upgrade.early.covers(transcript):
                     if self._settle_covered_early_start(
-                        transcript, upgrade, cancel_seq, False, turn_id, turn_gen
+                        transcript,
+                        upgrade,
+                        cancel_seq,
+                        False,
+                        turn_id,
+                        turn_gen,
+                        confirmed_destructive=confirmed_destructive,
                     ):
                         return
-                    if not self._live_turn_is_current(turn_id) or not self._cancel_seq_is_current(
-                        cancel_seq
+                    if (
+                        getattr(self, "_quitting", False)
+                        or not self._live_turn_is_current(turn_id)
+                        or not self._cancel_seq_is_current(cancel_seq)
+                        or getattr(getattr(self, "live_mode", None), "is_active", True) is False
                     ):
                         self._release_unowned_early_start(upgrade, turn_id)
                         return
@@ -1007,29 +1847,50 @@ class TchikoApplication:
                 _log.debug("early-start cancel before matched run_goal failed", exc_info=True)
         self.voice_engine.set_agent_busy(True)
         try:
+            if (
+                getattr(self, "_quitting", False)
+                or not self._live_turn_is_current(turn_id)
+                or not self._cancel_seq_is_current(cancel_seq)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+            ):
+                return
+            if confirmed_destructive and hasattr(self.engine.desktop_agent, "confirm_destructive"):
+                self.engine.desktop_agent.confirm_destructive()
             result = self.engine.desktop_agent.run_goal(
                 transcript,
-                lambda _i, _k, n: n and self._on_desktop_step_narrate(n),
+                lambda _i, _k, n: n and self._on_desktop_step_narrate(n, turn_id=turn_id),
                 self._on_desktop_control_state,
                 cancel_seq=cancel_seq,
             )
             output = str(getattr(result, "output", "") or "").strip() or "Done."
+            can_speak_turn = (
+                not getattr(self, "_quitting", False)
+                and not _voice_turn_is_muted(self, turn_id)
+                and self._live_turn_is_current(turn_id)
+                and getattr(getattr(self, "live_mode", None), "is_active", True) is not False
+            )
             if getattr(result, "exit_code", 0) == 409:
-                self.voice_engine.speak(output, blocking=False, interrupt=True)
+                if can_speak_turn:
+                    self.voice_engine.speak(output, blocking=False, interrupt=True)
             elif getattr(result, "exit_code", 0) == 130:
-                self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
+                if can_speak_turn and should_speak_live_action(self.config.data, "speak_completions"):
+                    self.voice_engine.speak("Stopped.", blocking=False, interrupt=True)
             else:
                 self.ghost_win.show_speech_bubble(
                     f"🎙 *\"{transcript}\"*\n\n{output}", is_markup=False, auto_hide_sec=8
                 )
-                if self.voice_engine.is_active and bool(
-                    self.config.data.get("voice", {}).get("speak_completions", True)
+                if (
+                    can_speak_turn
+                    and self.voice_engine.is_active
+                    and should_speak_live_action(self.config.data, "speak_completions")
                 ):
                     spoken = output.splitlines()[0][:180]
                     self.voice_engine.speak(spoken, blocking=False)
             self.engine.record_turn("user", transcript)
             self.engine.record_turn("assistant", output)
         finally:
+            if confirmed_destructive and hasattr(self.engine.desktop_agent, "_confirmed_destructive"):
+                self.engine.desktop_agent._confirmed_destructive = False
             self.voice_engine.set_agent_busy(False)
             if upgrade is not None:
                 try:
@@ -1039,89 +1900,702 @@ class TchikoApplication:
                 except Exception:
                     _log.debug("matched live desktop timer cleanup failed", exc_info=True)
 
-    def _on_tchiko_response_ready(self, resp: object) -> None:
+    def _get_brief_state_lock(self) -> threading.Lock:
+        lock = getattr(self, "_brief_state_lock", None)
+        if lock is not None:
+            return lock
+        with _BRIEF_STATE_INIT_LOCK:
+            lock = getattr(self, "_brief_state_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._brief_state_lock = lock
+            return lock
+
+    def _get_voice_turns_locked(self) -> list[dict[str, Any]]:
+        turns = getattr(self, "_voice_turns", None)
+        if turns is None:
+            turns = []
+            self._voice_turns = turns
+        return turns
+
+    def _get_suppressed_resp_refs_locked(self) -> deque[object]:
+        refs = getattr(self, "_suppressed_tchiko_resp_refs", None)
+        if refs is None:
+            refs = deque(maxlen=16)
+            self._suppressed_tchiko_resp_refs = refs
+        return refs
+
+    def _get_retired_resp_refs_locked(self) -> deque[object]:
+        refs = getattr(self, "_retired_tchiko_resp_refs", None)
+        if refs is None:
+            refs = deque(maxlen=16)
+            self._retired_tchiko_resp_refs = refs
+        return refs
+
+    def _retire_resp_locked(self, target: object) -> None:
+        if target is None:
+            return
+        suppressed = self._get_suppressed_resp_refs_locked()
+        kept = [r for r in suppressed if r is not target]
+        if len(kept) != len(suppressed):
+            suppressed.clear()
+            suppressed.extend(kept)
+        retired = self._get_retired_resp_refs_locked()
+        if not any(r is target for r in retired):
+            retired.append(target)
+
+    def _sync_brief_state_attrs_locked(self, turns: list[dict[str, Any]]) -> None:
+        brief_prompts = [t["prompt"] for t in turns if t["brief_requested"]]
+        existing = getattr(self, "_pending_brief_prompts", None)
+        if isinstance(existing, list):
+            existing[:] = brief_prompts
+        else:
+            self._pending_brief_prompts = brief_prompts
+        self._live_brief_requested = bool(brief_prompts)
+
+    def _register_voice_turn_brief_state(
+        self,
+        *,
+        turn_id: int,
+        prompt: str,
+        brief_requested: bool,
+        require_active: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        entry: dict[str, Any] = {
+            "turn_id": int(turn_id),
+            "win_tid": None,
+            "prompt": (prompt or "").strip(),
+            "brief_requested": bool(brief_requested),
+            "spoken": False,
+            "completed": False,
+            "stream_cancelled": False,
+            "speech_muted": False,
+            "spoken_text": "",
+            "spoken_resp": None,
+            "stream": None,
+            "ack_cancel": None,
+        }
+        with self._get_brief_state_lock():
+            if require_active and (
+                getattr(self, "_quitting", False)
+                or not self._live_turn_is_current(turn_id)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+            ):
+                return None
+            muted = _voice_turn_is_muted_locked(self, turn_id)
+            entry["speech_muted"] = muted
+            entry["stream_cancelled"] = muted
+            turns = self._get_voice_turns_locked()
+            turns.append(entry)
+            evicted_any = False
+            while len(turns) > _MAX_PENDING_VOICE_TURNS:
+                evicted_any = True
+                evict_idx: Optional[int] = None
+                for idx, item in enumerate(turns[:-1]):
+                    if not item["brief_requested"]:
+                        evict_idx = idx
+                        break
+                if evict_idx is None:
+                    for idx, item in enumerate(turns[:-1]):
+                        if not item["spoken"]:
+                            evict_idx = idx
+                            break
+                if evict_idx is None:
+                    evict_idx = 0
+                evicted = turns.pop(evict_idx)
+                ev_stream = evicted.get("stream")
+                if ev_stream is not None and ev_stream is not getattr(self, "_active_voice_stream", None):
+                    evicted["stream"] = None
+                    evicted["stream_cancelled"] = True
+            if brief_requested or evicted_any:
+                self._sync_brief_state_attrs_locked(turns)
+        return entry
+
+    def _rollback_voice_turn_brief_state(self, entry: dict[str, Any]) -> bool:
+        with self._get_brief_state_lock():
+            entry["completed"] = True
+            entry["stream"] = None
+            entry["stream_cancelled"] = True
+            turns = self._get_voice_turns_locked()
+            for idx, item in enumerate(turns):
+                if item is entry:
+                    del turns[idx]
+                    break
+            self._sync_brief_state_attrs_locked(turns)
+            return bool(turns)
+
+    def _pop_matching_voice_turn_locked(
+        self,
+        turns: list[dict[str, Any]],
+        prompt_key: str,
+        tagged_in_reply: Optional[object],
+        engine_resp: Optional[object],
+        reply_stripped: str,
+    ) -> Optional[dict[str, Any]]:
+        matching = [idx for idx, item in enumerate(turns) if item["prompt"] == prompt_key]
+        if not matching:
+            return None
+        if len(matching) == 1:
+            return turns.pop(matching[0])
+
+        tag_text = str(getattr(tagged_in_reply, "text", "") or "").strip() if tagged_in_reply is not None else ""
+        if tag_text:
+            for idx in matching:
+                if turns[idx].get("spoken_text") == tag_text:
+                    return turns.pop(idx)
+            for idx in matching:
+                if not turns[idx]["spoken"]:
+                    return turns.pop(idx)
+
+        if engine_resp is not None:
+            if not reply_stripped:
+                for idx in matching:
+                    if turns[idx].get("spoken_resp") is engine_resp:
+                        return turns.pop(idx)
+            eng_text = str(getattr(engine_resp, "text", "") or "").strip()
+            if eng_text and not reply_stripped:
+                for idx in matching:
+                    if turns[idx].get("spoken_text") == eng_text:
+                        return turns.pop(idx)
+            if not reply_stripped:
+                for idx in matching:
+                    if not turns[idx]["spoken"]:
+                        return turns.pop(idx)
+
+        for idx in matching:
+            if not turns[idx]["spoken"]:
+                return turns.pop(idx)
+        return turns.pop(matching[0])
+
+    def _on_tchiko_response_ready(
+        self,
+        resp: object,
+        *,
+        force_speak: bool = False,
+        turn_entry: Optional[dict[str, Any]] = None,
+        expected_live_turn: Optional[int] = None,
+        expected_cancel_epoch: Optional[int] = None,
+    ) -> None:
         """Speak the brief, natural `<tchiko_response tone='...'>` summary immediately when it arrives."""
         text = str(getattr(resp, "text", "") or "").strip()
         tone = str(getattr(resp, "tone", "warm") or "warm").strip().lower()
         if not text:
             return
-        voice_cfg = self.config.data.get("voice", {})
-        if not self.voice_engine.is_active or not bool(voice_cfg.get("speak_completions", True)):
-            return
-        ack_ev = getattr(self, "_ack_cancel_event", None)
-        if ack_ev is not None:
-            ack_ev.set()
-        self._tchiko_response_spoken = True
-        if self._active_voice_stream is not None:
-            self._active_voice_stream.cancel()
-            self._active_voice_stream = None
+
+        turn_ack = None
+        turn_stream = None
+        bound_mode = turn_entry is not None and not force_speak
+        with self._get_brief_state_lock():
+            voice_was_active = bool(getattr(getattr(self, "voice_engine", None), "is_active", False))
+            entry_live_turn: Optional[int] = int(getattr(self, "_live_voice_turn", 0) or 0) or None
+            if (
+                getattr(self, "_quitting", False)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                or (
+                    expected_live_turn is not None
+                    and int(getattr(self, "_live_voice_turn", 0) or 0) != int(expected_live_turn)
+                )
+                or (
+                    expected_cancel_epoch is not None
+                    and int(getattr(self, "_voice_stream_cancel_epoch", 0) or 0) != int(expected_cancel_epoch)
+                )
+            ):
+                self._retire_resp_locked(resp)
+                return
+            if bound_mode:
+                assert turn_entry is not None
+                if (
+                    turn_entry.get("completed")
+                    or turn_entry.get("stream_cancelled")
+                    or turn_entry.get("speech_muted")
+                    or _voice_turn_is_muted_locked(self, turn_entry.get("turn_id"))
+                ):
+                    self._retire_resp_locked(resp)
+                    return
+                brief_active = bool(turn_entry["brief_requested"])
+                can_speak = (
+                    (brief_active or self.voice_engine.is_active)
+                    and (brief_active or should_speak_live_action(self.config.data, "speak_completions"))
+                )
+                if not can_speak:
+                    return
+                if turn_entry["spoken"]:
+                    return
+                turn_entry["spoken"] = True
+                turn_entry["spoken_text"] = text
+                turn_entry["spoken_resp"] = resp
+                turn_ack = turn_entry.get("ack_cancel")
+                turn_stream = turn_entry.get("stream")
+                if turn_stream is not None:
+                    turn_entry["stream"] = None
+                self._retire_resp_locked(resp)
+            else:
+                turns = self._get_voice_turns_locked()
+                if force_speak:
+                    brief_active = True
+                    active_turn = None
+                elif turns:
+                    active_turn = turns[-1]
+                    brief_active = bool(active_turn["brief_requested"])
+                else:
+                    active_turn = None
+                    brief_active = bool(getattr(self, "_live_brief_requested", False))
+
+                can_speak = (
+                    (brief_active or self.voice_engine.is_active)
+                    and (brief_active or should_speak_live_action(self.config.data, "speak_completions"))
+                )
+                if not can_speak:
+                    if active_turn is not None:
+                        suppressed = self._get_suppressed_resp_refs_locked()
+                        if not any(r is resp for r in suppressed):
+                            suppressed.append(resp)
+                    return
+
+                if active_turn is not None:
+                    if (
+                        active_turn.get("completed")
+                        or active_turn.get("stream_cancelled")
+                        or active_turn.get("speech_muted")
+                        or _voice_turn_is_muted_locked(self, active_turn.get("turn_id"))
+                    ):
+                        self._retire_resp_locked(resp)
+                        return
+                    if active_turn["spoken"]:
+                        if resp is not active_turn.get("spoken_resp"):
+                            suppressed = self._get_suppressed_resp_refs_locked()
+                            if not any(r is resp for r in suppressed):
+                                suppressed.append(resp)
+                        return
+                    active_turn["spoken"] = True
+                    active_turn["spoken_text"] = text
+                    active_turn["spoken_resp"] = resp
+                    turn_ack = active_turn.get("ack_cancel")
+                    turn_stream = active_turn.get("stream")
+                    if turn_stream is not None:
+                        active_turn["stream"] = None
+                else:
+                    expected_mute_tid = (
+                        (int(expected_live_turn) or None) if expected_live_turn is not None else entry_live_turn
+                    )
+                    if (
+                        _voice_turn_is_muted_locked(self, entry_live_turn)
+                        or _voice_turn_is_muted_locked(self, expected_mute_tid)
+                    ):
+                        self._retire_resp_locked(resp)
+                        return
+                    if not force_speak:
+                        self._tchiko_response_spoken = True
+                self._retire_resp_locked(resp)
+
+        if not force_speak:
+            if bound_mode:
+                if turn_ack is not None:
+                    turn_ack.set()
+                if turn_stream is not None:
+                    try:
+                        turn_stream.cancel()
+                    except Exception:
+                        pass
+                    with self._get_brief_state_lock():
+                        if getattr(self, "_active_voice_stream", None) is turn_stream:
+                            self._active_voice_stream = None
+                            self._active_voice_stream_turn_id = None
+            else:
+                ack_ev = turn_ack if turn_ack is not None else getattr(self, "_ack_cancel_event", None)
+                if ack_ev is not None:
+                    ack_ev.set()
+                if active_turn is None:
+                    with self._get_brief_state_lock():
+                        stream = getattr(self, "_active_voice_stream", None)
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+                    if stream is not None:
+                        try:
+                            stream.cancel()
+                        except Exception:
+                            pass
+                elif turn_stream is not None:
+                    try:
+                        turn_stream.cancel()
+                    except Exception:
+                        pass
+                    with self._get_brief_state_lock():
+                        if getattr(self, "_active_voice_stream", None) is turn_stream:
+                            self._active_voice_stream = None
+                            self._active_voice_stream_turn_id = None
+        with self._get_brief_state_lock():
+            if (
+                getattr(self, "_quitting", False)
+                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                or (voice_was_active and not getattr(getattr(self, "voice_engine", None), "is_active", True))
+                or (
+                    expected_live_turn is not None
+                    and int(getattr(self, "_live_voice_turn", 0) or 0) != int(expected_live_turn)
+                )
+                or (
+                    expected_cancel_epoch is not None
+                    and int(getattr(self, "_voice_stream_cancel_epoch", 0) or 0) != int(expected_cancel_epoch)
+                )
+            ):
+                return
+            if bound_mode:
+                assert turn_entry is not None
+                if (
+                    turn_entry.get("stream_cancelled")
+                    or turn_entry.get("speech_muted")
+                    or _voice_turn_is_muted_locked(self, turn_entry.get("turn_id"))
+                ):
+                    return
+            elif active_turn is not None:
+                if (
+                    active_turn.get("stream_cancelled")
+                    or active_turn.get("speech_muted")
+                    or _voice_turn_is_muted_locked(self, active_turn.get("turn_id"))
+                ):
+                    return
+            else:
+                cur_live_turn = int(getattr(self, "_live_voice_turn", 0) or 0) or None
+                if (
+                    _voice_turn_is_muted_locked(self, entry_live_turn)
+                    or _voice_turn_is_muted_locked(self, cur_live_turn)
+                    or cur_live_turn != entry_live_turn
+                ):
+                    return
         if hasattr(self, "ghost_win"):
             self.ghost_win.show_speech_bubble(text, is_markup=False, auto_hide_sec=10)
         self.voice_engine.speak(text, blocking=False, interrupt=self.voice_engine.is_speaking, tone=tone)
 
-    def _on_agent_response_token(self, _tid: int, token: str, from_voice: bool) -> None:
-        """Stream LLM tokens directly into the active live PCM speech session with zero GTK delay."""
-        stream = self._active_voice_stream
-        if stream is None:
+    def _on_agent_response_token(
+        self,
+        tid: int,
+        token: str,
+        from_voice: bool,
+        *,
+        turn_entry: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Stream LLM tokens directly into the owning turn's live PCM speech session with zero GTK delay."""
+        if getattr(self, "_quitting", False):
+            return
+        if turn_entry is None and not from_voice:
             return
         if not (from_voice or self.voice_engine.is_active):
+            return
+        stream = None
+        with self._get_brief_state_lock():
+            if getattr(self, "_quitting", False) or getattr(getattr(self, "live_mode", None), "is_active", True) is False:
+                return
+            active_stream = getattr(self, "_active_voice_stream", None)
+            if turn_entry is not None:
+                if (
+                    not turn_entry.get("completed")
+                    and not turn_entry.get("stream_cancelled")
+                    and not turn_entry.get("speech_muted")
+                    and not _voice_turn_is_muted_locked(self, turn_entry.get("turn_id"))
+                ):
+                    candidate = turn_entry.get("stream")
+                    if candidate is not None and candidate is active_stream:
+                        stream = candidate
+            elif tid and int(tid) > 0:
+                tid_int = int(tid)
+                turns = self._get_voice_turns_locked()
+                matched = None
+                for item in turns:
+                    if item.get("win_tid") == tid_int:
+                        matched = item
+                        break
+                if matched is None:
+                    for item in turns:
+                        if item.get("turn_id") == tid_int:
+                            matched = item
+                            break
+                if (
+                    matched is not None
+                    and not matched.get("completed")
+                    and not matched.get("stream_cancelled")
+                    and not matched.get("speech_muted")
+                    and not _voice_turn_is_muted_locked(self, matched.get("turn_id"))
+                ):
+                    candidate = matched.get("stream")
+                    if candidate is not None and candidate is active_stream:
+                        stream = candidate
+            else:
+                stream_tid = getattr(self, "_active_voice_stream_turn_id", None)
+                mute_tid = stream_tid if stream_tid is not None else (getattr(self, "_live_voice_turn", 0) or None)
+                if not _voice_turn_is_muted_locked(self, mute_tid):
+                    stream = active_stream
+        if stream is None:
             return
         stream.feed(token)
 
     def _on_agent_response_done(self, prompt: str, full_reply: str, from_voice: bool) -> None:
         """Finish live speech stream or speak `<tchiko_response>` (fallback: concise summary)."""
-        import threading
         from tchiko.conversation import parse_tchiko_response_tag
 
-        ack_ev = getattr(self, "_ack_cancel_event", None)
-        if ack_ev is not None:
-            ack_ev.set()
-        self.voice_engine.set_agent_busy(False)
+        bound_turn = _BOUND_VOICE_TURN.get()
+        if bound_turn is None and not from_voice:
+            return
+        prompt_key = (prompt or "").strip()
+        reply_stripped = (full_reply or "").strip()
+        tagged_in_reply = parse_tchiko_response_tag(full_reply)
+        engine_resp = None if bound_turn is not None else getattr(getattr(self, "engine", None), "last_tchiko_response", None)
 
-        stream = self._active_voice_stream
-        self._active_voice_stream = None
-        if stream is not None:
-            if stream.finish():
+        turn_ack = None
+        turn_stream = None
+        has_remaining_turns = False
+        matched_entry: Optional[dict[str, Any]] = None
+        chosen_tagged: Optional[object] = tagged_in_reply
+        speech_suppressed = False
+
+        with self._get_brief_state_lock():
+            turns = self._get_voice_turns_locked()
+            if bound_turn is not None:
+                for idx, item in enumerate(turns):
+                    if item is bound_turn:
+                        del turns[idx]
+                        break
+                bound_turn["completed"] = True
+                matched_entry = bound_turn
+            elif from_voice and turns:
+                matched_entry = self._pop_matching_voice_turn_locked(
+                    turns, prompt_key, tagged_in_reply, engine_resp, reply_stripped
+                )
+                if matched_entry is not None:
+                    matched_entry["completed"] = True
+            self._sync_brief_state_attrs_locked(turns)
+            has_remaining_turns = bool(turns)
+
+            if matched_entry is not None:
+                speech_suppressed = bool(
+                    matched_entry.get("stream_cancelled") or matched_entry.get("speech_muted")
+                )
+                already_spoken = bool(matched_entry["spoken"] or speech_suppressed)
+                brief_requested = bool(matched_entry["brief_requested"] or wants_live_brief_or_followup(prompt))
+                turn_ack = matched_entry.get("ack_cancel")
+                turn_stream = matched_entry.get("stream")
+                matched_entry["stream"] = None
+            else:
+                if not turns:
+                    already_spoken = bool(getattr(self, "_tchiko_response_spoken", False))
+                    if already_spoken:
+                        self._tchiko_response_spoken = False
+                else:
+                    already_spoken = False
+                brief_requested = bool(from_voice and wants_live_brief_or_followup(prompt))
+
+            speak_turn_id: Optional[int] = matched_entry.get("turn_id") if matched_entry is not None else None
+            speak_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0) or 0)
+            speak_live_turn = int(getattr(self, "_live_voice_turn", 0) or 0)
+            voice_was_active = bool(getattr(getattr(self, "voice_engine", None), "is_active", False))
+
+            if bound_turn is None:
+                suppressed = self._get_suppressed_resp_refs_locked()
+                retired = self._get_retired_resp_refs_locked()
+
+                will_speak = (
+                    not already_spoken
+                    and (from_voice or self.voice_engine.is_active)
+                    and (brief_requested or should_speak_live_action(self.config.data, "speak_completions"))
+                )
+
+                if not will_speak:
+                    if tagged_in_reply is not None:
+                        t_text = str(getattr(tagged_in_reply, "text", "") or "").strip()
+                        for r in list(suppressed):
+                            if str(getattr(r, "text", "") or "").strip() == t_text:
+                                self._retire_resp_locked(r)
+                        if engine_resp is not None and str(getattr(engine_resp, "text", "") or "").strip() == t_text:
+                            self._retire_resp_locked(engine_resp)
+                    elif from_voice and not reply_stripped:
+                        if engine_resp is not None and (
+                            any(r is engine_resp for r in suppressed) or not any(t["brief_requested"] for t in turns)
+                        ):
+                            self._retire_resp_locked(engine_resp)
+                        elif suppressed:
+                            self._retire_resp_locked(suppressed[-1])
+                else:
+                    if chosen_tagged is not None:
+                        t_text = str(getattr(chosen_tagged, "text", "") or "").strip()
+                        for r in list(suppressed):
+                            if str(getattr(r, "text", "") or "").strip() == t_text:
+                                self._retire_resp_locked(r)
+                        if engine_resp is not None and str(getattr(engine_resp, "text", "") or "").strip() == t_text:
+                            self._retire_resp_locked(engine_resp)
+                    else:
+                        if (
+                            (not reply_stripped or any(not t["brief_requested"] for t in turns))
+                            and len(suppressed) > 1
+                            and engine_resp is suppressed[-1]
+                        ):
+                            candidate = suppressed.popleft()
+                            if not any(r is candidate for r in retired):
+                                chosen_tagged = candidate
+                                self._retire_resp_locked(candidate)
+                        if chosen_tagged is None and engine_resp is not None and not any(r is engine_resp for r in retired):
+                            chosen_tagged = engine_resp
+                            self._retire_resp_locked(engine_resp)
+                        elif chosen_tagged is None and not reply_stripped and suppressed:
+                            while suppressed:
+                                candidate = suppressed.popleft()
+                                if not any(r is candidate for r in retired):
+                                    chosen_tagged = candidate
+                                    self._retire_resp_locked(candidate)
+                                    break
+
+        if matched_entry is not None:
+            if turn_ack is not None:
+                turn_ack.set()
+                if getattr(self, "_ack_cancel_event", None) is turn_ack:
+                    self._ack_cancel_event = None
+            if not has_remaining_turns:
+                self.voice_engine.set_agent_busy(False)
+            if turn_stream is not None:
+                with self._get_brief_state_lock():
+                    if getattr(self, "_active_voice_stream", None) is turn_stream:
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+                if speech_suppressed:
+                    try:
+                        turn_stream.cancel()
+                    except Exception:
+                        pass
+                elif turn_stream.finish():
+                    return
+        elif bound_turn is None and (from_voice or not has_remaining_turns):
+            ack_ev = getattr(self, "_ack_cancel_event", None)
+            if ack_ev is not None:
+                ack_ev.set()
+                self._ack_cancel_event = None
+            if not has_remaining_turns:
+                self.voice_engine.set_agent_busy(False)
+            stream = None
+            if not has_remaining_turns:
+                with self._get_brief_state_lock():
+                    stream = getattr(self, "_active_voice_stream", None)
+                    if stream is not None:
+                        self._active_voice_stream = None
+                        self._active_voice_stream_turn_id = None
+            if stream is not None and stream.finish():
                 return
 
-        if self._tchiko_response_spoken:
-            self._tchiko_response_spoken = False
+        if already_spoken:
             return
 
-        voice_cfg = self.config.data.get("voice", {})
         if not (from_voice or self.voice_engine.is_active):
             return
-        if not bool(voice_cfg.get("speak_completions", True)):
+        if not (brief_requested or should_speak_live_action(self.config.data, "speak_completions")):
             return
 
-        tagged = getattr(self.engine, "last_tchiko_response", None) or parse_tchiko_response_tag(full_reply)
-        if tagged is not None and getattr(tagged, "text", "").strip():
-            self._on_tchiko_response_ready(tagged)
-            self._tchiko_response_spoken = False
+        def _can_speak_done_locked() -> bool:
+            if getattr(self, "_quitting", False):
+                return False
+            if getattr(getattr(self, "live_mode", None), "is_active", True) is False:
+                return False
+            if voice_was_active and not getattr(getattr(self, "voice_engine", None), "is_active", True):
+                return False
+            mute_check_tid = speak_turn_id if matched_entry is not None else (getattr(self, "_live_voice_turn", 0) or None)
+            if _voice_turn_is_muted_locked(self, mute_check_tid):
+                return False
+            if int(getattr(self, "_voice_stream_cancel_epoch", 0) or 0) != speak_cancel_epoch:
+                return False
+            if int(getattr(self, "_live_voice_turn", 0) or 0) != speak_live_turn:
+                return False
+            if matched_entry is not None and (
+                matched_entry.get("speech_muted") or matched_entry.get("stream_cancelled")
+            ):
+                return False
+            return True
+
+        with self._get_brief_state_lock():
+            if not _can_speak_done_locked():
+                return
+
+        if chosen_tagged is not None and getattr(chosen_tagged, "text", "").strip():
+            self._on_tchiko_response_ready(
+                chosen_tagged,
+                force_speak=True,
+                expected_live_turn=speak_live_turn,
+                expected_cancel_epoch=speak_cancel_epoch,
+            )
             return
 
-        if not full_reply.strip():
+        if not reply_stripped:
             return
 
         def _speak_done() -> None:
             summary = self.voice_engine.generate_done_summary(prompt, full_reply)
-            if summary:
-                self.voice_engine.speak(summary, blocking=False, interrupt=self.voice_engine.is_speaking)
+            if not summary:
+                return
+            with self._get_brief_state_lock():
+                if not _can_speak_done_locked():
+                    return
+            ve = getattr(self, "voice_engine", None)
+            if ve is None:
+                return
+            ve.speak(summary, blocking=False, interrupt=bool(getattr(ve, "is_speaking", False)))
 
         threading.Thread(target=_speak_done, daemon=True, name="tchiko-voice-done").start()
 
     def quit(self) -> None:
+        with self._get_brief_state_lock():
+            self._quitting = True
+        cfg = getattr(self, "config", None)
+        unsub = getattr(cfg, "unsubscribe", None)
+        if callable(unsub):
+            try:
+                unsub(self._on_voice_config_sync)
+            except Exception:
+                pass
         if hasattr(self, "virtual_cursor"):
             self.virtual_cursor.destroy()
         if hasattr(self, "live_mode"):
             self.live_mode.stop()
+        stream = None
+        with self._get_brief_state_lock():
+            self._quitting = True
+            self._live_voice_turn = int(getattr(self, "_live_voice_turn", 0) or 0) + 1
+            self._voice_stream_cancel_epoch = int(getattr(self, "_voice_stream_cancel_epoch", 0) or 0) + 1
+            self._voice_speech_mute_turn = 0
+            self._voice_zero_turn_muted = False
+            turns = self._get_voice_turns_locked()
+            for item in turns:
+                item["stream_cancelled"] = True
+                item["speech_muted"] = True
+                item["completed"] = True
+                item["stream"] = None
+                item_ack = item.get("ack_cancel")
+                if item_ack is not None:
+                    item_ack.set()
+            turns.clear()
+            self._get_suppressed_resp_refs_locked().clear()
+            self._get_retired_resp_refs_locked().clear()
+            self._sync_brief_state_attrs_locked(turns)
+            stream = getattr(self, "_active_voice_stream", None)
+            self._active_voice_stream = None
+            self._active_voice_stream_turn_id = None
+            self._tchiko_response_spoken = False
+            ack_ev = getattr(self, "_ack_cancel_event", None)
+            if ack_ev is not None:
+                ack_ev.set()
+                self._ack_cancel_event = None
+        if stream is not None:
+            try:
+                stream.cancel()
+            except Exception:
+                pass
+        pool = getattr(self, "_direct_dispatch_pool", None)
+        if pool is not None:
+            pool.shutdown()
         if hasattr(self, "engine") and hasattr(self.engine, "desktop_agent"):
             self.engine.desktop_agent.shutdown()
+        if hasattr(self, "engine") and hasattr(self.engine, "shutdown"):
+            self.engine.shutdown()
         if hasattr(self, "remote_service"):
             self.remote_service.stop()
         if hasattr(self, "watchdog"):
             self.watchdog.stop()
-        self.Gtk.main_quit()
+        if hasattr(self, "Gtk"):
+            self.Gtk.main_quit()
 
     def run(self) -> None:
         def _stop_from_signal(_signum: int, _frame: object) -> None:

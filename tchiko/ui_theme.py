@@ -778,12 +778,12 @@ def apply_app_icon() -> None:
 def apply_theme() -> None:
     """Install the Tchiko stylesheet for this process (idempotent)."""
     global _theme_installed
-    apply_app_icon()
     if _theme_installed:
         return
     screen = Gdk.Screen.get_default()
     if screen is None:
         return
+    apply_app_icon()
     provider = Gtk.CssProvider()
     provider.load_from_data(_CSS.encode("utf-8"))
     Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
@@ -889,6 +889,58 @@ def set_hidpi_pixbuf(image: Gtk.Image, pixbuf, logical_size: int) -> None:
     """
     image.set_from_gicon(pixbuf, Gtk.IconSize.DIALOG)
     image.set_pixel_size(logical_size)
+
+
+class AvatarImage(Gtk.Image):
+    """Paint an animated avatar without changing GTK's icon requisition every frame."""
+
+    def __init__(self, renderer, size: int) -> None:
+        super().__init__()
+        self._renderer = renderer
+        self._size = size
+        self._theme = "phantom_cyan"
+        self._opacity = 1.0
+        self._surface = None
+        self._dirty = True
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_size_request(size, size)
+        try:
+            gi.require_foreign("cairo")
+        except ImportError:
+            self._native = False
+        else:
+            self._native = True
+            self.connect("draw", self._paint)
+
+    def refresh(self, size: int, theme: str, opacity: float = 1.0) -> None:
+        if size != self._size:
+            self._size = size
+            self.set_size_request(size, size)
+        self._theme = theme
+        self._opacity = opacity
+        if self._native:
+            self._dirty = True
+            self.queue_draw()
+        else:
+            px = size * self.get_scale_factor()
+            set_hidpi_pixbuf(self, self._renderer.render_to_pixbuf(px, px, theme, opacity), size)
+
+    def _paint(self, _widget, cr) -> bool:
+        import cairo
+
+        scale = self.get_scale_factor()
+        px = self._size * scale
+        if self._surface is None or self._surface.get_width() != px:
+            self._surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
+            self._dirty = True
+        if self._dirty:
+            self._renderer.draw(cairo.Context(self._surface), px, px, self._theme, self._opacity)
+            self._dirty = False
+        cr.scale(1.0 / scale, 1.0 / scale)
+        cr.set_source_surface(self._surface, 0, 0)
+        cr.paint()
+        return True
 
 
 class RingGauge(Gtk.Image):

@@ -1,0 +1,316 @@
+tests/test_agent_loop.py | rc=0 | clean | 8 passed in 0.03s
+tests/test_antigravity_fast_execution.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 12 passed in 0.25s
+tests/test_app_icon.py | rc=0 | clean | 6 passed in 0.18s
+tests/test_brain.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 5 passed in 0.47s
+tests/test_chat_sessions.py | rc=0 | clean | 2 passed in 0.02s
+tests/test_config_disk_merge.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 1 passed in 0.11s
+tests/test_conversation.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 20 passed in 0.17s
+tests/test_desktop_agent.py | rc=0 | clean | 12 passed in 1.82s
+tests/test_desktop_smoke_cli.py | rc=0 | clean | 1 passed in 0.08s
+tests/test_engine_and_tools.py | rc=0 | clean | 12 passed in 6.08s
+tests/test_env_store.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 55 passed, 3 subtests passed in 2.17s
+tests/test_experiences.py | rc=0 | clean | 12 passed in 2.15s
+tests/test_gemini_speech.py | rc=0 | clean | 4 passed in 0.03s
+tests/test_ghost_edge_peek.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 8 passed in 0.09s
+tests/test_gtk_responsiveness.py | rc=0 | clean | 8 passed, 6 subtests passed in 0.96s
+tests/test_landing_canonical.py | rc=0 | clean | 2 passed in 0.03s
+tests/test_live_config.py | rc=0 | clean | 3 passed in 0.02s
+tests/test_live_direct_action.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 19 passed in 0.42s
+tests/test_live_mode_enhancements.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 19 passed, 2 warnings in 0.52s
+tests/test_live_mode.py | rc=0 | clean | 17 passed in 3.24s
+tests/test_live_mode_speed.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 39 passed in 2.63s
+tests/test_live_monitor.py | rc=1 | clean | 1 failed, 35 passed in 11.33s
+--- DETAIL tests/test_live_monitor.py ---
+...........................F........                                     [100%]
+=================================== FAILURES ===================================
+_ TestLiveRequirementProbe.test_unreachable_speech_and_vision_servers_show_down _
+
+self = <test_live_monitor.TestLiveRequirementProbe testMethod=test_unreachable_speech_and_vision_servers_show_down>
+
+    def test_unreachable_speech_and_vision_servers_show_down(self) -> None:
+        rows = probe_live_requirements(self.cfg.data, LiveRuntimeView())
+        self.assertEqual(_row(rows, "stt").state, "down")
+        self.assertEqual(_row(rows, "tts").state, "down")
+>       self.assertEqual(_row(rows, "vlm").state, "down")
+E       AssertionError: 'fallback' != 'down'
+E       - fallback
+E       + down
+
+tests/test_live_monitor.py:244: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_live_monitor.py::TestLiveRequirementProbe::test_unreachable_speech_and_vision_servers_show_down
+1 failed, 35 passed in 11.33s
+--- END DETAIL ---
+tests/test_live_upgrade.py | rc=1 | MUTATED_ANTIGRAVITY_YAML | 1 failed, 50 passed, 1 warning in 8.46s
+--- DETAIL tests/test_live_upgrade.py ---
+......................F............................                      [100%]
+=================================== FAILURES ===================================
+_ TestSileroFallbackAndTtsClone.test_energy_fallback_scores_speech_above_silence _
+
+self = <test_live_upgrade.TestSileroFallbackAndTtsClone testMethod=test_energy_fallback_scores_speech_above_silence>
+
+    def test_energy_fallback_scores_speech_above_silence(self) -> None:
+        vad = SileroVAD()
+>       self.assertEqual(vad.backend, "energy")
+E       AssertionError: 'silero-onnx' != 'energy'
+E       - silero-onnx
+E       + energy
+
+tests/test_live_upgrade.py:486: AssertionError
+=============================== warnings summary ===============================
+tests/test_live_upgrade.py::TestLiveWiringGaps::test_tier3_live_loop_attaches_screenshot_and_records_outcome
+  /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/tchiko/desktop_agent.py:1281: DeprecationWarning: mss.mss is deprecated and will be removed in a future release; use mss.MSS instead
+    with mss.mss() as sct:
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_live_upgrade.py::TestSileroFallbackAndTtsClone::test_energy_fallback_scores_speech_above_silence
+1 failed, 50 passed, 1 warning in 8.46s
+--- END DETAIL ---
+tests/test_maintainer_self_test.py | rc=1 | clean | 1 failed, 1 passed in 0.05s
+--- DETAIL tests/test_maintainer_self_test.py ---
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_ TestMaintainerSelfTest.test_run_self_test_does_not_escalate_supervised_permissions _
+
+self = <test_maintainer_self_test.TestMaintainerSelfTest testMethod=test_run_self_test_does_not_escalate_supervised_permissions>
+
+    def test_run_self_test_does_not_escalate_supervised_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "settings.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": "2.0.0",
+                        "permissions": supervised_permissions_template(),
+                        "agent": {"workspace_dir": str(Path(tmp))},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            before = json.loads(cfg_path.read_text(encoding="utf-8"))["permissions"]
+    
+            fake_pixbuf = mock.MagicMock()
+            fake_pixbuf.get_width.return_value = 220
+            fake_pixbuf.get_height.return_value = 220
+            fake_renderer = mock.MagicMock()
+            fake_renderer.render_to_pixbuf.return_value = fake_pixbuf
+    
+            with (
+                mock.patch("tchiko.config_manager.CONFIG_PATH", cfg_path),
+                mock.patch("main.CONFIG_PATH", cfg_path),
+                mock.patch("tchiko.svg_ghost_renderer.SvgGhostRenderer", return_value=fake_renderer),
+                mock.patch("tchiko.experiences.ExperienceRegistry") as mock_reg_cls,
+            ):
+                mock_reg_cls.return_value.maintainer_self_check.return_value = []
+                mock_reg_cls.return_value.list_experiences.return_value = []
+    
+                import main as main_mod
+    
+>               rc = main_mod.run_self_test()
+                     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_maintainer_self_test.py:78: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def run_self_test() -> int:
+        """Verify ConfigManager, toolkit, engine, renderer, and experience catalog (see SELF_TEST_STAGES)."""
+        from tchiko.experiences import ExperienceRegistry
+        from tchiko.svg_ghost_renderer import SvgGhostRenderer
+    
+        total = len(SELF_TEST_STAGES)
+    
+        print(f"🔍 [1/{total}] Testing ConfigManager & Permission Policies...")
+        cfg = ConfigManager()
+        validate_errors = cfg.validate_config()
+        assert not validate_errors, validate_errors
+        _assert_tracked_supervised_policy(cfg)
+>       assert cfg.requires_manual_review("touch /tmp/tchiko-selftest-marker")
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError
+
+main.py:83: AssertionError
+----------------------------- Captured stdout call -----------------------------
+🔍 [1/5] Testing ConfigManager & Permission Policies...
+=========================== short test summary info ============================
+FAILED tests/test_maintainer_self_test.py::TestMaintainerSelfTest::test_run_self_test_does_not_escalate_supervised_permissions
+1 failed, 1 passed in 0.05s
+--- END DETAIL ---
+tests/test_noca_live.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 21 passed in 10.38s
+tests/test_optional_backends_degrade.py | rc=0 | clean | 3 passed in 0.14s
+tests/test_rc_live_ui.py | rc=0 | clean | 2 passed in 1.16s
+tests/test_rc_playwright_smoke.py | rc=1 | clean | 1 failed in 0.36s
+--- DETAIL tests/test_rc_playwright_smoke.py ---
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_______ TestRcPlaywrightSmoke.test_rc_shell_loads_without_console_errors _______
+
+self = <test_rc_playwright_smoke.TestRcPlaywrightSmoke testMethod=test_rc_shell_loads_without_console_errors>
+
+    def test_rc_shell_loads_without_console_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = ConfigManager(tmp_path / "settings.json")
+            cfg.set_all_permissions(True)
+            toolkit = LinuxSystemToolkit(cfg)
+            engine = TchikoAgentEngine(cfg, toolkit)
+            service = RemoteControlService(
+                config=cfg,
+                toolkit=toolkit,
+                engine=engine,
+                host="127.0.0.1",
+                port=0,
+                use_tls=False,
+                pair_store_path=tmp_path / "pair.json",
+                cert_dir=tmp_path / "certs",
+            )
+            port = service.start()
+            errors: list[str] = []
+            try:
+                with sync_playwright() as pw:
+>                   browser = pw.chromium.launch(headless=True)
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_rc_playwright_smoke.py:47: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+.venv/lib/python3.13/site-packages/playwright/sync_api/_generated.py:4193: in launch
+    self._sync(
+.venv/lib/python3.13/site-packages/playwright/_impl/channel_owner.py:394: in finish
+    raise e from None
+.venv/lib/python3.13/site-packages/playwright/_impl/channel_owner.py:353: in finish
+    result = await zone.run_async(lambda: awaitable)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.13/site-packages/playwright/_impl/utils/zones.py:58: in run_async
+    return await func()
+           ^^^^^^^^^^^^
+.venv/lib/python3.13/site-packages/playwright/_impl/browser_type.py:166: in launch
+    await self._channel.launch(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+awaitable = <Future finished exception=Error("Executable doesn't exist at /home/level-78/.cache/ms-playwright/chromium_headless_sh...right Team                                         ║\n╚════════════════════════════════════════════════════════════╝")>
+mapper = <function BrowserTypeChannel.launch.<locals>.<lambda> at 0x7a1650b32d40>
+
+    async def _mapped(awaitable: Awaitable[Any], mapper: Callable[[Any], Any]) -> Any:
+        # Python: the result of a channel call, mapped by the generated channel method.
+>       return mapper(await awaitable)
+                      ^^^^^^^^^^^^^^^
+E       playwright._impl._errors.Error: BrowserType.launch: Executable doesn't exist at /home/level-78/.cache/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux64/chrome-headless-shell
+E       ╔════════════════════════════════════════════════════════════╗
+E       ║ Looks like Playwright was just installed or updated.       ║
+E       ║ Please run the following command to download new browsers: ║
+E       ║                                                            ║
+E       ║     playwright install                                     ║
+E       ║                                                            ║
+E       ║ <3 Playwright Team                                         ║
+E       ╚════════════════════════════════════════════════════════════╝
+
+.venv/lib/python3.13/site-packages/playwright/_impl/channel_owner.py:410: Error
+=========================== short test summary info ============================
+FAILED tests/test_rc_playwright_smoke.py::TestRcPlaywrightSmoke::test_rc_shell_loads_without_console_errors
+1 failed in 0.36s
+--- END DETAIL ---
+tests/test_rc_pwa.py | rc=0 | clean | 3 passed in 0.44s
+tests/test_remote_crypto.py | rc=0 | clean | 5 passed in 0.04s
+tests/test_remote_e2e.py | rc=0 | clean | 3 passed in 1.21s
+tests/test_remote_experiences.py | rc=0 | clean | 3 passed in 0.64s
+tests/test_remote_qr.py | rc=0 | clean | 6 passed, 1 skipped in 0.05s
+tests/test_remote_sigil.py | rc=0 | clean | 3 passed in 0.68s
+tests/test_remote_tunnel.py | rc=1 | MUTATED_ANTIGRAVITY_YAML | 1 failed, 9 passed in 0.44s
+--- DETAIL tests/test_remote_tunnel.py ---
+.F........                                                               [100%]
+=================================== FAILURES ===================================
+__ TestCloudflareTunnelManager.test_named_tunnel_without_token_reports_error ___
+
+self = <test_remote_tunnel.TestCloudflareTunnelManager testMethod=test_named_tunnel_without_token_reports_error>
+
+    def test_named_tunnel_without_token_reports_error(self) -> None:
+        fake_cf = _write_executable(self.tmp / "cloudflared", "#!/bin/sh\nexit 0\n")
+        mgr = CloudflareTunnelManager(binary_path=str(fake_cf), auto_restart=False)
+        # Ensure env vars don't leak in from host environment during test.
+        old_env = {k: os.environ.pop(k, None) for k in ("CLOUDFLARE_TUNNEL_TOKEN", "TCHIKO_CF_TUNNEL_TOKEN", "TUNNEL_TOKEN")}
+        try:
+            snap = mgr.start("https://127.0.0.1:8765", mode="named", token="")
+>           self.assertEqual(snap["state"], "error")
+E           AssertionError: 'starting' != 'error'
+E           - starting
+E           + error
+
+tests/test_remote_tunnel.py:138: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_remote_tunnel.py::TestCloudflareTunnelManager::test_named_tunnel_without_token_reports_error
+1 failed, 9 passed in 0.44s
+--- END DETAIL ---
+tests/test_security_and_enhancements.py | rc=0 | clean | 13 passed in 0.63s
+tests/test_settings_caret_restore.py | rc=0 | clean | 3 passed in 0.08s
+tests/test_stabilization_hardening.py | rc=1 | clean | 1 failed, 9 passed in 0.71s
+--- DETAIL tests/test_stabilization_hardening.py ---
+......F...                                                               [100%]
+=================================== FAILURES ===================================
+_ TestStabilizationHardening.test_fresh_and_tracked_config_use_supervised_policy _
+
+self = <test_stabilization_hardening.TestStabilizationHardening testMethod=test_fresh_and_tracked_config_use_supervised_policy>
+
+    def test_fresh_and_tracked_config_use_supervised_policy(self) -> None:
+        expected = supervised_permissions_template()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            perms = cfg.data["permissions"]
+            self.assertFalse(perms["approve_all_system_permissions"])
+            self.assertEqual(perms["tool_execution_policy"], expected["tool_execution_policy"])
+            self.assertTrue(perms["terminal_sandbox"])
+            self.assertNotIn("*", perms.get("command_allowlist", []))
+            self.assertTrue(cfg.requires_manual_review("touch /tmp/example"))
+        if CONFIG_PATH.is_file():
+            tracked = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            tperms = tracked.get("permissions", {})
+>           self.assertFalse(tperms.get("approve_all_system_permissions"))
+E           AssertionError: True is not false
+
+tests/test_stabilization_hardening.py:93: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_stabilization_hardening.py::TestStabilizationHardening::test_fresh_and_tracked_config_use_supervised_policy
+1 failed, 9 passed in 0.71s
+--- END DETAIL ---
+tests/test_supervised_rbac_approval.py | rc=0 | MUTATED_ANTIGRAVITY_YAML | 2 passed in 0.07s
+tests/test_vllm_backend.py | rc=0 | clean | 5 passed in 0.64s
+tests/test_voice_engine.py | rc=1 | MUTATED_ANTIGRAVITY_YAML | 1 failed, 31 passed in 7.23s
+--- DETAIL tests/test_voice_engine.py ---
+...........................F....                                         [100%]
+=================================== FAILURES ===================================
+_ TestUtteranceGenerationHooks.test_scheduled_partial_keeps_the_generation_of_its_audio _
+
+self = <test_voice_engine.TestUtteranceGenerationHooks testMethod=test_scheduled_partial_keeps_the_generation_of_its_audio>
+
+    def test_scheduled_partial_keeps_the_generation_of_its_audio(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[tuple[str, int]] = []
+        done = threading.Event()
+    
+        def _partial(text: str, generation: int = 0) -> None:
+            seen.append((text, int(generation)))
+            done.set()
+    
+        engine.on_partial_transcript = _partial
+        engine._active_speech_gen = 6
+    
+        def _transcribe(_wav: bytes, _config: object, timeout: int = 4, on_partial=None) -> str:
+            engine._active_speech_gen = 7
+            if on_partial is not None:
+                on_partial("open firefox")
+            return "open firefox"
+    
+        with patch("tchiko.streaming_stt.transcribe_live", side_effect=_transcribe):
+            engine._schedule_partial_transcript(b"\x00\x00" * 16000, utterance_gen=6)
+>           self.assertTrue(done.wait(2.0))
+E           AssertionError: False is not true
+
+tests/test_voice_engine.py:524: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_scheduled_partial_keeps_the_generation_of_its_audio
+1 failed, 31 passed in 7.23s
+--- END DETAIL ---
+FINAL_HASH: 57f14a94bd4537080539fd27a0f033bb85bce67c9f2cf169c0d1b2fb74b39bc2  antigravity.yaml

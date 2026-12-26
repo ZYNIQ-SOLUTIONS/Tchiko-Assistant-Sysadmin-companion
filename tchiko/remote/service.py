@@ -17,8 +17,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import io
 import json
+import logging
 import os
 import secrets
 import socket
@@ -41,6 +43,15 @@ from ..config_manager import (
     VALID_TOOL_POLICIES,
 )
 from ..desktop_agent import DESKTOP_BACKENDS, VISION_MODELS, get_screen_size
+from ..live_config import (
+    direct_execute_enabled,
+    is_live_casual_talk,
+    should_speak_casual_talk,
+    should_speak_live_action,
+    should_use_direct_live_fast_path,
+    wants_live_brief_or_followup,
+)
+from ..live_guardrails import KillSwitch, VerbalConfirmGate, guard_action
 from ..live_mode import LiveModeController
 from ..mood_names import EMOTION_LIST
 from ..system_tools import LinuxSystemToolkit
@@ -60,6 +71,7 @@ from ..voice_engine import (
     TchikoVoiceEngine,
     detect_instant_voice_control,
     is_stt_hallucination,
+    matched_live_desktop_command,
     normalize_transcript,
     pcm16_to_wav_bytes,
     prepare_speech_text,
@@ -186,6 +198,7 @@ class RemoteControlService:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ready_event = threading.Event()
+        self._stopping = threading.Event()
         self._start_error: Optional[BaseException] = None
         self._server: Optional[RemoteHttpWsServer] = None
         self._tunnel_http_server: Optional[RemoteHttpWsServer] = None
@@ -215,8 +228,11 @@ class RemoteControlService:
         self._screen_fps = 4.0
         self._last_screen_hash = ""
         self._live_tts_epoch = 0
+        self._last_rc_utterance_gen = 0
         self._noca_busy_epoch: Optional[int] = None
         self._last_rc_spoken_text = ""
+        self._rc_confirm_gate = VerbalConfirmGate()
+        self._rc_kill_switch = KillSwitch()
         if live_mode is not None:
             self.attach_live_mode(live_mode, voice_engine)
 
@@ -263,26 +279,65 @@ class RemoteControlService:
                 self._owns_live_mode = True
             return self._voice_engine, self._live_mode
 
+    def _live_guardrails(
+        self, lm: Optional[LiveModeController] = None
+    ) -> Tuple[VerbalConfirmGate, KillSwitch, Optional[Any]]:
+        """Return ``(confirm_gate, kill_switch, live_upgrade)`` sharing Desktop state when attached."""
+        target_lm = lm if lm is not None else getattr(self, "_live_mode", None)
+        upgrade = getattr(target_lm, "upgrade", None) if target_lm is not None else None
+        if upgrade is not None:
+            confirm = getattr(upgrade, "confirm", None)
+            kill = getattr(upgrade, "kill", None)
+            if confirm is not None and kill is not None:
+                return confirm, kill, upgrade
+        confirm = getattr(self, "_rc_confirm_gate", None)
+        if confirm is None:
+            confirm = VerbalConfirmGate()
+            self._rc_confirm_gate = confirm
+        kill = getattr(self, "_rc_kill_switch", None)
+        if kill is None:
+            kill = KillSwitch()
+            self._rc_kill_switch = kill
+        return confirm, kill, upgrade
+
     # ── Lifecycle ────────────────────────────────────────────────────────────
-    def start(self) -> int:
-        """Start the HTTPS/WSS server in a background daemon thread; returns the bound port."""
+    def start(self, *, background: bool = False) -> int:
+        """Start HTTPS/WSS. Desktop startup need not wait for TLS and tunnel setup."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return self.bound_port
             self._ready_event.clear()
+            self._stopping.clear()
             self._start_error = None
             self._thread = threading.Thread(target=self._run_loop, name="tchiko-rc", daemon=True)
             self._thread.start()
+            server_thread = self._thread
 
-        self._ready_event.wait(timeout=15.0)
+        if background:
+            def _finish_start() -> None:
+                try:
+                    self._wait_for_server(server_thread)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("RC startup failed (%s)", type(exc).__name__)
+
+            threading.Thread(target=_finish_start, name="tchiko-rc-start", daemon=True).start()
+        else:
+            self._wait_for_server(server_thread)
+        return self.bound_port
+
+    def _wait_for_server(self, server_thread: threading.Thread) -> None:
+        if not self._ready_event.wait(timeout=15.0):
+            raise TimeoutError("Remote server startup timed out")
         if self._start_error is not None:
             raise self._start_error
-        if self._should_auto_start_tunnel():
+        if self._stopping.is_set() or server_thread is not self._thread:
+            return
+        if self._should_auto_start_tunnel() and not self._stopping.is_set() and server_thread.is_alive():
             self.start_tunnel(wait_timeout=0.0)
-        return self.bound_port
 
     def stop(self) -> None:
         """Cleanly shut down active connection, Cloudflare Tunnel, tasks, and the asyncio loop."""
+        self._stopping.set()
         self._screen_subscribed = False
         self._live_tts_epoch += 1
         try:
@@ -309,7 +364,7 @@ class RemoteControlService:
             pass
         self._cancel_pending_approvals()
         loop = self._loop
-        if loop is not None and loop.is_running():
+        if loop is not None and self._ready_event.is_set() and loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop)
             try:
                 fut.result(timeout=5.0)
@@ -532,9 +587,20 @@ class RemoteControlService:
             self._ready_event.set()
             loop.close()
             return
-        self._ready_event.set()
+        stopped_during_start = False
+
+        def _ready() -> None:
+            nonlocal stopped_during_start
+            self._ready_event.set()
+            if self._stopping.is_set():
+                stopped_during_start = True
+                loop.stop()
+
         try:
+            loop.call_soon(_ready)
             loop.run_forever()
+            if stopped_during_start:
+                loop.run_until_complete(self._shutdown_async())
         finally:
             pending = asyncio.all_tasks(loop)
             for task in pending:
@@ -582,17 +648,23 @@ class RemoteControlService:
         return self.new_pairing_session()
 
     def status_snapshot(self) -> Dict[str, Any]:
+        # Interface discovery can block in getaddrinfo. Don't hold the same
+        # lock that config and Live Mode listeners need while waiting for DNS.
+        local = self.local_urls()
+        public = self.tunnel.public_url
+        urls = [public] + [url for url in local if url != public] if public else local
+        tunnel = self.tunnel_status()
         with self._lock:
             active = self._active
             paired = self._paired_device
             pairing = self._pairing
             return {
                 "running": self._server is not None,
-                "urls": self.urls(),
-                "local_urls": self.local_urls(),
+                "urls": urls,
+                "local_urls": local,
                 "tunnel_origin_url": self.tunnel_origin_url(),
-                "primary_url": self.primary_url(),
-                "tunnel": self.tunnel_status(),
+                "primary_url": urls[0] if urls else f"https://localhost:{self.bound_port}",
+                "tunnel": tunnel,
                 "connected": active is not None,
                 "device_name": active.device_name if active else (paired.get("device_name") if paired else ""),
                 "device_id": active.device_id if active else (paired.get("device_id") if paired else ""),
@@ -687,7 +759,8 @@ class RemoteControlService:
             self._schedule_send({"type": "live_narration", "text": clean, "ts": _now_hm()})
 
     def _on_live_mode_state_changed(self, _state: str, _detail: str) -> None:
-        self._schedule_send({"type": "live_state", "live": self._build_live_snapshot()})
+        if self._active is not None:
+            self._schedule_send({"type": "live_state", "live": self._build_live_snapshot()})
 
     def _build_live_snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -718,14 +791,19 @@ class RemoteControlService:
         return snap
 
     def _on_config_changed(self, data: Dict[str, Any]) -> None:
-        self._schedule_send({"type": "config_updated", "config": self._public_config(data)})
-        if self._server is not None and self._tunnel_enabled_override is None:
-            threading.Thread(
-                target=self.ensure_tunnel_for_token,
-                kwargs={"wait_timeout": 0.0},
-                name="tchiko-cf-sync",
-                daemon=True,
-            ).start()
+        # Both tunnel reconciliation and public_config's token-presence
+        # lookup can touch SQLite. Neither belongs on a GTK save callback.
+        sync_tunnel = self._server is not None and self._tunnel_enabled_override is None
+        if self._active is None and not sync_tunnel:
+            return
+
+        def _sync() -> None:
+            if self._active is not None:
+                self._schedule_send({"type": "config_updated", "config": self._public_config(data)})
+            if sync_tunnel and not self._stopping.is_set():
+                self.ensure_tunnel_for_token(wait_timeout=0.0)
+
+        threading.Thread(target=_sync, name="tchiko-cf-sync", daemon=True).start()
 
     def _on_experiences_changed(self, _event: str, _exp: Any) -> None:
         self._schedule_send({"type": "experiences_sync", **self._build_experiences_payload()})
@@ -825,6 +903,7 @@ class RemoteControlService:
             self._screen_subscribed = False
             self._last_screen_hash = ""
             self._live_tts_epoch += 1
+            self._last_rc_utterance_gen = 0
         if previous is not None and previous is not client:
             try:
                 await self._send_encrypted(
@@ -1301,14 +1380,32 @@ class RemoteControlService:
         client_transcript = str(msg.get("client_transcript") or "").strip()
         speak_on_host = bool(msg.get("speak_on_host", False))
 
+        raw_gen = msg.get("utterance_gen")
+        if raw_gen is not None:
+            try:
+                gen = int(raw_gen)
+            except (TypeError, ValueError):
+                gen = 0
+            if gen > 0:
+                last_gen = int(getattr(self, "_last_rc_utterance_gen", 0) or 0)
+                if last_gen and gen <= last_gen:
+                    return
+                self._last_rc_utterance_gen = gen
+
         self._live_tts_epoch += 1
         my_epoch = self._live_tts_epoch
-        ve, _lm = self._ensure_voice_and_live()
+        ve, lm = self._ensure_voice_and_live()
 
         await self._send_encrypted(
             client,
             {"type": "live_voice_stage", "utterance_id": uid, "stage": "transcribing", "detail": "Transcribing…"},
         )
+        warm_fn = getattr(self.engine, "warm_antigravity_session", None)
+        if callable(warm_fn):
+            try:
+                warm_fn()
+            except Exception:
+                pass
 
         raw_text = ""
         if wav_b64 and len(wav_b64) <= 6_000_000:
@@ -1364,19 +1461,107 @@ class RemoteControlService:
                 )
             return
         if ctrl == "repeat_last":
+            if my_epoch != self._live_tts_epoch or client.ws.closed:
+                return
             last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
             await self._stream_rc_tts_async(client, last, uid, my_epoch, speak_on_host=speak_on_host)
             return
 
-        # 2. Classify casual talk vs actionable task
+        if my_epoch != self._live_tts_epoch or client.ws.closed:
+            return
+
+        # 2. Live Safety Guardrails: CorrectionWindow, VerbalConfirmGate, KillSwitch
+        confirm_gate, kill_switch, upgrade = self._live_guardrails(lm)
+        confirmed_destructive = False
+        if upgrade is not None:
+            try:
+                corrected = upgrade.observe_correction(text)
+            except Exception:
+                corrected = None
+            if corrected:
+                self._live_tts_epoch += 1
+                cancel_epoch = self._live_tts_epoch
+                self.engine.stop_desktop_control()
+                ve.stop_speaking()
+                await self._stream_rc_tts_async(
+                    client, "Okay, I'll undo that.", uid, cancel_epoch, speak_on_host=speak_on_host
+                )
+                return
+
+        resolved = confirm_gate.resolve(text)
+        if resolved == "deny":
+            await self._stream_rc_tts_async(
+                client, "Cancelled.", uid, my_epoch, speak_on_host=speak_on_host
+            )
+            return
+        if resolved == "confirm":
+            pending = confirm_gate.take_confirmed()
+            if pending:
+                text = pending
+                confirmed_destructive = True
+
+        gate = guard_action(text, confirmed=confirmed_destructive, kill=kill_switch)
+        if gate == "confirm":
+            confirm_prompt = confirm_gate.request(text)
+            # Keep the first RC TTS chunk self-contained with confirmation wording.
+            rc_confirm_prompt = confirm_prompt.replace(". Say yes to confirm", " — say yes to confirm")
+            # Destructive confirmation prompts must stay audible even when silent_actions is True.
+            await self._stream_rc_tts_async(
+                client, rc_confirm_prompt, uid, my_epoch, speak_on_host=speak_on_host
+            )
+            return
+        if gate == "abort":
+            da = getattr(self.engine, "desktop_agent", None)
+            if da is not None and hasattr(da, "_confirmed_destructive"):
+                da._confirmed_destructive = False
+            await self._stream_rc_tts_async(
+                client, "Stopped.", uid, my_epoch, speak_on_host=speak_on_host
+            )
+            return
+
+        if upgrade is not None:
+            try:
+                upgrade.on_final_turn()
+                upgrade.flash_reticle(text[:40] or "target")
+                upgrade.speech_timer.mark_classify()
+            except Exception:
+                pass
+
+        # 3. Direct-execute STT -> Antigravity fast path (default), deterministic desktop match,
+        #    and explicit casual / brief / NOCA opt-ins.
         history = list(self.engine.memory.get("history", []))
-        intent = await asyncio.to_thread(ve.classify_voice_turn, text, history)
+        is_matched = matched_live_desktop_command(text)
+        wants_brief = wants_live_brief_or_followup(text)
+        explicit_casual = is_live_casual_talk(text)
+        direct_cfg = direct_execute_enabled(self.config.data)
+        live_cfg = (self.config.data or {}).get("live_mode") or {}
+        noca_cfg = str(live_cfg.get("command_path") or "").strip().lower() == "noca"
+
+        from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+
+        noca_opt_in = noca_cfg or noca_experiment_enabled()
+        use_direct = should_use_direct_live_fast_path(self.config.data, text)
+        if noca_opt_in:
+            use_direct = False
+
+        intent = "task"
+        if not is_matched:
+            if explicit_casual:
+                intent = "talk"
+            elif not direct_cfg and not wants_brief:
+                # Only invoke the LLM voice-turn classifier when direct_execute is explicitly disabled.
+                intent = await asyncio.to_thread(ve.classify_voice_turn, text, history)
+                if my_epoch != self._live_tts_epoch or client.ws.closed:
+                    return
+
         if intent == "talk":
             await self._send_encrypted(
                 client,
                 {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Replying…"},
             )
             reply = await asyncio.to_thread(ve.stream_casual_reply, text, lambda _tok: None, history, 3.0)
+            if my_epoch != self._live_tts_epoch or client.ws.closed:
+                return
             if reply:
                 self.engine.record_turn("user", text)
                 self.engine.record_turn("assistant", reply)
@@ -1392,18 +1577,20 @@ class RemoteControlService:
                         "ts": _now_hm(),
                     },
                 )
-                await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
+                if should_speak_casual_talk(self.config.data):
+                    await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
+                else:
+                    await self._send_encrypted(
+                        client,
+                        {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Done"},
+                    )
                 return
 
-        # 3. Optional NOCA path for unmatched tasks only
-        from tchiko.voice_engine import matched_live_desktop_command
-
-        offer_noca = intent != "talk" and not matched_live_desktop_command(text)
+        # 4. Optional NOCA path for unmatched tasks only when explicitly opted in
+        offer_noca = bool(noca_opt_in and intent != "talk" and not is_matched)
         if offer_noca:
             try:
-                from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
-
-                if noca_experiment_enabled() and my_epoch == self._live_tts_epoch:
+                if my_epoch == self._live_tts_epoch:
                     if not await self._wait_for_live_busy_slot(my_epoch):
                         return
                     if self._busy:
@@ -1451,9 +1638,20 @@ class RemoteControlService:
                                     "ts": _now_hm(),
                                 },
                             )
-                            await self._stream_rc_tts_async(
-                                client, spoken, uid, my_epoch, speak_on_host=speak_on_host
-                            )
+                            if wants_brief or should_speak_live_action(self.config.data, "speak_completions"):
+                                await self._stream_rc_tts_async(
+                                    client, spoken, uid, my_epoch, speak_on_host=speak_on_host
+                                )
+                            else:
+                                await self._send_encrypted(
+                                    client,
+                                    {
+                                        "type": "live_voice_stage",
+                                        "utterance_id": uid,
+                                        "stage": "idle",
+                                        "detail": "Done",
+                                    },
+                                )
                         except Exception:
                             # The NOCA task already ran; do not start the local agent for the same transcript.
                             pass
@@ -1464,25 +1662,12 @@ class RemoteControlService:
                 # NOCA could not take the command, so the current agent path can continue.
                 pass
 
-        # 4. Actionable task (or fallback if local casual model is offline) -> full agent pipeline
+        # 5. Direct / full Antigravity agent execution
         if not await self._wait_for_live_busy_slot(my_epoch):
             return
-        if self._busy:
-            await self._send_encrypted(
-                client,
-                {
-                    "type": "live_voice_stage",
-                    "utterance_id": uid,
-                    "stage": "busy",
-                    "detail": "Still finishing previous task…",
-                },
-            )
+        if my_epoch != self._live_tts_epoch or client.ws.closed:
             return
 
-        await self._send_encrypted(
-            client,
-            {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Working on it…"},
-        )
         await self._handle_remote_prompt(
             client,
             text,
@@ -1490,6 +1675,9 @@ class RemoteControlService:
             utterance_id=uid,
             tts_epoch=my_epoch,
             speak_on_host=speak_on_host,
+            live_direct=use_direct,
+            wants_brief=wants_brief,
+            confirmed_destructive=confirmed_destructive,
         )
 
     # ── Client command handlers ──────────────────────────────────────────────
@@ -1794,6 +1982,9 @@ class RemoteControlService:
         if mtype == "live_stop_control":
             self._live_tts_epoch += 1
             self.engine.stop_desktop_control()
+            da = getattr(self.engine, "desktop_agent", None)
+            if da is not None and hasattr(da, "_confirmed_destructive"):
+                da._confirmed_destructive = False
             if self._voice_engine is not None:
                 self._voice_engine.stop_speaking()
             await self._send_encrypted(client, {"type": "live_tts_stop"})
@@ -1879,6 +2070,24 @@ class RemoteControlService:
             self.revoke_pairing()
             return
 
+    @staticmethod
+    def _can_invoke_desktop_run_goal(prompt: str, *, live_direct: bool = False) -> bool:
+        """True when TchikoAgentEngine.process_prompt_async can invoke desktop_agent.run_goal."""
+        clean = (prompt or "").strip()
+        if not clean:
+            return False
+        low = clean.lower()
+        if low.startswith("/desktop ") or low.startswith("/use "):
+            return True
+        if not matched_live_desktop_command(clean):
+            return False
+        if not live_direct:
+            return True
+        from ..desktop_agent import try_instant_desktop_action
+        from ..live_mode import detect_execution_mode
+
+        return detect_execution_mode(clean) == "mouse" or try_instant_desktop_action(clean) is not None
+
     async def _handle_remote_prompt(
         self,
         client: ActiveClient,
@@ -1887,13 +2096,38 @@ class RemoteControlService:
         utterance_id: str = "",
         tts_epoch: Optional[int] = None,
         speak_on_host: bool = False,
+        live_direct: Optional[bool] = None,
+        wants_brief: Optional[bool] = None,
+        confirmed_destructive: bool = False,
     ) -> None:
         if self._busy:
-            await self._send_encrypted(
-                client,
-                {"type": "error", "message": "Tchiko is still working on the previous request."},
-            )
+            if from_live_voice:
+                await self._send_encrypted(
+                    client,
+                    {
+                        "type": "live_voice_stage",
+                        "utterance_id": utterance_id,
+                        "stage": "busy",
+                        "detail": "Still finishing previous task…",
+                    },
+                )
+            else:
+                await self._send_encrypted(
+                    client,
+                    {"type": "error", "message": "Tchiko is still working on the previous request."},
+                )
             return
+
+        eff_live_direct = (
+            (should_use_direct_live_fast_path(self.config.data, prompt) if from_live_voice else False)
+            if live_direct is None
+            else bool(live_direct)
+        )
+        eff_wants_brief = (
+            (wants_live_brief_or_followup(prompt) if from_live_voice else False)
+            if wants_brief is None
+            else bool(wants_brief)
+        )
 
         self._busy = True
         self._noca_busy_epoch = None
@@ -1901,117 +2135,164 @@ class RemoteControlService:
         self._reply_tools = 0
         self._agent_status = "thinking"
 
-        await self._send_encrypted(
-            client,
-            {"type": "chat_user", "text": prompt, "source": "live" if from_live_voice else "remote", "ts": _now_hm()},
-        )
-        await self._send_encrypted(client, {"type": "reply_start", "ts": _now_hm()})
+        da = getattr(self.engine, "desktop_agent", None)
 
-        if self._on_remote_prompt_mirror is not None:
+        def _clear_confirmed_destructive() -> None:
+            if da is not None and hasattr(da, "_confirmed_destructive"):
+                da._confirmed_destructive = False
+
+        try:
+            if from_live_voice:
+                await self._send_encrypted(
+                    client,
+                    {
+                        "type": "live_voice_stage",
+                        "utterance_id": utterance_id,
+                        "stage": "thinking",
+                        "detail": "Working on it…",
+                    },
+                )
+            await self._send_encrypted(
+                client,
+                {"type": "chat_user", "text": prompt, "source": "live" if from_live_voice else "remote", "ts": _now_hm()},
+            )
+            await self._send_encrypted(client, {"type": "reply_start", "ts": _now_hm()})
+
+            if self._on_remote_prompt_mirror is not None:
+                try:
+                    self._on_remote_prompt_mirror("prompt", prompt)
+                except Exception:
+                    pass
+
+            def on_thought(thought: str) -> None:
+                ts = _now_hms()
+                self._activity.append({"ts": ts, "kind": "think", "text": thought})
+                self._schedule_send({"type": "thought", "text": thought, "ts": ts})
+
+            def on_tool_call(name: str, args: str) -> None:
+                ts = _now_hms()
+                self._reply_tools += 1
+                self._activity.append({"ts": ts, "kind": "tool", "text": f"{name}  {args}"})
+                self._schedule_send({"type": "tool_call", "name": name, "args": args, "ts": ts})
+
+            def on_phase(phase: str, text: str) -> None:
+                ts = _now_hms()
+                self._activity.append({"ts": ts, "kind": phase.lower(), "text": text})
+                self._schedule_send({"type": "phase", "phase": phase, "text": text, "ts": ts})
+
+            def on_clarification(payload: Dict[str, Any]) -> None:
+                self._schedule_send({"type": "clarification_needed", **payload})
+
+            def on_experience_event(payload: Dict[str, Any]) -> None:
+                self._schedule_send({"type": "experience_event", **payload})
+
+            def on_token(tok: str) -> None:
+                self._schedule_send({"type": "token", "text": tok})
+
+            def on_state(st: str) -> None:
+                self._agent_status = st
+                self._agent_mood = st
+                if self._on_remote_mood is not None:
+                    try:
+                        self._on_remote_mood(st)
+                    except Exception:
+                        pass
+                self._schedule_send({"type": "agent_state", "state": st, "mood": st})
+
+            def on_approval(cmd: str, approve_cb: Callable[[], None], deny_cb: Callable[[], None]) -> None:
+                req_id = secrets.token_hex(6)
+                self._pending_approvals[req_id] = (cmd, approve_cb, deny_cb)
+                self._agent_status = "alert"
+                self._schedule_send({"type": "approval_needed", "id": req_id, "command": cmd})
+
+            def on_complete(full_text: str) -> None:
+                _clear_confirmed_destructive()
+                elapsed = round(time.monotonic() - self._reply_started, 2)
+                self._busy = False
+                self._agent_status = "idle"
+                self._agent_mood = "happy"
+                if self._on_remote_mood is not None:
+                    try:
+                        self._on_remote_mood("happy")
+                    except Exception:
+                        pass
+                self._schedule_send(
+                    {
+                        "type": "reply_complete",
+                        "text": full_text,
+                        "tools": self._reply_tools,
+                        "elapsed_sec": elapsed,
+                        "cwd": self._display_cwd(),
+                        "ts": _now_hm(),
+                        "from_live_voice": from_live_voice,
+                    }
+                )
+                if from_live_voice and full_text.strip():
+                    loop = self._loop
+                    eff_epoch = self._live_tts_epoch if tts_epoch is None else tts_epoch
+                    if loop is not None and loop.is_running() and eff_epoch == self._live_tts_epoch:
+                        async def _speak_summary() -> None:
+                            ve, _lm = self._ensure_voice_and_live()
+                            speak_summary = bool(
+                                eff_wants_brief or should_speak_live_action(self.config.data, "speak_completions")
+                            )
+                            if not speak_summary:
+                                await self._send_encrypted(
+                                    client,
+                                    {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                                )
+                                return
+                            summary = await asyncio.to_thread(ve.generate_done_summary, prompt, full_text)
+                            if summary and eff_epoch == self._live_tts_epoch:
+                                await self._stream_rc_tts_async(
+                                    client,
+                                    summary,
+                                    utterance_id or "reply",
+                                    eff_epoch,
+                                    speak_on_host=speak_on_host,
+                                )
+                            elif eff_epoch == self._live_tts_epoch and not client.ws.closed:
+                                await self._send_encrypted(
+                                    client,
+                                    {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                                )
+
+                        asyncio.run_coroutine_threadsafe(_speak_summary(), loop)
+
+            extra_kwargs: Dict[str, Any] = {}
             try:
-                self._on_remote_prompt_mirror("prompt", prompt)
-            except Exception:
+                sig = inspect.signature(self.engine.process_prompt_async)
+                if "live_direct" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    extra_kwargs["live_direct"] = eff_live_direct
+                if "on_tchiko_response" in sig.parameters:
+                    extra_kwargs["on_tchiko_response"] = lambda _r: None
+            except (TypeError, ValueError):
                 pass
 
-        def on_thought(thought: str) -> None:
-            ts = _now_hms()
-            self._activity.append({"ts": ts, "kind": "think", "text": thought})
-            self._schedule_send({"type": "thought", "text": thought, "ts": ts})
+            if confirmed_destructive and self._can_invoke_desktop_run_goal(prompt, live_direct=eff_live_direct):
+                if da is not None and hasattr(da, "confirm_destructive"):
+                    da.confirm_destructive()
 
-        def on_tool_call(name: str, args: str) -> None:
-            ts = _now_hms()
-            self._reply_tools += 1
-            self._activity.append({"ts": ts, "kind": "tool", "text": f"{name}  {args}"})
-            self._schedule_send({"type": "tool_call", "name": name, "args": args, "ts": ts})
-
-        def on_phase(phase: str, text: str) -> None:
-            ts = _now_hms()
-            self._activity.append({"ts": ts, "kind": phase.lower(), "text": text})
-            self._schedule_send({"type": "phase", "phase": phase, "text": text, "ts": ts})
-
-        def on_clarification(payload: Dict[str, Any]) -> None:
-            self._schedule_send({"type": "clarification_needed", **payload})
-
-        def on_experience_event(payload: Dict[str, Any]) -> None:
-            self._schedule_send({"type": "experience_event", **payload})
-
-        def on_token(tok: str) -> None:
-            self._schedule_send({"type": "token", "text": tok})
-
-        def on_state(st: str) -> None:
-            self._agent_status = st
-            self._agent_mood = st
-            if self._on_remote_mood is not None:
-                try:
-                    self._on_remote_mood(st)
-                except Exception:
-                    pass
-            self._schedule_send({"type": "agent_state", "state": st, "mood": st})
-
-        def on_approval(cmd: str, approve_cb: Callable[[], None], deny_cb: Callable[[], None]) -> None:
-            req_id = secrets.token_hex(6)
-            self._pending_approvals[req_id] = (cmd, approve_cb, deny_cb)
-            self._agent_status = "alert"
-            self._schedule_send({"type": "approval_needed", "id": req_id, "command": cmd})
-
-        def on_complete(full_text: str) -> None:
-            elapsed = round(time.monotonic() - self._reply_started, 2)
+            self.engine.process_prompt_async(
+                prompt=prompt,
+                on_thought=on_thought,
+                on_tool_call=on_tool_call,
+                on_token=on_token,
+                on_complete=on_complete,
+                on_state_change=on_state,
+                on_approval_needed=on_approval,
+                on_clarification_needed=on_clarification,
+                on_experience_event=on_experience_event,
+                on_phase=on_phase,
+                **extra_kwargs,
+            )
+        except Exception:
+            _clear_confirmed_destructive()
             self._busy = False
             self._agent_status = "idle"
-            self._agent_mood = "happy"
-            if self._on_remote_mood is not None:
-                try:
-                    self._on_remote_mood("happy")
-                except Exception:
-                    pass
-            self._schedule_send(
-                {
-                    "type": "reply_complete",
-                    "text": full_text,
-                    "tools": self._reply_tools,
-                    "elapsed_sec": elapsed,
-                    "cwd": self._display_cwd(),
-                    "ts": _now_hm(),
-                    "from_live_voice": from_live_voice,
-                }
-            )
-            if from_live_voice and full_text.strip():
-                loop = self._loop
-                eff_epoch = self._live_tts_epoch if tts_epoch is None else tts_epoch
-                if loop is not None and loop.is_running() and eff_epoch == self._live_tts_epoch:
-                    async def _speak_summary() -> None:
-                        ve, _lm = self._ensure_voice_and_live()
-                        voice_cfg = self.config.data.get("voice", {})
-                        if not bool(voice_cfg.get("speak_completions", True)):
-                            await self._send_encrypted(
-                                client,
-                                {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
-                            )
-                            return
-                        summary = await asyncio.to_thread(ve.generate_done_summary, prompt, full_text)
-                        if summary and eff_epoch == self._live_tts_epoch:
-                            await self._stream_rc_tts_async(
-                                client,
-                                summary,
-                                utterance_id or "reply",
-                                eff_epoch,
-                                speak_on_host=speak_on_host,
-                            )
-
-                    asyncio.run_coroutine_threadsafe(_speak_summary(), loop)
-
-        self.engine.process_prompt_async(
-            prompt=prompt,
-            on_thought=on_thought,
-            on_tool_call=on_tool_call,
-            on_token=on_token,
-            on_complete=on_complete,
-            on_state_change=on_state,
-            on_approval_needed=on_approval,
-            on_clarification_needed=on_clarification,
-            on_experience_event=on_experience_event,
-            on_phase=on_phase,
-        )
+            raise
 
     def _apply_config_patch(self, patch: Dict[str, Any]) -> None:
         if "approve_all_system_permissions" in patch:
@@ -2107,6 +2388,10 @@ class RemoteControlService:
                 self.config.data.setdefault("voice", {})["enabled"] = live_enabled_patch
             if lmp.get("command_path") in ("current", "noca"):
                 live_cfg["command_path"] = str(lmp["command_path"])
+            if "silent_actions" in lmp:
+                live_cfg["silent_actions"] = bool(lmp["silent_actions"])
+            if "direct_execute" in lmp:
+                live_cfg["direct_execute"] = bool(lmp["direct_execute"])
 
         if isinstance(patch.get("voice"), dict):
             vp = patch["voice"]
@@ -2244,6 +2529,8 @@ class RemoteControlService:
             "live_mode": {
                 "enabled": live_on,
                 "command_path": str(lm.get("command_path") or "current"),
+                "silent_actions": bool(lm.get("silent_actions", True)),
+                "direct_execute": bool(lm.get("direct_execute", True)),
             },
             "voice": {
                 "enabled": live_on,
@@ -2252,11 +2539,11 @@ class RemoteControlService:
                 "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
                 "vllm_tts_url": configured_vllm_tts_url(vc),
-                "speak_acknowledgements": bool(vc.get("speak_acknowledgements", True)),
+                "speak_acknowledgements": bool(vc.get("speak_acknowledgements", False)),
                 "wake_word_only": bool(vc.get("wake_word_only", False)),
                 "barge_in": bool(vc.get("barge_in", True)),
-                "speak_progress": bool(vc.get("speak_progress", True)),
-                "speak_completions": bool(vc.get("speak_completions", True)),
+                "speak_progress": bool(vc.get("speak_progress", False)),
+                "speak_completions": bool(vc.get("speak_completions", False)),
                 "stream_tts": bool(vc.get("stream_tts", True)),
             },
             "desktop_control": {

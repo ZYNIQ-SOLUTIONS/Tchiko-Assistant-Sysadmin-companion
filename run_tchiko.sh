@@ -159,13 +159,15 @@ hf_model_cached() {
     return 1
 }
 
+LAST_BG_PID=""
 start_logged() {
     local name="$1"
     shift
     local log="$LOG_DIR/${name}.log"
     echo "[service] Starting $name (log: $log)"
     nohup "$@" >>"$log" 2>&1 &
-    echo "[service] $name pid $!"
+    LAST_BG_PID=$!
+    echo "[service] $name pid $LAST_BG_PID"
 }
 
 ensure_local_services() {
@@ -205,9 +207,48 @@ ensure_local_services() {
         return 0
     fi
 
+    # Avoid launching several heavyweight Python workers that vLLM will
+    # immediately reject on a full GPU. Leave ambiguous devices to vLLM.
+    local gpu_free="" gpu_total="" gpu_checked=0
+    local prev_vllm_port="" prev_vllm_pid=""
+
+    check_gpu_budget() {
+        local label="$1" percent="$2"
+        if [[ $gpu_checked == 0 && ${CUDA_VISIBLE_DEVICES-0} == 0 ]]; then
+            gpu_checked=1
+            local memory
+            if memory="$(timeout 1s nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null)" &&
+                [[ $memory =~ ^([0-9]+),[[:blank:]]*([0-9]+)$ ]]; then
+                gpu_free="${BASH_REMATCH[1]}"
+                gpu_total="${BASH_REMATCH[2]}"
+            fi
+        fi
+        if [[ -n $gpu_total && $gpu_total -gt 0 ]]; then
+            local required=$(( (gpu_total * percent + 99) / 100 ))
+            if (( gpu_free < required )); then
+                echo "[warn] Skipping $label: $gpu_free MiB of GPU memory available, $required MiB requested."
+                return 1
+            fi
+            gpu_free=$((gpu_free - required))
+        fi
+        return 0
+    }
+
+    wait_for_prev_vllm() {
+        [[ -n $prev_vllm_port && $prev_vllm_pid =~ ^[0-9]+$ ]] || return 0
+        local waited=0 max_wait="${TCHIKO_VLLM_STAGGER_SECONDS:-60}"
+        while (( waited < max_wait )); do
+            if port_open 127.0.0.1 "$prev_vllm_port" || ! kill -0 "$prev_vllm_pid" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+    }
+
     start_vllm_if_cached() {
-        local label="$1" port="$2" repo="$3"
-        shift 3
+        local label="$1" port="$2" repo="$3" percent="$4"
+        shift 4
         if port_open 127.0.0.1 "$port"; then
             echo "[check] $label already listening on :$port."
             return 0
@@ -220,14 +261,61 @@ ensure_local_services() {
             echo "[check] $label weights cached for $repo; server is not running on :$port."
             return 0
         fi
+        if ! check_gpu_budget "$label" "$percent"; then
+            return 0
+        fi
+        wait_for_prev_vllm
+        LAST_BG_PID=""
         start_logged "live-${label}" env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-            vllm serve "$repo" --host 127.0.0.1 --port "$port" --trust-remote-code "$@"
+            vllm serve "$repo" --host 127.0.0.1 --port "$port" --trust-remote-code \
+            --gpu-memory-utilization "$(printf '0.%02d' "$percent")" "$@"
+        prev_vllm_port="$port"
+        prev_vllm_pid="${LAST_BG_PID:-}"
     }
 
-    start_vllm_if_cached stt 8002 "ibm-granite/granite-speech-5.0-470m-turboctc" --enable-prefix-caching --gpu-memory-utilization 0.12
-    start_vllm_if_cached tts 8003 "FunAudioLLM/Fun-CosyVoice3-0.5B-2512" --gpu-memory-utilization 0.12
-    start_vllm_if_cached vlm 8004 "LiquidAI/LFM2.5-VL-3B" --enable-prefix-caching --gpu-memory-utilization 0.18
-    start_vllm_if_cached verify 8005 "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" --gpu-memory-utilization 0.08
+    # Prefer the dedicated granite-stt-server for GraniteSpeech5ForCTC; vLLM
+    # V1 rejects its forward signature (missing input_ids).
+    if port_open 127.0.0.1 8002; then
+        echo "[check] stt already listening on :8002."
+    elif ! hf_model_cached "ibm-granite/granite-speech-5.0-470m-turboctc"; then
+        echo "[warn] stt weights for ibm-granite/granite-speech-5.0-470m-turboctc are not cached. Not downloading. Start is skipped; Tchiko will continue."
+    elif [ "$start_servers" -ne 1 ]; then
+        echo "[check] stt weights cached for ibm-granite/granite-speech-5.0-470m-turboctc; server is not running on :8002."
+    elif command -v granite-stt-server >/dev/null 2>&1; then
+        if check_gpu_budget stt 12; then
+            start_logged live-stt env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+                granite-stt-server --model "ibm-granite/granite-speech-5.0-470m-turboctc" --host 127.0.0.1 --port 8002
+        fi
+    elif [ "${TCHIKO_ENABLE_VLLM_STT:-0}" -eq 1 ]; then
+        start_vllm_if_cached stt 8002 "ibm-granite/granite-speech-5.0-470m-turboctc" 12 --enable-prefix-caching
+    else
+        echo "[warn] Skipping live-stt: granite-stt-server is not installed and GraniteSpeech5ForCTC is incompatible with vLLM."
+    fi
+
+    # Prefer the dedicated cosyvoice-server for CosyVoice3; vLLM rejects its
+    # Qwen2ForCausalLM checkpoint layout (missing 'input_embedding').
+    if port_open 127.0.0.1 8003; then
+        echo "[check] tts already listening on :8003."
+    elif ! hf_model_cached "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"; then
+        echo "[warn] tts weights for FunAudioLLM/Fun-CosyVoice3-0.5B-2512 are not cached. Not downloading. Start is skipped; Tchiko will continue."
+    elif [ "$start_servers" -ne 1 ]; then
+        echo "[check] tts weights cached for FunAudioLLM/Fun-CosyVoice3-0.5B-2512; server is not running on :8003."
+    elif command -v cosyvoice-server >/dev/null 2>&1; then
+        if check_gpu_budget tts 12; then
+            local tts_args=(cosyvoice-server --model "FunAudioLLM/Fun-CosyVoice3-0.5B-2512" --host 127.0.0.1 --port 8003)
+            if [ -f "$sample" ]; then
+                tts_args+=(--prompt-wav "$sample")
+            fi
+            start_logged live-tts env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "${tts_args[@]}"
+        fi
+    else
+        echo "[warn] Skipping live-tts: cosyvoice-server is not installed and vLLM cannot load Fun-CosyVoice3-0.5B-2512."
+    fi
+
+    # Right-sized VRAM budgets + --enforce-eager --max-model-len 2048 so
+    # LFM2.5-VL-3B (5.83 GiB weights) and SmolVLM2 (0.49 GiB) fit alongside TTS.
+    start_vllm_if_cached vlm 8004 "LiquidAI/LFM2.5-VL-3B" 45 --max-model-len 2048 --enforce-eager --enable-prefix-caching
+    start_vllm_if_cached verify 8005 "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" 15 --max-model-len 2048 --enforce-eager
 }
 
 CHECK_ONLY=0
@@ -251,7 +339,7 @@ esac
 
 export DISPLAY="${DISPLAY:-:0}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
-# Force GDK x11 backend fallback if needed so window positioning & always-on-top work across Ubuntu Wayland/X11
-export GDK_BACKEND="${GDK_BACKEND:-x11,wayland}"
+# Prefer native Wayland on Wayland sessions to avoid XWayland/Mutter frame-counter stalls; fall back to X11.
+export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
 
 exec "$VENV_PYTHON" "$SCRIPT_DIR/main.py" "$@"

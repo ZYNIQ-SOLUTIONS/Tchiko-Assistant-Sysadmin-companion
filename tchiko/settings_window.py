@@ -88,6 +88,7 @@ class TchikoSettingsWindow(Gtk.Window):
         self.on_open_environment = on_open_environment
         self._updating_ui = False
         self._installing_cf = False
+        self._cf_probe_pending = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
         self._nav_buttons: Dict[str, Gtk.RadioButton] = {}
@@ -98,12 +99,15 @@ class TchikoSettingsWindow(Gtk.Window):
         self.get_style_context().add_class("tchiko-window")
         self.set_default_size(820, 640)
         self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_keep_above(True)
+        self.set_keep_above(False)
         self.connect("delete-event", self._on_delete_event)
 
         self._build_ui()
         self.config.subscribe(self._sync_from_config)
         self._sync_from_config(self.config.data)
+        self.get_titlebar().show_all()
+        self.get_child().show_all()
+        self.open_page("access")
 
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
         if self._save_timer_id:
@@ -147,6 +151,11 @@ class TchikoSettingsWindow(Gtk.Window):
         root.get_style_context().add_class("tchiko-root")
 
         self.stack = Gtk.Stack()
+        # Keep controls available for config sync, but only style and measure
+        # each page on its first visit, not all five on every window open.
+        self.stack.set_homogeneous(False)
+        self.stack.set_no_show_all(True)
+        self.stack.show()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(140)
 
@@ -169,7 +178,7 @@ class TchikoSettingsWindow(Gtk.Window):
             row.pack_start(ui.icon(icon_name, 16), False, False, 0)
             row.pack_start(Gtk.Label(label=title, xalign=0.0), True, True, 0)
             btn.add(row)
-            btn.connect("toggled", lambda b, pid=page_id: b.get_active() and self.stack.set_visible_child_name(pid))
+            btn.connect("toggled", lambda b, pid=page_id: b.get_active() and self.open_page(pid))
             self._nav_buttons[page_id] = btn
             sidebar.pack_start(btn, False, False, 0)
 
@@ -524,6 +533,13 @@ class TchikoSettingsWindow(Gtk.Window):
             test_v_btn.connect("clicked", lambda *_: self.on_test_voice())
             voice_box.pack_start(test_v_btn, False, False, 0)
         self._row(voice, "Voice", "Choose from 40 voices across 20 languages", voice_box)
+        self.live_silent_actions_switch = self._switch()
+        self._row(
+            voice,
+            "Direct action mode (silent actions)",
+            "Take action immediately with no spoken greeting, ack, progress, or completion reply (casual talk and safety confirmations still speak)",
+            self.live_silent_actions_switch,
+        )
         self.voice_ack_switch = self._switch()
         self._row(voice, "Speak start acknowledgements", "Respond warmly before starting a task", self.voice_ack_switch)
         self.voice_wake_switch = self._switch()
@@ -581,8 +597,16 @@ class TchikoSettingsWindow(Gtk.Window):
     def open_page(self, page_id: str) -> None:
         """Switch the settings window to a specific sidebar page (e.g. `'remote'`)."""
         btn = self._nav_buttons.get(page_id)
-        if btn is not None:
+        if btn is None:
+            return
+        if not btn.get_active():
             btn.set_active(True)
+            return
+        child = self.stack.get_child_by_name(page_id)
+        if not child.get_visible():
+            child.show_all()
+        if page_id == "remote":
+            self._refresh_cf_binary_status()
         self.stack.set_visible_child_name(page_id)
 
     def _build_remote_page(self) -> Gtk.Widget:
@@ -707,11 +731,26 @@ class TchikoSettingsWindow(Gtk.Window):
             bin_box,
             "utilities-terminal-symbolic",
         )
-        self._refresh_cf_binary_status()
         return page
 
     def _refresh_cf_binary_status(self) -> None:
-        bin_path = find_cloudflared()
+        if self._cf_probe_pending:
+            return
+        self._cf_probe_pending = True
+
+        def _worker() -> None:
+            try:
+                path = find_cloudflared()
+            except OSError:
+                path = None
+            GLib.idle_add(self._apply_cf_binary_status, path)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-cf-probe").start()
+
+    def _apply_cf_binary_status(self, bin_path: Optional[str]) -> None:
+        self._cf_probe_pending = False
+        if self.cf_bin_lbl.get_parent() is None:
+            return
         if bin_path:
             self.cf_bin_lbl.set_text(f"Installed ({bin_path})")
             self.cf_install_btn.set_no_show_all(True)
@@ -832,6 +871,14 @@ class TchikoSettingsWindow(Gtk.Window):
         return box
 
     # ── Config sync ──────────────────────────────────────────────────────────
+    def sync_live_switch(self) -> None:
+        """Mirror a tray/chat/ghost toggle without initiating another save."""
+        self._updating_ui = True
+        try:
+            self.voice_enabled_switch.set_active(want_live_runtime(self.config.data))
+        finally:
+            self._updating_ui = False
+
     def _sync_from_config(self, data: Dict[str, Any]) -> None:
         if threading.current_thread() is not threading.main_thread():
             GLib.idle_add(self._sync_from_config, data)
@@ -913,11 +960,16 @@ class TchikoSettingsWindow(Gtk.Window):
                 self.vllm_tts_url_entry.set_text(saved_vtts)
             self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "ibm-granite/granite-speech-5.0-470m-turboctc")))
             self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
-            self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", True)))
+            silent_actions = bool(live_cfg.get("silent_actions", True))
+            self.live_silent_actions_switch.set_active(silent_actions)
+            self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", False)))
+            self.voice_ack_switch.set_sensitive(not silent_actions)
             self.voice_wake_switch.set_active(bool(voice_cfg.get("wake_word_only", False)))
             self.voice_barge_switch.set_active(bool(voice_cfg.get("barge_in", True)))
-            self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", True)))
-            self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", True)))
+            self.voice_progress_switch.set_active(bool(voice_cfg.get("speak_progress", False)))
+            self.voice_progress_switch.set_sensitive(not silent_actions)
+            self.voice_done_switch.set_active(bool(voice_cfg.get("speak_completions", False)))
+            self.voice_done_switch.set_sensitive(not silent_actions)
             dc_cfg = data.get("desktop_control", {})
             self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "LiquidAI/LFM2.5-VL-3B")))
             self.desktop_backend_combo.set_active_id(str(dc_cfg.get("backend", "auto")))
@@ -927,12 +979,9 @@ class TchikoSettingsWindow(Gtk.Window):
             self.vision_steps_scale.set_value(float(dc_cfg.get("max_steps", 10)))
 
             cf_cfg = (data.get("remote") or {}).get("cloudflare_tunnel") or {}
+            # ConfigManager already overlays stored secrets on load/save.
+            # Do not open SQLite again from a GTK config callback.
             saved_tok = str(cf_cfg.get("tunnel_token") or "").strip()
-            if not saved_tok:
-                try:
-                    saved_tok = self.config.env_store.get("cloudflare_tunnel_token")
-                except Exception:
-                    saved_tok = ""
             saved_pub = str(cf_cfg.get("public_url") or "").strip()
             # Never copy a stored token back into the entry.
             if not self.cf_token_entry.get_text():
@@ -956,8 +1005,6 @@ class TchikoSettingsWindow(Gtk.Window):
                 self.cf_hero_desc.set_text(
                     "No Cloudflare Tunnel token is set. Tchiko RC will use your local network address until you paste a token below."
                 )
-            self._refresh_cf_binary_status()
-
             self._update_value_labels()
         finally:
             self._updating_ui = False
@@ -1103,6 +1150,11 @@ class TchikoSettingsWindow(Gtk.Window):
         live_cfg = self.config.data.setdefault("live_mode", {})
         command_path = self.live_command_path_combo.get_active_id() or "current"
         live_cfg["command_path"] = command_path if command_path in ("current", "noca") else "current"
+        silent_actions = self.live_silent_actions_switch.get_active()
+        live_cfg["silent_actions"] = silent_actions
+        self.voice_ack_switch.set_sensitive(not silent_actions)
+        self.voice_progress_switch.set_sensitive(not silent_actions)
+        self.voice_done_switch.set_sensitive(not silent_actions)
         speech_path = self.speech_path_combo.get_active_id() or "local"
         voice_cfg["speech_path"] = speech_path if speech_path in ("local", "gemini") else "local"
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()

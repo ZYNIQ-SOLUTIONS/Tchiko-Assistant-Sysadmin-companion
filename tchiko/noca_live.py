@@ -50,6 +50,19 @@ _DOCUMENTED_COMMANDS = (
 _TERMINAL_STATES = {"completed", "succeeded", "failed", "stopped"}
 _APPROVAL_STATES = {"awaiting_feedback", "awaiting_input", "waiting", "requires_action"}
 _OCCUPIED_STATES = {"paused", "interrupted"}
+_PROBE_READY_TTL_SEC = 60.0
+_PROBE_MISSING_TTL_SEC = 15.0
+_settings_cache: Dict[str, Any] = {"path": "", "mtime": -1.0, "value": "current"}
+_probe_cache: Dict[str, Any] = {"key": None, "expires": 0.0, "value": None}
+
+
+def invalidate_noca_probe_cache() -> None:
+    """Clear cached NOCA runtime probe and settings command_path."""
+    _settings_cache["path"] = ""
+    _settings_cache["mtime"] = -1.0
+    _probe_cache["key"] = None
+    _probe_cache["expires"] = 0.0
+    _probe_cache["value"] = None
 
 
 def _env_flag(name: str) -> bool:
@@ -57,17 +70,24 @@ def _env_flag(name: str) -> bool:
 
 
 def _settings_command_path() -> str:
-    """Return ``live_mode.command_path`` from settings, or ``current``."""
+    """Return ``live_mode.command_path`` from settings (mtime-cached), or ``current``."""
     try:
         from .config_manager import CONFIG_PATH
 
+        path_str = str(CONFIG_PATH)
+        st = CONFIG_PATH.stat()
+        mtime = float(st.st_mtime)
+        if _settings_cache["path"] == path_str and _settings_cache["mtime"] == mtime:
+            return str(_settings_cache["value"])
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         live = data.get("live_mode") if isinstance(data, dict) else None
-        if isinstance(live, dict):
-            return str(live.get("command_path") or "current").strip().lower()
+        val = str(live.get("command_path") or "current").strip().lower() if isinstance(live, dict) else "current"
+        _settings_cache["path"] = path_str
+        _settings_cache["mtime"] = mtime
+        _settings_cache["value"] = val
+        return val
     except Exception:
         return "current"
-    return "current"
 
 
 def noca_experiment_enabled() -> bool:
@@ -174,13 +194,22 @@ def _run_noca(
             proc.communicate()
 
 
-def probe_noca_runtime() -> Dict[str, Any]:
+def probe_noca_runtime(*, use_cache: bool = True) -> Dict[str, Any]:
     """Inspect whether this host can run documented NOCA commands.
 
     Does not start a gateway, create a VM, or call a model provider.
+    Caches results briefly (15s when unavailable, 60s when ready) so live
+    voice commands never pay repeated subprocess probe latency.
     """
-    missing: List[str] = []
+    enabled = noca_experiment_enabled()
     binary = noca_bin()
+    sandbox = noca_sandbox()
+    cache_key = (enabled, binary or "", sandbox)
+    now = time.monotonic()
+    if use_cache and _probe_cache["key"] == cache_key and now < float(_probe_cache["expires"]) and _probe_cache["value"] is not None:
+        return dict(_probe_cache["value"])
+
+    missing: List[str] = []
     version = ""
     if not binary:
         missing.append("noca CLI (install from NVIDIA/NOCA releases)")
@@ -206,7 +235,6 @@ def probe_noca_runtime() -> Dict[str, Any]:
     ).strip():
         missing.append("cosign at /usr/bin/cosign, /usr/local/bin/cosign, or NOCA_COSIGN_BIN")
 
-    sandbox = noca_sandbox()
     if not sandbox:
         missing.append("TCHIKO_NOCA_SANDBOX (linked sandbox name for noca task start)")
 
@@ -220,17 +248,22 @@ def probe_noca_runtime() -> Dict[str, Any]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             missing.append(f"noca gateway status failed: {exc}")
 
-    return {
-        "enabled": noca_experiment_enabled(),
+    result = {
+        "enabled": enabled,
         "cli": binary or "",
         "version": version,
         "sandbox": sandbox,
         "gateway_status": gateway_status,
-        "ready": noca_experiment_enabled() and not missing,
+        "ready": enabled and not missing,
         "missing": missing,
         "documented_commands": list(_DOCUMENTED_COMMANDS),
         "speech": "NOCA has no STT or TTS API",
     }
+    ttl = _PROBE_READY_TTL_SEC if result["ready"] else _PROBE_MISSING_TTL_SEC
+    _probe_cache["key"] = cache_key
+    _probe_cache["expires"] = now + ttl
+    _probe_cache["value"] = result
+    return dict(result)
 
 
 @dataclass

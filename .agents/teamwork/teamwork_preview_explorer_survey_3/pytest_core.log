@@ -1,0 +1,258 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.7, pytest-9.2.0, pluggy-1.7.0 -- /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion
+configfile: pyproject.toml
+plugins: platformdirs-4.16.0, anyio-4.16.0, typeguard-4.4.2
+collecting ... collected 202 items
+
+tests/test_antigravity_fast_execution.py::TestConfigAndResolution::test_build_sdk_config_wires_thinking_level_and_capabilities PASSED [  0%]
+tests/test_antigravity_fast_execution.py::TestConfigAndResolution::test_default_settings_include_low_latency_agent_options PASSED [  0%]
+tests/test_antigravity_fast_execution.py::TestConfigAndResolution::test_resolve_thinking_and_cli_effort PASSED [  1%]
+tests/test_antigravity_fast_execution.py::TestConfigAndResolution::test_sdk_thinking_enum_falls_back_from_minimal_to_low PASSED [  1%]
+tests/test_antigravity_fast_execution.py::TestWarmAgySession::test_auto_downgrades_unsupported_none_effort_to_low PASSED [  2%]
+tests/test_antigravity_fast_execution.py::TestWarmAgySession::test_prewarm_async_initializes_before_first_turn PASSED [  2%]
+tests/test_antigravity_fast_execution.py::TestWarmAgySession::test_restarts_when_permissions_or_cwd_change PASSED [  3%]
+tests/test_antigravity_fast_execution.py::TestWarmAgySession::test_reuses_single_process_and_skips_briefing_on_turn_two PASSED [  3%]
+tests/test_antigravity_fast_execution.py::TestWarmSdkAgent::test_reuses_agent_across_turns_and_rebuilds_on_fingerprint_change PASSED [  4%]
+tests/test_antigravity_fast_execution.py::TestLiveModeWarmAndFastClassify::test_common_spoken_sysadmin_commands_skip_llm_classifier PASSED [  4%]
+tests/test_antigravity_fast_execution.py::TestLiveModeWarmAndFastClassify::test_live_mode_prewarms_agent_on_start_and_onset PASSED [  5%]
+tests/test_antigravity_fast_execution.py::TestLiveModeWarmAndFastClassify::test_noca_probe_cache_avoids_repeat_subprocess_calls PASSED [  5%]
+tests/test_live_direct_action.py::TestLiveSilentConfig::test_defaults_enable_silent_actions_and_disable_action_speech PASSED [  6%]
+tests/test_live_direct_action.py::TestLiveSilentConfig::test_silent_actions_off_restores_voice_switches PASSED [  6%]
+tests/test_live_direct_action.py::TestLiveSilentConfig::test_silent_actions_overrides_legacy_voice_switches PASSED [  7%]
+tests/test_live_direct_action.py::TestProbeAndSpeechBackoff::test_gemini_speech_caches_settings_and_circuit_breaks PASSED [  7%]
+tests/test_live_direct_action.py::TestProbeAndSpeechBackoff::test_negative_backoff_clears_on_success_and_invalidate PASSED [  8%]
+tests/test_live_direct_action.py::TestProbeAndSpeechBackoff::test_probe_models_enters_backoff_and_skips_repeat_http PASSED [  8%]
+tests/test_live_direct_action.py::TestVoiceEngineHardening::test_adaptive_silence_chunks_allows_250ms PASSED [  9%]
+tests/test_live_direct_action.py::TestVoiceEngineHardening::test_classify_voice_turn_uses_tight_timeout_and_defaults_to_task PASSED [  9%]
+tests/test_live_direct_action.py::TestVoiceEngineHardening::test_quick_llm_humanize_skips_endpoint_in_backoff PASSED [ 10%]
+tests/test_live_direct_action.py::TestVoiceEngineHardening::test_schedule_partial_skips_thread_when_no_stt_candidate PASSED [ 10%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_action_command_goes_direct_with_no_ack_and_single_classify PASSED [ 11%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_casual_talk_still_speaks_when_silent_actions_on PASSED [ 11%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_destructive_confirmation_still_speaks PASSED [ 12%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_greeting_progress_ack_and_done_stay_silent_when_silent_actions_on PASSED [ 12%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_matched_desktop_stays_silent_except_409_conflict PASSED [ 13%]
+tests/test_live_direct_action.py::TestDesktopDirectActionSilentMode::test_silent_actions_off_restores_done_summary_speech PASSED [ 13%]
+tests/test_live_direct_action.py::TestRcDirectActionSilentMode::test_rc_matched_desktop_skips_classify PASSED [ 14%]
+tests/test_live_direct_action.py::TestRcDirectActionSilentMode::test_rc_noca_action_silent_and_casual_talk_speaks PASSED [ 14%]
+tests/test_live_direct_action.py::TestRcDirectActionSilentMode::test_rc_public_config_exposes_silent_actions_default_true PASSED [ 15%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_auto_for_unconstrained_goal PASSED [ 15%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_explicit_cli_override PASSED [ 16%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_explicit_mouse_cursor_override PASSED [ 16%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_look_at_screen_detection PASSED [ 17%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_smart_launcher_respects_mouse_override PASSED [ 17%]
+tests/test_live_mode.py::TestExecutionModeDetection::test_strip_execution_mode_hint PASSED [ 18%]
+tests/test_live_mode.py::TestLiveModeController::test_arm_live_vision_accepts_bool_and_logs_failures PASSED [ 18%]
+tests/test_live_mode.py::TestLiveModeController::test_late_vision_callback_stays_off_after_stop PASSED [ 19%]
+tests/test_live_mode.py::TestLiveModeController::test_live_mode_wires_upgrade_partials_and_early_start PASSED [ 19%]
+tests/test_live_mode.py::TestLiveModeController::test_stale_arm_does_not_stop_newer_live_session PASSED [ 20%]
+tests/test_live_mode.py::TestLiveModeController::test_start_stop_toggle_unifies_voice_and_vision PASSED [ 20%]
+tests/test_live_mode.py::TestLiveModeController::test_stop_during_arm_disarms_late_screen_stream PASSED [ 21%]
+tests/test_live_mode.py::TestLiveModeController::test_stop_during_start_does_not_restart_voice PASSED [ 21%]
+tests/test_live_mode.py::TestLiveModeController::test_upgrade_starts_before_the_microphone PASSED [ 22%]
+tests/test_live_mode.py::TestLiveModeController::test_voice_notify_during_interrupted_start_does_not_deadlock PASSED [ 22%]
+tests/test_live_mode.py::TestLiveModeAgentRouting::test_explicit_mouse_routes_to_desktop_agent_force_visual PASSED [ 23%]
+tests/test_live_mode.py::TestLiveModeAgentRouting::test_unconstrained_goal_uses_antigravity_sdk_when_available PASSED [ 23%]
+tests/test_live_mode_speed.py::TestMatchedVoiceRoutingHelpers::test_complete_actionable_skips_grace_incomplete_does_not PASSED [ 24%]
+tests/test_live_mode_speed.py::TestMatchedVoiceRoutingHelpers::test_scroll_and_type_match_deterministic_executors PASSED [ 24%]
+tests/test_live_mode_speed.py::TestSpeechToActionTimer::test_stage_splits_are_recorded_without_using_run_goal_latency PASSED [ 25%]
+tests/test_live_mode_speed.py::TestModelProbeCache::test_stt_probe_is_reused_until_invalidated PASSED [ 25%]
+tests/test_live_mode_speed.py::TestModelProbeCache::test_vision_probe_is_reused_until_invalidated PASSED [ 26%]
+tests/test_live_mode_speed.py::TestPartialWindow::test_first_partial_waits_for_about_half_a_second PASSED [ 26%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_agreed_instant_covers_final_transcript PASSED [ 27%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_destructive_partials_never_early_start PASSED [ 27%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_failed_early_action_does_not_cover_final_transcript PASSED [ 28%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_in_flight_early_action_covers_final_transcript PASSED [ 28%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_mouse_partials_do_not_early_start_vision_clicks PASSED [ 29%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_smart_launcher_phrase_is_eligible_after_agreement PASSED [ 29%]
+tests/test_live_mode_speed.py::TestEarlyStartAgreementAndCancel::test_two_partials_must_agree_and_correction_cancels_launch PASSED [ 30%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_atspi_invoke_stops_when_cancelled PASSED [ 30%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_cancel_during_setup_aborts_before_vision_loop PASSED [ 31%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_macro_replay_stops_between_actions PASSED [ 31%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_prior_cancel_does_not_block_later_goal PASSED [ 32%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_run_goal_keeps_kill_switch_and_desktop_automation_checks PASSED [ 32%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_stop_after_accept_aborts_queued_goal PASSED [ 33%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_verbal_confirmation_still_required_for_destructive_goal PASSED [ 33%]
+tests/test_live_mode_speed.py::TestMatchedRunGoalGuards::test_vision_step_skips_settle_when_ring_hash_already_changed PASSED [ 34%]
+tests/test_live_mode_speed.py::TestVoiceEngineActionableFlush::test_complete_scroll_flushes_without_waiting_for_combine_grace PASSED [ 34%]
+tests/test_live_mode_speed.py::TestVoiceEngineActionableFlush::test_incomplete_fragment_still_waits PASSED [ 35%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_abandoned_planner_claim_releases_leftover_plan PASSED [ 35%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_buffered_command_survives_empty_follow_up_burst PASSED [ 36%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_delayed_older_transcript_does_not_supersede_newer_turn PASSED [ 36%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_finished_transcript_survives_next_utterance_onset PASSED [ 37%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_late_claim_does_not_adopt_next_utterance_generation PASSED [ 37%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_late_same_utterance_partial_is_cleared_on_cleanup PASSED [ 38%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_matched_run_stops_when_settle_is_superseded PASSED [ 38%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_newer_desktop_turn_keeps_its_fired_plan PASSED [ 39%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_older_transcript_cannot_overwrite_newer_turn PASSED [ 39%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_prior_session_callback_is_dropped_after_restart PASSED [ 40%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_repeated_transcript_generation_is_rejected PASSED [ 40%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_session_invalidate_waits_for_in_flight_transcript PASSED [ 41%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_settle_does_not_retry_after_newer_turn PASSED [ 41%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_superseded_cleanup_keeps_newer_partial_plan PASSED [ 42%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_superseded_settle_keeps_plan_owned_by_newer_desktop_turn PASSED [ 42%]
+tests/test_live_mode_speed.py::TestSupersededEarlyStartSettle::test_talk_after_superseded_run_clears_fired_plan PASSED [ 43%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_parse_ignores_code_fence PASSED [ 43%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_parse_unknown_tone_defaults_to_warm PASSED [ 44%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_parse_with_tone PASSED [ 44%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_stream_filter_salvages_unclosed_tag_on_flush PASSED [ 45%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_stream_filter_split_chunks PASSED [ 45%]
+tests/test_live_mode_enhancements.py::TestTchikoResponseTag::test_strip_removes_tag_outside_fence PASSED [ 46%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_controller_emits_cursor_events PASSED [ 46%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_defaults_and_live_mode_prompt_injection PASSED [ 47%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_desktop_agent_set_cursor_callback PASSED [ 47%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_drag_normalizes_unit_coords_and_uses_instant_hop_when_preserving PASSED [ 48%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_ensure_persistent_controller_refreshes_preserve_flag_when_live_mode_toggles PASSED [ 48%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_hex_to_rgb PASSED [ 49%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_live_mode_enables_and_hides_virtual_red_cursor_even_when_switch_off PASSED [ 49%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_preserve_off_does_not_restore PASSED [ 50%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_preserve_system_pointer_restores_after_click PASSED [ 50%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_should_use_virtual_red_cursor_in_live_mode_even_when_setting_off PASSED [ 50%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_unpack_gdk_pointer_xy_handles_gtk3_and_xy_tuples PASSED [ 51%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_virtual_cursor_safe_when_disabled_or_headless PASSED [ 51%]
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_worker_pointer_query_asks_the_main_thread PASSED [ 52%]
+tests/test_live_config.py::TestLiveConfig::test_voice_off_clears_live_mode PASSED [ 52%]
+tests/test_live_config.py::TestLiveConfig::test_voice_on_sets_live_mode PASSED [ 53%]
+tests/test_live_config.py::TestLiveConfig::test_want_live_runtime_or_of_flags PASSED [ 53%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_atspi_formatting_and_frame_diff PASSED [ 54%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_desktop_tag_extraction PASSED [ 54%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_desktop_vision_loop_executes_steps_and_finishes PASSED [ 55%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_host_desktop_mcp_handlers_and_atspi_background_invoke PASSED [ 55%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_instant_desktop_actions_and_macro_recorder PASSED [ 56%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_mcp_screenenv_client_and_vision_agent_integration PASSED [ 56%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_multi_action_burst_execution PASSED [ 57%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_parse_vision_action_json_handles_think_and_fences PASSED [ 57%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_session_aware_backend_priority_wayland_vs_x11 PASSED [ 58%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_smart_browser_url_launch_and_terminal_focus_guard PASSED [ 58%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_uinput_driver_opens_cleanly_when_accessible PASSED [ 59%]
+tests/test_desktop_agent.py::TestDesktopVisionAgent::test_ydotool_drag_and_hotkey_and_wtype_actions PASSED [ 59%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_awaiting_feedback_is_the_documented_approval_state PASSED [ 60%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_awaiting_feedback_stops_the_task_and_stays_handled PASSED [ 60%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_cancel_interrupts_a_blocking_cli_call PASSED [ 61%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_enabled_without_runtime_falls_back PASSED [ 61%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_failed_result_is_not_spoken_as_completion PASSED [ 62%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_failed_status_text_is_not_treated_as_completion PASSED [ 62%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_flag_defaults_off PASSED [ 63%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_probe_lists_documented_commands_only PASSED [ 63%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_settings_command_path_enables_noca PASSED [ 64%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_started_task_status_error_does_not_fall_back PASSED [ 64%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_superseded_turn_stops_a_started_task PASSED [ 65%]
+tests/test_noca_live.py::TestNocaLiveExperiment::test_timeout_after_start_stays_handled PASSED [ 65%]
+tests/test_noca_live.py::TestDesktopNocaRouting::test_casual_speech_does_not_start_noca PASSED [ 66%]
+tests/test_noca_live.py::TestDesktopNocaRouting::test_started_noca_task_does_not_fall_through PASSED [ 66%]
+tests/test_noca_live.py::TestDesktopNocaRouting::test_superseded_noca_result_is_not_spoken PASSED [ 67%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_busy_and_handled_reply_failure_do_not_rerun PASSED [ 67%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_live_task_uses_noca_when_enabled PASSED [ 68%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_matched_command_and_empty_talk_skip_noca PASSED [ 68%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_newer_utterance_waits_for_superseded_noca_busy PASSED [ 69%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_stop_desktop_speaks_with_the_new_epoch PASSED [ 69%]
+tests/test_noca_live.py::TestRcNocaRouting::test_rc_stop_desktop_still_stops_after_tts_interrupt PASSED [ 70%]
+tests/test_conversation.py::TestConversationAnalyzer::test_agy_cli_turn_converts_ask_user_into_clarification_and_pending_task PASSED [ 70%]
+tests/test_conversation.py::TestConversationAnalyzer::test_anaphora_run_it_asks_clarification_when_no_command_exists PASSED [ 71%]
+tests/test_conversation.py::TestConversationAnalyzer::test_anaphora_run_it_falls_back_to_history_code_block PASSED [ 71%]
+tests/test_conversation.py::TestConversationAnalyzer::test_anaphora_run_it_resolves_suggested_command_and_converts_sudo PASSED [ 72%]
+tests/test_conversation.py::TestConversationAnalyzer::test_ask_before_ambiguous_false_bypasses_preflight PASSED [ 72%]
+tests/test_conversation.py::TestConversationAnalyzer::test_casual_greetings_and_thanks PASSED [ 73%]
+tests/test_conversation.py::TestConversationAnalyzer::test_elongated_greetings_and_natural_ambiguity PASSED [ 73%]
+tests/test_conversation.py::TestConversationAnalyzer::test_extract_suggested_command PASSED [ 74%]
+tests/test_conversation.py::TestConversationAnalyzer::test_fix_it_proceeds_when_recent_error_in_memory PASSED [ 74%]
+tests/test_conversation.py::TestConversationAnalyzer::test_is_anaphoric_run_target PASSED [ 75%]
+tests/test_conversation.py::TestConversationAnalyzer::test_parse_and_strip_ask_user_tags PASSED [ 75%]
+tests/test_conversation.py::TestConversationAnalyzer::test_parse_ask_user_handles_apostrophes_gt_and_ignores_code_fences PASSED [ 76%]
+tests/test_conversation.py::TestConversationAnalyzer::test_parse_ask_user_self_closing_with_reason_alias PASSED [ 76%]
+tests/test_conversation.py::TestConversationAnalyzer::test_pending_task_cancel_phrase PASSED [ 77%]
+tests/test_conversation.py::TestConversationAnalyzer::test_pending_task_expiry PASSED [ 77%]
+tests/test_conversation.py::TestConversationAnalyzer::test_pending_task_merges_ordinal_reply PASSED [ 78%]
+tests/test_conversation.py::TestConversationAnalyzer::test_slash_commands_always_bypass_gating PASSED [ 78%]
+tests/test_conversation.py::TestConversationAnalyzer::test_stream_filter_suppresses_ask_user_char_by_char PASSED [ 79%]
+tests/test_conversation.py::TestConversationAnalyzer::test_ui_strip_hidden_blocks_formats_legacy_ask_user_xml PASSED [ 79%]
+tests/test_conversation.py::TestConversationAnalyzer::test_underspecified_prompts_trigger_clarification PASSED [ 80%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_ack_rotation_and_pipelined_speak_interrupt PASSED [ 80%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_classify_voice_turn_separates_talk_from_tasks PASSED [ 81%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_deterministic_fallback_ack_and_done_summary PASSED [ 81%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_live_lfm3_audio_tts_stt_and_humanized_flow PASSED [ 82%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_natural_speech_normalization_sentences_and_hallucinations PASSED [ 82%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_normalize_transcript_fixes_name_and_strips_wake_phrase PASSED [ 83%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_pcm_player_odd_byte_alignment_and_rms PASSED [ 83%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_pcm_rms_and_wav_wrapping PASSED [ 84%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_prepare_speech_text_cleans_markdown_and_code PASSED [ 84%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_real_phonetic_wake_words_and_instant_controls PASSED [ 85%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_self_echo_filter_blocks_bluetooth_tail_echo PASSED [ 85%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_should_speak_ack_policy PASSED [ 86%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_stale_listen_loop_closes_recorder_spawned_after_stop PASSED [ 86%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_start_live_does_not_revive_a_stuck_listen_thread PASSED [ 87%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_utterance_coalescing_combines_fragmented_pauses_into_one_turn PASSED [ 87%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_vad_zcr_trim_and_adaptive_endpointing PASSED [ 88%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_vllm_tts_url_keeps_legacy_only_when_base_key_absent PASSED [ 88%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_voice_catalog_and_action_narration_briefs PASSED [ 89%]
+tests/test_voice_engine.py::TestVoiceEngineUnit::test_voice_stream_session_streams_prose_and_skips_code_headers PASSED [ 89%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_barge_in_and_onset_share_speech_start_hook PASSED [ 90%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_callback_typeerror_is_not_retried_as_one_argument PASSED [ 90%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_final_transcript_keeps_the_generation_bound_to_its_audio PASSED [ 91%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_late_partial_keeps_the_generation_of_its_own_audio PASSED [ 91%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_late_stt_from_stopped_session_does_not_run_after_restart PASSED [ 92%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_old_session_segment_does_not_join_new_session PASSED [ 92%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_prior_session_callback_receives_session PASSED [ 93%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_prior_session_transcript_is_dropped_after_restart PASSED [ 93%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_scheduled_partial_keeps_the_generation_of_its_audio FAILED [ 94%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_stale_segment_does_not_flush_while_user_is_speaking PASSED [ 94%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_stale_segment_reschedules_newer_buffered_turn PASSED [ 95%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_stt_worker_keeps_the_generation_captured_with_the_audio PASSED [ 95%]
+tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_transcript_callback_passes_session_only_when_named PASSED [ 96%]
+tests/test_gtk_responsiveness.py::TestStartup::test_cached_services_respect_available_gpu_memory 
+tests/test_gtk_responsiveness.py::TestStartup::test_cached_services_respect_available_gpu_memory PASSED [ 96%]
+tests/test_gtk_responsiveness.py::TestStartup::test_remote_start_returns_before_server_ready PASSED [ 97%]
+tests/test_gtk_responsiveness.py::TestStartup::test_slow_interface_discovery_does_not_lock_listeners PASSED [ 97%]
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_direct_open_reopen_and_pages_do_not_probe_services PASSED [ 98%]
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_double_click_never_toggles_chat PASSED [ 98%]
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_hidden_activity_is_deferred_and_rollover_keeps_widgets PASSED [ 99%]
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_live_switch_and_direct_toggle_allow_gtk_heartbeat_during_io 
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_live_switch_and_direct_toggle_allow_gtk_heartbeat_during_io PASSED [ 99%]
+tests/test_gtk_responsiveness.py::TestGtkResponsiveness::test_off_during_slow_start_invalidates_session_and_suppresses_greeting PASSED [100%]
+
+=================================== FAILURES ===================================
+_ TestUtteranceGenerationHooks.test_scheduled_partial_keeps_the_generation_of_its_audio _
+
+self = <test_voice_engine.TestUtteranceGenerationHooks testMethod=test_scheduled_partial_keeps_the_generation_of_its_audio>
+
+    def test_scheduled_partial_keeps_the_generation_of_its_audio(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = ConfigManager(config_path=Path(tmp.name) / "settings.json")
+        engine = TchikoVoiceEngine(cfg)
+        seen: list[tuple[str, int]] = []
+        done = threading.Event()
+    
+        def _partial(text: str, generation: int = 0) -> None:
+            seen.append((text, int(generation)))
+            done.set()
+    
+        engine.on_partial_transcript = _partial
+        engine._active_speech_gen = 6
+    
+        def _transcribe(_wav: bytes, _config: object, timeout: int = 4, on_partial=None) -> str:
+            engine._active_speech_gen = 7
+            if on_partial is not None:
+                on_partial("open firefox")
+            return "open firefox"
+    
+        with patch("tchiko.streaming_stt.transcribe_live", side_effect=_transcribe):
+            engine._schedule_partial_transcript(b"\x00\x00" * 16000, utterance_gen=6)
+>           self.assertTrue(done.wait(2.0))
+E           AssertionError: False is not true
+
+tests/test_voice_engine.py:524: AssertionError
+=============================== warnings summary ===============================
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_worker_pointer_query_asks_the_main_thread
+  /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/tchiko/desktop_agent.py:187: DeprecationWarning: Gdk.Screen.get_width is deprecated
+    width = int(screen.get_width())
+
+tests/test_live_mode_enhancements.py::TestVirtualRedCursorAndConfig::test_worker_pointer_query_asks_the_main_thread
+  /home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/tchiko/desktop_agent.py:188: DeprecationWarning: Gdk.Screen.get_height is deprecated
+    height = int(screen.get_height())
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_voice_engine.py::TestUtteranceGenerationHooks::test_scheduled_partial_keeps_the_generation_of_its_audio
+======== 1 failed, 201 passed, 2 warnings, 6 subtests passed in 27.85s =========

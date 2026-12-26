@@ -18,6 +18,8 @@ import re
 import threading
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
+from .live_config import apply_voice_enabled, should_use_virtual_red_cursor
+
 _log = logging.getLogger("tchiko.live_mode")
 
 if TYPE_CHECKING:
@@ -96,11 +98,13 @@ class LiveModeController:
         voice_engine: "TchikoVoiceEngine",
         desktop_agent: "DesktopVisionAgent",
         on_state_change: Optional[Callable[[str, str], None]] = None,
+        on_warm_agent: Optional[Callable[[], object]] = None,
     ) -> None:
         self.config = config
         self.voice_engine = voice_engine
         self.desktop_agent = desktop_agent
         self.on_state_change = on_state_change
+        self.on_warm_agent = on_warm_agent
 
         self._lock = threading.Lock()
         self._startup_lock = threading.Lock()
@@ -250,7 +254,9 @@ class LiveModeController:
     def _startup_held_by_this_thread(self) -> bool:
         return self._startup_owner == threading.get_ident()
 
-    def start(self) -> Tuple[bool, str]:
+    def start(
+        self, *, background: bool = False, on_started: Optional[Callable[[], None]] = None,
+    ) -> Tuple[bool, str]:
         """Enable unified Live Mode: start Live Voice + arm Live Screen Stream & Desktop Control."""
         # stop_live() can notify config listeners, which may call start() again
         # on this same thread while the startup lock is already held.
@@ -262,11 +268,29 @@ class LiveModeController:
             self._active = True
             self._arm_token += 1
             arm_token = self._arm_token
+            apply_voice_enabled(self.config.data, True)
 
+        # Publish intent before returning to GTK. A second click or quit can
+        # immediately invalidate this request even if its worker hasn't run.
+        if background:
+            threading.Thread(
+                target=self._finish_start, args=(arm_token, on_started), daemon=True, name="tchiko-live-start",
+            ).start()
+            return True, "Live Mode starting"
+        return self._finish_start(arm_token, on_started)
+
+    def _finish_start(self, arm_token: int, on_started: Optional[Callable[[], None]]) -> Tuple[bool, str]:
         with self._startup_lock:
+            # If a queued start never ran, it has nothing to unwind. Leave
+            # teardown to the stop that superseded it.
+            if arm_token != self._arm_token:
+                return False, "Live Mode start superseded"
             self._startup_owner = threading.get_ident()
             try:
-                return self._start_locked(arm_token)
+                result = self._start_locked(arm_token)
+                if result[0] and on_started and self._active and arm_token == self._arm_token:
+                    on_started()
+                return result
             finally:
                 self._startup_owner = None
 
@@ -280,23 +304,22 @@ class LiveModeController:
             except Exception:
                 _log.debug("live upgrade kill-switch reset failed", exc_info=True)
 
-        lm_cfg = self.config.data.setdefault("live_mode", {})
-        if not bool(lm_cfg.get("enabled", False)):
-            lm_cfg["enabled"] = True
-        voice_cfg = self.config.data.setdefault("voice", {})
-        if not bool(voice_cfg.get("enabled", False)):
-            voice_cfg["enabled"] = True
         self.config.save(notify=False)
         stale = self._startup_interrupted(arm_token)
         if stale is not None:
             return stale
 
         try:
+            from .gemini_speech import reset_gemini_speech_backoff
             from .model_probe_cache import invalidate_model_probe_cache
 
             invalidate_model_probe_cache()
+            reset_gemini_speech_backoff()
         except Exception:
             _log.debug("model probe cache reset failed", exc_info=True)
+        # Overlap WarmAgySession prewarm with upgrade/VAD/mic startup so the
+        # first spoken command meets an already-warming or warm agent.
+        self._trigger_warm_agent()
         # Start the upgrade before the microphone. Speech onset binds the
         # generation from begin_utterance, and that call does not advance the
         # generation until start() has run. Starting the mic first lets the
@@ -370,7 +393,7 @@ class LiveModeController:
 
         threading.Thread(target=_arm_vision, daemon=True, name="tchiko-live-arm").start()
         try:
-            if bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)):
+            if should_use_virtual_red_cursor(self.config.data):
                 self.desktop_agent._controller.preserve_system_pointer = True
                 self.desktop_agent._controller._emit_cursor("show", 0.5, 0.5, "live")
         except Exception:
@@ -386,17 +409,10 @@ class LiveModeController:
         with self._lock:
             if self._active and arm_token == self._arm_token:
                 return None
-            superseded = arm_token != self._arm_token and self._active
-        if superseded:
-            return False, "Live Mode start superseded"
-        # Clear enable flags before stop_live(). That call saves with notify=True,
-        # and a listener may try to start Live Mode again from this thread.
-        lm_cfg = self.config.data.setdefault("live_mode", {})
-        if bool(lm_cfg.get("enabled", False)):
-            lm_cfg["enabled"] = False
-        voice_cfg = self.config.data.setdefault("voice", {})
-        if bool(voice_cfg.get("enabled", False)):
-            voice_cfg["enabled"] = False
+            if self._active:
+                return False, "Live Mode start superseded"
+            # stop_live() can notify config listeners on this same thread.
+            apply_voice_enabled(self.config.data, False)
         self.config.save(notify=False)
         try:
             self.voice_engine.stop_live()
@@ -414,7 +430,7 @@ class LiveModeController:
             _log.debug("interrupted Live Mode vision stop failed", exc_info=True)
         return False, "Live Mode stopped during startup"
 
-    def stop(self) -> None:
+    def stop(self, *, background: bool = False) -> None:
         """Disable unified Live Mode: stop Live Voice, Live Screen Stream, and any desktop control."""
         if self._startup_held_by_this_thread():
             return
@@ -426,6 +442,7 @@ class LiveModeController:
             self._vision_active = False
             self._voice_state = "off"
             self._voice_detail = "Live Mode off"
+            apply_voice_enabled(self.config.data, False)
 
         # Trip the kill switch before config I/O so a partial that already
         # passed the _active check cannot launch after stop begins.
@@ -441,6 +458,14 @@ class LiveModeController:
             except Exception:
                 _log.debug("live session invalidate failed", exc_info=True)
 
+        if background:
+            threading.Thread(
+                target=self._finish_stop, args=(stop_token,), daemon=True, name="tchiko-live-stop",
+            ).start()
+        else:
+            self._finish_stop(stop_token)
+
+    def _finish_stop(self, stop_token: int) -> None:
         with self._startup_lock:
             self._startup_owner = threading.get_ident()
             try:
@@ -453,12 +478,6 @@ class LiveModeController:
             superseded = self._active or self._arm_token != stop_token
         if superseded:
             return
-        lm_cfg = self.config.data.setdefault("live_mode", {})
-        if bool(lm_cfg.get("enabled", False)):
-            lm_cfg["enabled"] = False
-        voice_cfg = self.config.data.setdefault("voice", {})
-        if bool(voice_cfg.get("enabled", False)):
-            voice_cfg["enabled"] = False
         self.config.save(notify=False)
 
         if self.upgrade is not None:
@@ -469,14 +488,30 @@ class LiveModeController:
         self.desktop_agent.cancel()
         self.desktop_agent.disarm_live_vision()
         try:
-            self.desktop_agent._controller._emit_cursor("hide", 0.5, 0.5, "")
+            self.desktop_agent._controller.preserve_system_pointer = bool(
+                self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)
+            )
+            if not should_use_virtual_red_cursor(self.config.data):
+                self.desktop_agent._controller._emit_cursor("hide", 0.5, 0.5, "")
         except Exception:
             _log.debug("live-mode red cursor hide failed", exc_info=True)
         self.voice_engine.stop_live()
         self._emit_unified_state()
 
+    def _trigger_warm_agent(self) -> None:
+        cb = self.on_warm_agent
+        if cb is None or not self._active:
+            return
+        try:
+            cb()
+        except Exception:
+            _log.debug("live mode agent prewarm failed", exc_info=True)
+
     def _on_speech_onset(self) -> None:
-        if self.upgrade is None or not self._active:
+        if not self._active:
+            return
+        self._trigger_warm_agent()
+        if self.upgrade is None:
             return
         try:
             self.upgrade.warm_speech_onset()

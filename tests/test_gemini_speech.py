@@ -12,12 +12,19 @@ from tchiko.gemini_speech import (
     gemini_speech_enabled,
     gemini_speech_ready,
     gemini_speech_status,
+    reset_gemini_speech_backoff,
     synthesize_wav,
     transcribe_wav,
 )
 
 
 class TestGeminiSpeechGate(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_gemini_speech_backoff()
+
+    def tearDown(self) -> None:
+        reset_gemini_speech_backoff()
+
     def test_flag_defaults_off_and_does_not_need_a_key(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TCHIKO_LIVE_GEMINI_SPEECH", None)
@@ -94,6 +101,88 @@ class TestGeminiSpeechGate(unittest.TestCase):
                 self.assertEqual(synthesize_wav("Done."), wav)
                 self.assertEqual(mocked.call_count, 2)
 
+    def test_pooled_http_response_translates_urllib3_body_errors_and_closes(self) -> None:
+        import urllib.error
+        import urllib3.exceptions
+
+        from tchiko.model_probe_cache import _PooledHTTPResponse
+
+        for exc_cls, expected_cls in (
+            (urllib3.exceptions.ReadTimeoutError, TimeoutError),
+            (urllib3.exceptions.ProtocolError, urllib.error.URLError),
+        ):
+            for method_name in ("read", "readline", "__iter__", "__iter_mid__"):
+                raw_resp = MagicMock()
+                raw_resp.isclosed.return_value = False
+                if exc_cls is urllib3.exceptions.ReadTimeoutError:
+                    err = exc_cls(None, "http://127.0.0.1/test", "Read timed out.")
+                else:
+                    err = exc_cls("Connection broken")
+                if method_name == "__iter__":
+                    raw_resp.__iter__.side_effect = lambda e=err: (_ for _ in ()).throw(e)
+                elif method_name == "__iter_mid__":
+                    def _gen(e=err):
+                        yield b"data: ok\n"
+                        raise e
+                    raw_resp.__iter__.side_effect = _gen
+                else:
+                    getattr(raw_resp, method_name).side_effect = err
+
+                wrapped = _PooledHTTPResponse(raw_resp)
+                with self.assertRaises(expected_cls):
+                    if method_name in ("__iter__", "__iter_mid__"):
+                        list(wrapped)
+                    else:
+                        getattr(wrapped, method_name)()
+                raw_resp.close.assert_called_once()
+                raw_resp.release_conn.assert_called_once()
+
+    def test_gemini_post_json_catches_mid_body_read_timeout_and_records_backoff(self) -> None:
+        import socket
+        import threading
+
+        from tchiko.gemini_speech import _post_json, is_gemini_speech_in_backoff
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        release = threading.Event()
+
+        def _stall_server() -> None:
+            try:
+                conn, _ = srv.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 100\r\n\r\n"
+                        b'{"output_text":'
+                    )
+                    release.wait(2.0)
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_stall_server, daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        env = {
+            "TCHIKO_LIVE_GEMINI_SPEECH": "1",
+            "GEMINI_API_KEY": "test-key-not-a-real-secret",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            res = _post_json(f"http://127.0.0.1:{port}/v1beta/interactions", {"model": "gemini-transcribe-1"}, timeout=0.05)
+        self.assertIsNone(res)
+        self.assertTrue(is_gemini_speech_in_backoff())
+        t.join(timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+

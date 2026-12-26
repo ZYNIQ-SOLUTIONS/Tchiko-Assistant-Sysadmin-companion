@@ -20,16 +20,26 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import threading
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import config
 
+from .model_probe_cache import pooled_urlopen
+
+_ORIG_URLOPEN = urllib.request.urlopen
 _log = logging.getLogger("tchiko.gemini_speech")
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _GEMINI_HOST = "https://generativelanguage.googleapis.com"
+_state_lock = threading.Lock()
+_speech_path_cache: Optional[Tuple[str, int, str]] = None
+_failure_until = 0.0
+_FAILURE_COOLDOWN_SEC = 15.0
+_AUTH_FAILURE_COOLDOWN_SEC = 60.0
 
 
 def _gemini_host() -> str:
@@ -49,17 +59,57 @@ def _env_flag(name: str) -> bool:
 
 
 def _settings_speech_path() -> str:
-    """Return ``voice.speech_path`` from settings, or ``local``."""
+    """Return ``voice.speech_path`` from settings (cached by path + mtime), or ``local``."""
+    global _speech_path_cache
     try:
         from .config_manager import CONFIG_PATH
 
+        path_str = str(CONFIG_PATH)
+        mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+        with _state_lock:
+            cached = _speech_path_cache
+            if cached is not None and cached[0] == path_str and cached[1] == mtime_ns:
+                return cached[2]
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         voice = data.get("voice") if isinstance(data, dict) else None
-        if isinstance(voice, dict):
-            return str(voice.get("speech_path") or "local").strip().lower()
+        value = str(voice.get("speech_path") or "local").strip().lower() if isinstance(voice, dict) else "local"
+        with _state_lock:
+            _speech_path_cache = (path_str, mtime_ns, value)
+        return value
     except Exception:
         return "local"
-    return "local"
+
+
+def is_gemini_speech_in_backoff() -> bool:
+    """Return True while Gemini speech is cooling down after a recent outage or auth error."""
+    now = time.monotonic()
+    with _state_lock:
+        if _failure_until <= 0.0:
+            return False
+        return now < _failure_until
+
+
+def reset_gemini_speech_backoff() -> None:
+    """Clear the Gemini speech circuit-breaker cooldown (e.g. on Live Mode restart or key change)."""
+    global _failure_until, _speech_path_cache
+    with _state_lock:
+        _failure_until = 0.0
+        _speech_path_cache = None
+
+
+def _record_gemini_failure(exc: Exception) -> None:
+    global _failure_until
+    cooldown = _FAILURE_COOLDOWN_SEC
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
+        cooldown = _AUTH_FAILURE_COOLDOWN_SEC
+    with _state_lock:
+        _failure_until = time.monotonic() + cooldown
+
+
+def _clear_gemini_failure() -> None:
+    global _failure_until
+    with _state_lock:
+        _failure_until = 0.0
 
 
 def gemini_speech_enabled() -> bool:
@@ -106,6 +156,9 @@ def gemini_speech_status() -> Dict[str, Any]:
 
 
 def _post_json(url: str, payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
+    if is_gemini_speech_in_backoff():
+        _log.debug("Gemini speech skipped: endpoint in backoff cooldown")
+        return None
     key = gemini_api_key()
     if not key:
         _log.info("Gemini speech skipped: Gemini API key is not set")
@@ -121,16 +174,25 @@ def _post_json(url: str, payload: Dict[str, Any], timeout: float) -> Optional[Di
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with pooled_urlopen(
+            req,
+            timeout=timeout,
+            urlopen_fn=urllib.request.urlopen,
+            orig_urlopen=_ORIG_URLOPEN,
+        ) as resp:
             raw = resp.read()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _record_gemini_failure(exc)
         _log.warning("Gemini speech request failed: %s", exc)
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return data if isinstance(data, dict) else None
+    if isinstance(data, dict):
+        _clear_gemini_failure()
+        return data
+    return None
 
 
 def _interaction_text(payload: Dict[str, Any]) -> str:
@@ -194,7 +256,7 @@ def _interaction_audio(payload: Dict[str, Any]) -> Optional[bytes]:
     return last
 
 
-def transcribe_wav(wav_bytes: bytes, timeout: float = 30.0) -> Optional[str]:
+def transcribe_wav(wav_bytes: bytes, timeout: float = 10.0) -> Optional[str]:
     """Transcribe a WAV clip with Gemini Transcribe 1, or return None.
 
     Returns None immediately when the experiment flag is off or the key is

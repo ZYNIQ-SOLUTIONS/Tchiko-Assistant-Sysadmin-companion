@@ -7,6 +7,7 @@ none are reachable the caller falls back to the existing PCM/WAV path.
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -22,6 +23,18 @@ from .live_models import (
     TTS_PRIMARY,
     pick_first_matching,
 )
+from .model_probe_cache import (
+    evict_cached_models,
+    get_cached_models,
+    is_probe_in_backoff,
+    pooled_urlopen,
+    store_cached_models,
+    store_probe_failure,
+)
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
 def _speech_helpers():
     from .voice_engine import pcm16_to_wav_bytes, prepare_speech_text, split_speech_sentences
 
@@ -106,13 +119,35 @@ def _auth_headers(config_data: Optional[Dict[str, Any]] = None) -> Dict[str, str
     return headers
 
 
-def probe_tts_models(base_url: str, timeout: float = 0.8) -> List[str]:
+def probe_tts_models(base_url: str, timeout: float = 0.8, *, use_cache: bool = True) -> List[str]:
+    if use_cache:
+        if is_probe_in_backoff("tts", base_url):
+            return []
+        cached = get_cached_models("tts", base_url)
+        if cached is not None:
+            return cached
     try:
         req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with pooled_urlopen(
+            req,
+            timeout=timeout,
+            urlopen_fn=urllib.request.urlopen,
+            orig_urlopen=_ORIG_URLOPEN,
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
+            if ids:
+                store_cached_models("tts", base_url, ids)
+            return ids
+    except urllib.error.HTTPError as exc:
+        # CosyVoice servers often omit /v1/models (404) and only expose /health.
+        if exc.code >= 500:
+            evict_cached_models("tts_health", base_url)
+            store_probe_failure("tts", base_url, cooldown_sec=10.0)
+        return []
     except Exception:
+        evict_cached_models("tts_health", base_url)
+        store_probe_failure("tts", base_url, cooldown_sec=10.0)
         return []
 
 
@@ -133,6 +168,8 @@ def pick_tts_target(
         override = str(voice.get("tts_model") or DEFAULT_TTS_MODEL).strip()
         hints = TTS_ID_HINTS
     for base in tts_base_urls(config_data):
+        if is_probe_in_backoff("tts", base):
+            continue
         ids = probe_tts_models(base)
         if ids:
             if single and single in ids and not ack:
@@ -143,18 +180,35 @@ def pick_tts_target(
             if hit:
                 return base, hit
             continue
+        if is_probe_in_backoff("tts", base):
+            continue
+        if get_cached_models("tts_health", base) is not None:
+            return base, override or (DEFAULT_ACK_TTS_MODEL if ack else DEFAULT_TTS_MODEL)
         # CosyVoice often has no /v1/models; probe a cheap health path.
         try:
             req = urllib.request.Request(f"{base.rstrip('/')}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=0.4) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=0.4,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 if 200 <= resp.status < 500:
+                    store_cached_models("tts_health", base, ["ok"])
                     return base, override or (DEFAULT_ACK_TTS_MODEL if ack else DEFAULT_TTS_MODEL)
         except Exception:
+            evict_cached_models("tts_health", base)
+            store_probe_failure("tts", base, cooldown_sec=10.0)
             continue
     return None
 
 
-def _post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Optional[bytes]:
+def _post_json_status(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout: int,
+) -> Tuple[Optional[bytes], bool]:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -162,10 +216,22 @@ def _post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeo
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        with pooled_urlopen(
+            req,
+            timeout=timeout,
+            urlopen_fn=urllib.request.urlopen,
+            orig_urlopen=_ORIG_URLOPEN,
+        ) as resp:
+            return resp.read(), False
+    except urllib.error.HTTPError as exc:
+        return None, exc.code >= 500
     except Exception:
-        return None
+        return None, True
+
+
+def _post_json(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Optional[bytes]:
+    raw, _failed = _post_json_status(url, payload, headers, timeout)
+    return raw
 
 
 def synthesize_clone_wav(
@@ -195,12 +261,18 @@ def synthesize_clone_wav(
         "prompt_wav": sample,
         "reference_audio": sample,
     }
+    saw_transport_error = False
     for path in ("/v1/audio/speech", "/tts", "/api/tts"):
-        raw = _post_json(f"{base.rstrip('/')}{path}", payload, headers, timeout)
+        raw, transport_failed = _post_json_status(f"{base.rstrip('/')}{path}", payload, headers, timeout)
+        if transport_failed:
+            saw_transport_error = True
         if raw and len(raw) > 44:
             if raw[:4] == b"RIFF":
                 return raw
             return pcm16_to_wav_bytes(raw, sample_rate=24000, channels=1)
+    if saw_transport_error:
+        evict_cached_models("tts_health", base)
+        store_probe_failure("tts", base, cooldown_sec=8.0)
     return None
 
 

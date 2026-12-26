@@ -46,6 +46,7 @@ class VirtualRedCursor:
     ) -> None:
         self._is_enabled = is_enabled or (lambda: True)
         self._color = color or "#ff2d3d"
+        self._rgb: Tuple[float, float, float] = _hex_to_rgb(self._color)
         self._win: Any = None
         self._area: Any = None
         self._visible = False
@@ -56,10 +57,17 @@ class VirtualRedCursor:
         self._anim_gen = 0
         self._anim_timer_id: Optional[int] = None
         self._ripple_timer_id: Optional[int] = None
+        self._reticle_timer_id: Optional[int] = None
+        self._screen_size_cache: Optional[Tuple[int, int]] = None
+        self._screen_size_ts: float = 0.0
+        self._GLib: Any = None
         self._lock = threading.Lock()
         self._gtk_ready: Optional[bool] = None
+        self._destroyed: bool = False
 
     def _ensure_gtk_window(self) -> bool:
+        if self._destroyed:
+            return False
         if self._win is not None:
             return True
         if self._gtk_ready is False:
@@ -127,6 +135,9 @@ class VirtualRedCursor:
         return True
 
     def _screen_size(self) -> Tuple[int, int]:
+        now = time.monotonic()
+        if self._screen_size_cache is not None and (now - self._screen_size_ts) < 5.0:
+            return self._screen_size_cache
         try:
             display = self._Gdk.Display.get_default()
             if display is not None:
@@ -134,10 +145,12 @@ class VirtualRedCursor:
                 if mon is not None:
                     geo = mon.get_geometry()
                     if geo.width > 200 and geo.height > 200:
-                        return int(geo.width), int(geo.height)
+                        self._screen_size_cache = (int(geo.width), int(geo.height))
+                        self._screen_size_ts = now
+                        return self._screen_size_cache
         except Exception:
             pass
-        return 1920, 1080
+        return self._screen_size_cache or (1920, 1080)
 
     def _move_window_to_norm(self, nx: float, ny: float) -> None:
         if self._win is None:
@@ -158,7 +171,7 @@ class VirtualRedCursor:
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
 
-        r, g, b = _hex_to_rgb(self._color)
+        r, g, b = self._rgb
         tx, ty = float(self.TIP_X), float(self.TIP_Y)
 
         # Expanding click ripple centered at pointer tip
@@ -237,6 +250,8 @@ class VirtualRedCursor:
 
         Events: ``"show"`` | ``"hide"`` | ``"move"`` | ``"click"`` | ``"right_click"`` | ``"double_click"`` | ``"drag"`` | ``"scroll"`` | ``"reticle"``
         """
+        if self._destroyed:
+            return
         ev = (event or "").strip().lower()
         if ev == "reticle":
             self._schedule(self._flash_reticle_on_main, max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny))))
@@ -249,19 +264,50 @@ class VirtualRedCursor:
         self._schedule(self._apply_event_on_main, ev, clamped_x, clamped_y, detail)
 
     def _schedule(self, fn: Callable[..., Any], *args: Any) -> None:
+        if self._destroyed:
+            return
         try:
-            from gi.repository import GLib
+            GLib = self._GLib
+            if GLib is None:
+                from gi.repository import GLib as _GLib
 
+                self._GLib = _GLib
+                GLib = _GLib
             GLib.idle_add(lambda: (fn(*args), False)[1])
         except Exception:
             pass
 
+    def _cancel_timers(self, *, include_reticle: bool = True) -> None:
+        GLib = self._GLib
+        if GLib is None:
+            return
+        attrs = ("_anim_timer_id", "_ripple_timer_id", "_reticle_timer_id") if include_reticle else (
+            "_anim_timer_id",
+            "_ripple_timer_id",
+        )
+        for attr in attrs:
+            tid = getattr(self, attr, None)
+            if tid is not None:
+                setattr(self, attr, None)
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+
     def _apply_event_on_main(self, ev: str, nx: float, ny: float, detail: str) -> None:
+        if self._destroyed:
+            return
         if not self._is_enabled():
             self._hide_on_main()
             return
         if not self._ensure_gtk_window():
             return
+        if self._reticle_timer_id is not None and self._GLib is not None:
+            try:
+                self._GLib.source_remove(self._reticle_timer_id)
+            except Exception:
+                pass
+            self._reticle_timer_id = None
         if not self._visible:
             self._move_window_to_norm(nx, ny)
             self._win.show_all()
@@ -283,23 +329,36 @@ class VirtualRedCursor:
 
     def _flash_reticle_on_main(self, nx: float, ny: float) -> None:
         """Flash a target reticle even when the red companion cursor is disabled."""
+        if self._destroyed:
+            return
         if not self._ensure_gtk_window():
             return
+        GLib = self._GLib
+        if self._reticle_timer_id is not None:
+            try:
+                GLib.source_remove(self._reticle_timer_id)
+            except Exception:
+                pass
+            self._reticle_timer_id = None
         self._move_window_to_norm(nx, ny)
         if self._win is not None:
             self._win.show_all()
             self._visible = True
         self._start_ripple("left")
-        GLib = self._GLib
 
         def _hide_later() -> bool:
+            self._reticle_timer_id = None
+            if self._destroyed:
+                return False
             if not self._is_enabled():
                 self._hide_on_main()
             return False
 
-        GLib.timeout_add(420, _hide_later)
+        self._reticle_timer_id = GLib.timeout_add(420, _hide_later)
 
     def _animate_move(self, tx: float, ty: float, duration: float = 0.14) -> None:
+        if self._destroyed:
+            return
         GLib = self._GLib
         if self._anim_timer_id is not None:
             try:
@@ -320,6 +379,9 @@ class VirtualRedCursor:
         t_start = time.monotonic()
 
         def _tick() -> bool:
+            if self._destroyed:
+                self._anim_timer_id = None
+                return False
             t = min(1.0, (time.monotonic() - t_start) / duration)
             e = (t ** 3) * (10.0 + t * (-15.0 + 6.0 * t))
             inv = 1.0 - e
@@ -335,6 +397,8 @@ class VirtualRedCursor:
         self._anim_timer_id = GLib.timeout_add(16, _tick)
 
     def _start_ripple(self, button: str = "left") -> None:
+        if self._destroyed:
+            return
         GLib = self._GLib
         if self._ripple_timer_id is not None:
             try:
@@ -349,6 +413,9 @@ class VirtualRedCursor:
         dur = 0.34
 
         def _tick() -> bool:
+            if self._destroyed:
+                self._ripple_timer_id = None
+                return False
             p = (time.monotonic() - t_start) / dur
             if p >= 1.0:
                 self._ripple_progress = 0.0
@@ -364,6 +431,7 @@ class VirtualRedCursor:
         self._ripple_timer_id = GLib.timeout_add(16, _tick)
 
     def _hide_on_main(self) -> None:
+        self._cancel_timers(include_reticle=True)
         if self._win is not None and self._visible:
             try:
                 self._win.hide()
@@ -373,7 +441,10 @@ class VirtualRedCursor:
         self._ripple_progress = 0.0
 
     def destroy(self) -> None:
+        self._destroyed = True
+
         def _do_destroy() -> None:
+            self._cancel_timers(include_reticle=True)
             if self._win is not None:
                 try:
                     self._win.destroy()
@@ -383,4 +454,16 @@ class VirtualRedCursor:
                 self._area = None
             self._visible = False
 
-        self._schedule(_do_destroy)
+        if threading.current_thread() is threading.main_thread():
+            _do_destroy()
+            return
+        try:
+            GLib = self._GLib
+            if GLib is None:
+                from gi.repository import GLib as _GLib
+
+                self._GLib = _GLib
+                GLib = _GLib
+            GLib.idle_add(lambda: (_do_destroy(), False)[1])
+        except Exception:
+            pass

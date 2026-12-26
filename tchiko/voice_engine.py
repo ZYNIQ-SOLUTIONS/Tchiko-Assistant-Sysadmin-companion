@@ -51,7 +51,16 @@ from .config_manager import (
     vllm_base_urls,
 )
 from .live_models import DEFAULT_STT_MODEL, VOICE_MODELS as LIVE_VOICE_MODELS
+from .model_probe_cache import (
+    clear_probe_failure,
+    get_cached_models,
+    is_probe_in_backoff,
+    pooled_urlopen,
+    store_cached_models,
+    store_probe_failure,
+)
 
+_ORIG_URLOPEN = urllib.request.urlopen
 _log = logging.getLogger("tchiko.voice_engine")
 
 
@@ -247,8 +256,19 @@ _BARE_WAKE_ONLY_RE = re.compile(
 _INCOMPLETE_TAIL_RE = re.compile(
     r"(?:,|\.\.\.|—|-|"
     r"\b(?:and|or|but|so|then|because|if|when|while|that|which|who|where|to|for|with|from|into|about|on|in|at|of|"
-    r"like|uh|um|erm|hmm|wait|hold on|also|actually|please|can you|could you|would you|i want to|i need to|"
+    r"like|uh|um|erm|hmm|wait|hold on|also|actually|can you|could you|would you|i want to|i need to|"
     r"let me|check|open|launch|install|remove|delete|fix|run|find|search|navigate|go))\s*$",
+    re.IGNORECASE,
+)
+
+_PREP_TAIL_RE = re.compile(r"\b(?:on|in|at|to|for|with|from|into|about|of)\s*$", re.IGNORECASE)
+_COMPLETE_PHRASAL_TAIL_RE = re.compile(
+    r"\b(?:turn|switch|power|toggle|put|keep|leave|log|sign|plug|zoom|cut|copy|paste)\b"
+    r".*\b(?:on|in|off|out|up|down)\s*$",
+    re.IGNORECASE,
+)
+_WH_QUESTION_PREP_RE = re.compile(
+    r"^(?:what|which|who|where)\b.*\b(?:on|in|at|to|for|with|from|about)\s*$",
     re.IGNORECASE,
 )
 
@@ -263,8 +283,15 @@ _CLEAR_TASK_RE = re.compile(
     r"open\s+(?:firefox|chrome|chromium|brave|edge|browser|terminal|code|vscode|settings|files|obsidian|spotify|discord|slack|calculator)|"
     r"launch\s+[a-z0-9._-]+|navigate\s+to|go\s+to\s+\S+\.\S+|"
     r"diagnose|audit|scan|vacuum|rotate\s+logs|"
-    r"check\s+(?:my\s+)?(?:disk|ram|memory|cpu|gpu|port|ports|docker|container|containers|service|services|logs|nginx|postgres|git|network|wifi|ip|battery|temp|temps|temperature|temperatures|processes|system)|"
+    r"check\s+(?:my\s+|the\s+)?(?:disk|ram|memory|cpu|gpu|port|ports|docker|container|containers|service|services|logs?|nginx|postgres|git|network|wifi|ip|battery|temp|temps|temperature|temperatures|processes|system|status|files?)|"
+    r"show\s+(?:me\s+)?(?:the\s+|my\s+)?(?:disk|ram|memory|cpu|gpu|port|ports|docker|containers?|services?|logs?|processes|files?|status|ip|uptime)|"
+    r"list\s+(?:all\s+|the\s+|my\s+)?(?:files?|folders?|directories|dirs?|containers?|services?|processes|ports|packages|apps?)|"
     r"what(?:'s| is)\s+(?:using|on)\s+port\s+\d+|"
+    r"what(?:'s| is)\s+my\s+(?:ip|hostname|os|distro|kernel|uptime|disk|ram|memory|cpu|gpu|version)|"
+    r"how\s+much\s+(?:disk|ram|memory|space|storage|swap)\b|"
+    r"fix\s+(?:my\s+|the\s+|this\s+)?[a-z0-9._-]+|debug\s+|"
+    r"(?:start|stop)\s+(?:the\s+|my\s+)?(?:docker|nginx|postgres|redis|service|server|container|app)\b|"
+    r"run\s+(?:the\s+)?(?:tests?|build|command|script|pytest|make|npm|cargo|pip|uv)\b|"
     r"systemctl|docker\s+|kubectl|apt\s+|apt-get|snap\s+|flatpak|git\s+|ssh\s+|chmod|chown|grep\s+|find\s+|"
     r"scroll\s+(?:up|down)|click\s+on|double\s+click|right\s+click|close\s+(?:this\s+)?(?:tab|window)|new\s+tab|copy\s+that|paste|screenshot)\b)",
     re.IGNORECASE,
@@ -326,10 +353,15 @@ def is_utterance_incomplete(text: str) -> bool:
         return True
     if is_bare_wake_phrase(t):
         return True
-    # Strip trailing single period added by STT when evaluating trailing conjunctions/prepositions
-    probe = re.sub(r"\.$", "", t).strip() if not t.endswith("...") else t
+    # Strip trailing sentence punctuation added by STT when evaluating trailing conjunctions/prepositions
+    probe = re.sub(r"[.?!]+$", "", t).strip() if not t.endswith("...") else t
     if _INCOMPLETE_TAIL_RE.search(probe):
-        return True
+        if _PREP_TAIL_RE.search(probe) and (
+            _COMPLETE_PHRASAL_TAIL_RE.search(probe) or _WH_QUESTION_PREP_RE.search(probe)
+        ):
+            pass
+        else:
+            return True
     # Single-word filler or starter ("well", "actually", "hey", "so")
     words = probe.split()
     if len(words) == 1 and words[0].lower() in ("well", "so", "um", "uh", "wait", "actually", "hey", "please", "tchiko"):
@@ -1068,6 +1100,9 @@ class TchikoVoiceEngine:
         self._awake_until = 0.0
         self._busy_agent = False
         self._stt_sem = threading.Semaphore(1)
+        self._stt_queue: Deque[Tuple[bytes, float, int, int]] = collections.deque()
+        self._stt_queue_lock = threading.Lock()
+        self._direct_execute_mode: Optional[bool] = None
         self.on_partial_transcript: Optional[Callable[[str], None]] = None
         self.on_speech_onset: Optional[Callable[[], None]] = None
         self.live_upgrade = None
@@ -1115,6 +1150,16 @@ class TchikoVoiceEngine:
         """Notify voice engine when the agent is executing a task."""
         self._busy_agent = bool(busy)
 
+    def set_direct_execute_mode(self, enabled: bool) -> None:
+        """Enable or disable 0ms coalescer flush for complete Live Mode utterances."""
+        self._direct_execute_mode = bool(enabled)
+
+    def _is_direct_execute_mode(self) -> bool:
+        if self._direct_execute_mode is not None:
+            return self._direct_execute_mode
+        live_cfg = self.config.data.get("live_mode") or {}
+        return bool(live_cfg.get("direct_execute", True))
+
     def _emit_state(self, state: str, detail: str = "") -> None:
         try:
             from .live_monitor import record_live_step
@@ -1158,27 +1203,32 @@ class TchikoVoiceEngine:
         return raw
 
     def _find_vllm_models(self) -> Optional[Tuple[str, List[str]]]:
-        """Probe configured vLLM endpoints for live served model IDs (cached briefly)."""
-        now = time.monotonic()
-        cached = getattr(self, "_vllm_probe_cache", None)
-        if cached is not None and (now - cached[0]) < 15.0:
-            return cached[1]
+        """Probe configured vLLM endpoints for live served model IDs via shared cache."""
         api_key = vllm_api_key(self.config.data)
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        found: Optional[Tuple[str, List[str]]] = None
         for base_url in vllm_base_urls(self.config.data):
+            if is_probe_in_backoff("llm", base_url):
+                continue
+            cached = get_cached_models("llm", base_url)
+            if cached is not None:
+                return base_url, cached
             try:
                 req = urllib.request.Request(f"{base_url}/v1/models", headers=headers, method="GET")
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                with pooled_urlopen(
+                    req,
+                    timeout=1.0,
+                    urlopen_fn=urllib.request.urlopen,
+                    orig_urlopen=_ORIG_URLOPEN,
+                ) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
                 if ids:
-                    found = (base_url, ids)
-                    break
+                    store_cached_models("llm", base_url, ids)
+                    return base_url, ids
+                store_probe_failure("llm", base_url, cooldown_sec=6.0)
             except Exception:
-                continue
-        self._vllm_probe_cache = (now, found)
-        return found
+                store_probe_failure("llm", base_url, cooldown_sec=10.0)
+        return None
 
     def _pick_vllm_chat_target(self) -> Optional[Tuple[str, str]]:
         if self._voice_backend() == "ollama":
@@ -1287,7 +1337,8 @@ class TchikoVoiceEngine:
         if self._silero is None:
             from .silero_vad import BargeInDetector, SileroVAD
 
-            self._silero = SileroVAD()
+            cutoff_ms = max(250, min(1800, int(self._voice_cfg().get("silence_cutoff_ms") or 520)))
+            self._silero = SileroVAD(min_silence_ms=cutoff_ms)
             self._barge_detector = BargeInDetector(self._silero, consecutive_frames=3)
         return self._silero
 
@@ -1317,7 +1368,12 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=4):
+            with pooled_urlopen(
+                req,
+                timeout=4,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ):
                 pass
         except Exception:
             pass
@@ -1328,6 +1384,8 @@ class TchikoVoiceEngine:
             self._active = False
             self._live_session += 1
             self._turn_coalescer.clear()
+        with self._stt_queue_lock:
+            self._stt_queue.clear()
 
     def stop_live(self) -> None:
         """Stop live voice listening and cancel any active playback."""
@@ -1337,9 +1395,17 @@ class TchikoVoiceEngine:
             self._live_session += 1
         self._stop_event.set()
         self._turn_coalescer.clear()
+        with self._stt_queue_lock:
+            self._stt_queue.clear()
         self._active_speech_gen = 0
         self._terminate_recorder()
         self.stop_speaking()
+        try:
+            from .streaming_stt import close_realtime_ws_pool
+
+            close_realtime_ws_pool()
+        except Exception:
+            pass
         self._listen_gen += 1
         listen_thread = self._listen_thread
         if listen_thread is not None and listen_thread.is_alive() and listen_thread is not threading.current_thread():
@@ -1437,7 +1503,7 @@ class TchikoVoiceEngine:
 
     def _adaptive_silence_chunks(self, speech_chunks: int) -> int:
         """Return natural silence cutoff tailored to utterance length (allows brief breathing pauses)."""
-        base_ms = max(350, min(1800, int(self._voice_cfg().get("silence_cutoff_ms") or 620)))
+        base_ms = max(250, min(1800, int(self._voice_cfg().get("silence_cutoff_ms") or 520)))
         speech_ms = speech_chunks * self.CHUNK_MS
         if speech_ms < 1600:
             target_ms = min(base_ms, 520)
@@ -1445,7 +1511,7 @@ class TchikoVoiceEngine:
             target_ms = min(1800, int(base_ms * 1.35))
         else:
             target_ms = base_ms
-        return max(14, int(target_ms / self.CHUNK_MS))
+        return max(12, int(target_ms / self.CHUNK_MS))
 
     def _listen_loop(self, listen_gen: int = 0) -> None:
         """Continuously stream 20ms mic PCM, run RMS+ZCR adaptive VAD, and transcribe off-thread."""
@@ -1473,6 +1539,7 @@ class TchikoVoiceEngine:
 
         barge_chunks = 0
         onset_chunks = 0
+        resume_hits = 0
         restarts = 0
         partial_ms = 0
 
@@ -1491,6 +1558,7 @@ class TchikoVoiceEngine:
                                 speech_frames = []
                                 pre_buf.clear()
                                 partial_ms = 0
+                                resume_hits = 0
                                 continue
                             if proc is not None:
                                 self._release_listen_recorder(proc)
@@ -1531,6 +1599,7 @@ class TchikoVoiceEngine:
                             self.stop_speaking()
                             barge_chunks = 0
                             onset_chunks = 0
+                            resume_hits = 0
                             in_speech = True
                             speech_frames = list(pre_buf)
                             speech_chunks = len(speech_frames)
@@ -1551,6 +1620,7 @@ class TchikoVoiceEngine:
                     silence_chunks = 0
                     speech_chunks = 0
                     onset_chunks = 0
+                    resume_hits = 0
                     continue
 
                 if not in_speech:
@@ -1572,6 +1642,7 @@ class TchikoVoiceEngine:
                         if onset_chunks >= 3:  # 60ms continuous voice rejects keystrokes/clicks
                             in_speech = True
                             onset_chunks = 0
+                            resume_hits = 0
                             speech_frames = list(pre_buf)
                             speech_chunks = 3
                             silence_chunks = 0
@@ -1583,15 +1654,28 @@ class TchikoVoiceEngine:
                 else:
                     speech_frames.append(chunk)
                     speech_chunks += 1
+                    silero = self._ensure_silero()
                     still_speech = False
                     try:
-                        still_speech = bool(self._ensure_silero().is_speech(chunk))
+                        still_speech = bool(silero.is_speech(chunk))
                     except Exception:
                         still_speech = False
-                    if (not still_speech) and rms < threshold * 0.70:
+                    is_onnx = getattr(silero, "backend", "") == "silero-onnx"
+                    voice_energy = is_voice_like_frame(rms, zcr, threshold)
+                    is_silence_frame = (not still_speech) and (
+                        (not voice_energy) if is_onnx else (rms < threshold * 0.85)
+                    )
+                    if is_silence_frame:
                         silence_chunks += 1
+                        resume_hits = 0
                     else:
-                        silence_chunks = 0
+                        if silence_chunks > 0:
+                            resume_hits += 1
+                            if resume_hits >= 2 or (still_speech and voice_energy):
+                                silence_chunks = 0
+                                resume_hits = 0
+                        else:
+                            resume_hits = 0
 
                     partial_ms += self.CHUNK_MS
                     speech_ms = max(0, (speech_chunks - silence_chunks) * self.CHUNK_MS)
@@ -1608,13 +1692,15 @@ class TchikoVoiceEngine:
                     except Exception:
                         _log.debug("mid-utterance partial STT schedule failed", exc_info=True)
 
+                    active_chunks = max(0, speech_chunks - silence_chunks)
+                    max_sil = self._adaptive_silence_chunks(active_chunks)
+                    silero.min_silence_ms = max_sil * self.CHUNK_MS
                     sil_ms = silence_chunks * self.CHUNK_MS
                     try:
-                        if self._ensure_silero().end_of_turn(sil_ms) and speech_chunks >= min_speech_chunks:
-                            silence_chunks = max(silence_chunks, self._adaptive_silence_chunks(speech_chunks))
+                        if silero.end_of_turn(sil_ms) and active_chunks >= min_speech_chunks:
+                            silence_chunks = max(silence_chunks, max_sil)
                     except Exception:
                         _log.debug("Silero end-of-turn check failed", exc_info=True)
-                    max_sil = self._adaptive_silence_chunks(speech_chunks - silence_chunks)
                     if silence_chunks >= max_sil or speech_chunks >= max_speech_chunks:
                         timer = getattr(self, "speech_timer", None)
                         if timer is not None:
@@ -1630,19 +1716,14 @@ class TchikoVoiceEngine:
                         dur_chunks = speech_chunks - silence_chunks
                         speech_chunks = 0
                         silence_chunks = 0
+                        resume_hits = 0
                         trim_thresh = max(180.0, noise_floor * 1.6)
 
                         if dur_chunks >= min_speech_chunks:
-                            # Dispatch STT off-thread so the mic pipe is continuously drained with zero lag.
-                            if self._stt_sem.acquire(blocking=False):
-                                finished_gen = int(self._active_speech_gen)
-                                finished_session = int(self._live_session)
-                                threading.Thread(
-                                    target=self._run_stt_worker,
-                                    args=(captured, trim_thresh, finished_gen, finished_session),
-                                    daemon=True,
-                                    name="tchiko-stt",
-                                ).start()
+                            # Dispatch or queue STT off-thread so the mic pipe is continuously drained.
+                            finished_gen = int(self._active_speech_gen)
+                            finished_session = int(self._live_session)
+                            self._enqueue_or_start_stt(captured, trim_thresh, finished_gen, finished_session)
                         elif self._active and not self._stop_event.is_set():
                             self._emit_state("listening", "Listening…")
         except Exception as exc:
@@ -1653,6 +1734,28 @@ class TchikoVoiceEngine:
             self._release_listen_recorder(proc)
             if listen_gen == self._listen_gen and not self._stop_event.is_set():
                 self._active = False
+
+    def _enqueue_or_start_stt(
+        self,
+        captured: bytes,
+        trim_thresh: float,
+        finished_gen: int,
+        finished_session: int,
+    ) -> None:
+        with self._stt_queue_lock:
+            if self._stt_sem.acquire(blocking=False):
+                threading.Thread(
+                    target=self._run_stt_worker,
+                    args=(captured, trim_thresh, finished_gen, finished_session),
+                    daemon=True,
+                    name="tchiko-stt",
+                ).start()
+                return
+            if len(self._stt_queue) >= 4:
+                prev_pcm, prev_thresh, _, _ = self._stt_queue.pop()
+                captured = prev_pcm + captured
+                trim_thresh = min(prev_thresh, trim_thresh)
+            self._stt_queue.append((captured, trim_thresh, finished_gen, finished_session))
 
     def _session_is_current(self, session: Optional[int]) -> bool:
         """True when ``session`` is absent or still the active Live Mode session."""
@@ -1679,6 +1782,13 @@ class TchikoVoiceEngine:
             return
         if len(pcm_bytes) < self.SAMPLE_RATE:  # need ~0.5 s of audio
             return
+        try:
+            from .streaming_stt import has_live_stt_candidate
+
+            if not has_live_stt_candidate(self.config.data):
+                return
+        except Exception:
+            pass
         if not self._partial_stt_lock.acquire(blocking=False):
             return
         bound_gen = int(utterance_gen)
@@ -1714,20 +1824,42 @@ class TchikoVoiceEngine:
 
     def _run_stt_worker(
         self,
-        pcm_bytes: bytes,
+        pcm_bytes: Optional[bytes] = None,
         trim_thresh: float = 220.0,
         utterance_gen: int = 0,
         session: Optional[int] = None,
     ) -> None:
+        released = False
         try:
-            self._handle_captured_pcm(
-                pcm_bytes,
-                trim_thresh=trim_thresh,
-                utterance_gen=utterance_gen,
-                session=session,
-            )
+            if pcm_bytes is not None:
+                try:
+                    self._handle_captured_pcm(
+                        pcm_bytes,
+                        trim_thresh=trim_thresh,
+                        utterance_gen=utterance_gen,
+                        session=session,
+                    )
+                except Exception:
+                    _log.warning("STT worker failed for utterance", exc_info=True)
+            while True:
+                with self._stt_queue_lock:
+                    if not self._stt_queue:
+                        self._stt_sem.release()
+                        released = True
+                        break
+                    next_item = self._stt_queue.popleft()
+                try:
+                    self._handle_captured_pcm(
+                        next_item[0],
+                        trim_thresh=next_item[1],
+                        utterance_gen=next_item[2],
+                        session=next_item[3],
+                    )
+                except Exception:
+                    _log.warning("STT worker failed for queued utterance", exc_info=True)
         finally:
-            self._stt_sem.release()
+            if not released:
+                self._stt_sem.release()
             if self._active and not self._stop_event.is_set() and not self._is_speaking:
                 self._emit_state("listening", "Listening…")
 
@@ -1892,9 +2024,12 @@ class TchikoVoiceEngine:
         # Buffer first so a trailing fragment can still join an unfinished turn.
         self._turn_coalescer.add_segment(text, finished_gen, finished_session)
         pending = self._turn_coalescer.pending_text
-        if pending and is_complete_actionable_live_transcript(pending):
-            # Complete actionable commands skip the 650 ms coalescer grace.
-            # Incomplete fragments that end with and/to/open still wait.
+        if pending and self._session_is_current(finished_session) and (
+            (self._is_direct_execute_mode() and not is_utterance_incomplete(pending))
+            or is_complete_actionable_live_transcript(pending)
+        ):
+            # Complete commands (and non-incomplete commands in direct-execute mode)
+            # flush immediately without waiting for coalescer grace.
             self._turn_coalescer.flush_now()
 
     def classify_voice_turn(self, text: str, history: Optional[List[dict]] = None) -> str:
@@ -1944,7 +2079,7 @@ class TchikoVoiceEngine:
         verdict = self._quick_llm_humanize(
             cls_prompt,
             f"{hist_hint}User: {clean}",
-            timeout=2,
+            timeout=0.45,
             max_tokens=4,
             temperature=0.0,
         )
@@ -1985,7 +2120,12 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 return str(data.get("text") or "").strip() or None
         except Exception:
@@ -2032,7 +2172,12 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 choices = data.get("choices") or []
                 txt = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
@@ -2075,7 +2220,12 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 choices = data.get("choices") or []
                 if not choices:
@@ -2112,7 +2262,7 @@ class TchikoVoiceEngine:
             from .gemini_speech import gemini_speech_enabled, transcribe_wav as gemini_transcribe
 
             if gemini_speech_enabled():
-                gemini_text = gemini_transcribe(wav_bytes, timeout=float(timeout))
+                gemini_text = gemini_transcribe(wav_bytes, timeout=min(float(timeout), 8.0))
                 if gemini_text:
                     return gemini_text
         except Exception:
@@ -2295,7 +2445,12 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 wav_bytes = resp.read()
                 if wav_bytes and len(wav_bytes) > 44:
                     return wav_bytes
@@ -2612,7 +2767,12 @@ class TchikoVoiceEngine:
                     headers=v_headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(v_req, timeout=timeout) as v_resp:
+                with pooled_urlopen(
+                    v_req,
+                    timeout=timeout,
+                    urlopen_fn=urllib.request.urlopen,
+                    orig_urlopen=_ORIG_URLOPEN,
+                ) as v_resp:
                     for raw_line in v_resp:
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line or not line.startswith("data:"):
@@ -2630,6 +2790,7 @@ class TchikoVoiceEngine:
                 if v_full:
                     return v_full
             except Exception:
+                store_probe_failure("llm", v_url, cooldown_sec=10.0)
                 if self._voice_backend() == "vllm":
                     return None
 
@@ -2652,7 +2813,12 @@ class TchikoVoiceEngine:
         )
         parts: List[str] = []
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 for raw_line in resp:
                     if not raw_line.strip():
                         continue
@@ -2672,7 +2838,7 @@ class TchikoVoiceEngine:
         self,
         system_prompt: str,
         user_text: str,
-        timeout: int = 4,
+        timeout: float = 4.0,
         max_tokens: int = 48,
         temperature: float = 0.6,
     ) -> Optional[str]:
@@ -2680,42 +2846,55 @@ class TchikoVoiceEngine:
         vllm_chat = self._pick_vllm_chat_target()
         if vllm_chat is not None:
             v_url, v_model = vllm_chat
-            api_key = vllm_api_key(self.config.data)
-            v_headers = {"Content-Type": "application/json"}
-            if api_key:
-                v_headers["Authorization"] = f"Bearer {api_key}"
-            v_payload = {
-                "model": v_model,
-                "stream": False,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
-            }
-            try:
-                v_req = urllib.request.Request(
-                    f"{v_url}/v1/chat/completions",
-                    data=json.dumps(v_payload).encode("utf-8"),
-                    headers=v_headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(v_req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    choices = data.get("choices") or []
-                    out = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
-                    out = prepare_speech_text(out, max_chars=220)
-                    if out:
-                        return out
-            except Exception:
-                if self._voice_backend() == "vllm":
-                    return None
+            if not is_probe_in_backoff("llm", v_url):
+                api_key = vllm_api_key(self.config.data)
+                v_headers = {"Content-Type": "application/json"}
+                if api_key:
+                    v_headers["Authorization"] = f"Bearer {api_key}"
+                v_payload = {
+                    "model": v_model,
+                    "stream": False,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_text},
+                    ],
+                }
+                try:
+                    v_req = urllib.request.Request(
+                        f"{v_url}/v1/chat/completions",
+                        data=json.dumps(v_payload).encode("utf-8"),
+                        headers=v_headers,
+                        method="POST",
+                    )
+                    with pooled_urlopen(
+                        v_req,
+                        timeout=timeout,
+                        urlopen_fn=urllib.request.urlopen,
+                        orig_urlopen=_ORIG_URLOPEN,
+                    ) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        choices = data.get("choices") or []
+                        out = str(((choices[0].get("message") or {}).get("content") or "")).strip() if choices else ""
+                        out = prepare_speech_text(out, max_chars=220)
+                        clear_probe_failure("llm", v_url)
+                        if out:
+                            return out
+                except Exception:
+                    store_probe_failure("llm", v_url, cooldown_sec=10.0)
+                    if self._voice_backend() == "vllm":
+                        return None
+            elif self._voice_backend() == "vllm":
+                return None
 
         if not self._legacy_ollama_voice() and self._voice_backend() == "vllm":
             return None
-        url = f"{self._ollama_url()}/api/chat"
+        base_ollama = self._ollama_url()
+        if is_probe_in_backoff("llm", base_ollama):
+            return None
+        url = f"{base_ollama}/api/chat"
         payload = {
             "model": "lfm3-audio:2b" if not self._legacy_ollama_voice() else self.model_name,
             "stream": False,
@@ -2733,12 +2912,19 @@ class TchikoVoiceEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pooled_urlopen(
+                req,
+                timeout=timeout,
+                urlopen_fn=urllib.request.urlopen,
+                orig_urlopen=_ORIG_URLOPEN,
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 out = str((data.get("message") or {}).get("content") or "").strip()
                 out = prepare_speech_text(out, max_chars=220)
+                clear_probe_failure("llm", base_ollama)
                 return out or None
         except Exception:
+            store_probe_failure("llm", base_ollama, cooldown_sec=10.0)
             return None
 
     def generate_start_ack(self, user_prompt: str) -> str:

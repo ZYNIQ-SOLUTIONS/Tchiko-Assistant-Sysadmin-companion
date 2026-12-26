@@ -11,7 +11,7 @@ import logging
 import math
 import struct
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence
 
 import config
 
@@ -68,6 +68,11 @@ class SileroVAD:
         self._scorer = scorer
         self._session = None
         self._state = None
+        self._np: Any = None
+        self._input_names: Optional[set[str]] = None
+        self._sr_arr: Any = None
+        self._pad_buf: Any = None
+        self._init_state: Any = None
         self.backend = "energy"
         if scorer is None:
             self._try_load_onnx(onnx_path)
@@ -86,12 +91,31 @@ class SileroVAD:
         if path is None or not Path(path).is_file():
             return
         try:
+            import numpy as np  # type: ignore[import-not-found]
             import onnxruntime as ort  # type: ignore[import-not-found]
 
-            self._session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            # One 20 ms audio chunk is tiny. The default per-core ONNX pool
+            # otherwise spins between chunks and competes with GTK for CPU.
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            self._session = ort.InferenceSession(
+                str(path), sess_options=options, providers=["CPUExecutionProvider"],
+            )
+            self._np = np
+            self._input_names = {i.name for i in self._session.get_inputs()}
+            self._sr_arr = np.array(self.sample_rate, dtype=np.int64)
+            self._pad_buf = np.zeros((1, SILERO_WINDOW), dtype=np.float32)
+            self._init_state = np.zeros((2, 1, 128), dtype=np.float32)
             self.backend = "silero-onnx"
         except Exception:
             self._session = None
+            self._np = None
+            self._input_names = None
+            self._sr_arr = None
+            self._pad_buf = None
+            self._init_state = None
             self.backend = "energy"
 
     def speech_prob(self, pcm: bytes) -> float:
@@ -106,36 +130,49 @@ class SileroVAD:
         return energy_speech_prob(pcm)
 
     def _infer_onnx(self, pcm: bytes) -> float:
-        import numpy as np  # type: ignore[import-not-found]
-
-        wav = np.array(_pcm16_to_floats(pcm), dtype=np.float32)
-        if wav.size < SILERO_WINDOW:
-            pad = np.zeros(SILERO_WINDOW, dtype=np.float32)
-            pad[: wav.size] = wav
-            wav = pad
-        else:
-            wav = wav[:SILERO_WINDOW]
-        inputs = {"input": wav.reshape(1, -1), "sr": np.array(self.sample_rate, dtype=np.int64)}
-        # Silero ONNX variants differ in input names; try the common set.
+        n = min(len(pcm) // 2, SILERO_WINDOW)
+        if n <= 0:
+            return 0.0
         session = self._session
         assert session is not None
-        names = {i.name for i in session.get_inputs()}
+        np = self._np
+        if np is None:
+            import numpy as np  # type: ignore[import-not-found]
+
+            self._np = np
+        buf = self._pad_buf
+        if buf is None:
+            buf = np.zeros((1, SILERO_WINDOW), dtype=np.float32)
+            self._pad_buf = buf
+        else:
+            buf.fill(0.0)
+        raw = np.frombuffer(pcm, dtype="<i2", count=n)
+        np.multiply(raw, np.float32(1.0 / 32768.0), out=buf[0, :n], casting="unsafe")
+
+        names = self._input_names
+        if names is None:
+            names = {i.name for i in session.get_inputs()}
+            self._input_names = names
         feed = {}
         if "input" in names:
-            feed["input"] = inputs["input"]
+            feed["input"] = buf
         elif "x" in names:
-            feed["x"] = inputs["input"]
+            feed["x"] = buf
         if "sr" in names:
-            feed["sr"] = inputs["sr"]
+            if self._sr_arr is None:
+                self._sr_arr = np.array(self.sample_rate, dtype=np.int64)
+            feed["sr"] = self._sr_arr
         if "state" in names:
             state = self._state
             if state is None:
-                state = np.zeros((2, 1, 128), dtype=np.float32)
+                if self._init_state is None:
+                    self._init_state = np.zeros((2, 1, 128), dtype=np.float32)
+                state = self._init_state
             feed["state"] = state
         outs = session.run(None, feed)
         if len(outs) > 1:
             self._state = outs[1]
-        prob = float(np.array(outs[0]).reshape(-1)[0])
+        prob = float(np.asarray(outs[0]).flat[0])
         return max(0.0, min(1.0, prob))
 
     def is_speech(self, pcm: bytes, *, barge_in: bool = False) -> bool:

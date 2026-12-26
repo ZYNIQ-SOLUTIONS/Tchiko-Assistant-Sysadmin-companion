@@ -16,13 +16,16 @@ GDK_BACKEND = os.environ.get("GDK_BACKEND", "x11,wayland")
 DISPLAY = os.environ.get("DISPLAY", ":0")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-TCHIKO_LIVE_GEMINI_SPEECH = os.environ.get("TCHIKO_LIVE_GEMINI_SPEECH", "1")
+TCHIKO_LIVE_GEMINI_SPEECH = os.environ.get("TCHIKO_LIVE_GEMINI_SPEECH", "0")
 
 
 def set_defaults() -> None:
     """Apply desktop environment defaults when starting the GUI application."""
     os.environ.setdefault("GDK_BACKEND", "x11,wayland")
     os.environ.setdefault("DISPLAY", ":0")
+    # Live imports NumPy lazily on a worker. A full OpenBLAS pool spins up
+    # during that import even for our tiny audio frames, starving GTK.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def get_env(name: str, default: Optional[str] = None) -> Optional[str]:

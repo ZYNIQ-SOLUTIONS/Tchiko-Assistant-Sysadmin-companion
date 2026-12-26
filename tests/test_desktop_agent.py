@@ -466,6 +466,125 @@ class TestDesktopVisionAgent(unittest.TestCase):
         mock_inv.assert_called_once_with(1)
         self.assertEqual(fake_ctrl.execute_action.call_count, 0)
 
+    def test_uinput_restore_pointer_silent_skips_xdotool_subprocess(self) -> None:
+        ctrl = DesktopInputController()
+        ctrl.backend = "uinput"
+        moves: list[tuple[float, float, float]] = []
+        ctrl._uinput = MagicMock()
+        ctrl._uinput.move_norm.side_effect = lambda x, y, duration=0.0: moves.append((x, y, duration))
+
+        with (
+            patch("tchiko.desktop_agent.get_desktop_size", return_value=(1920, 1080)),
+            patch("tchiko.desktop_agent.subprocess.run", side_effect=AssertionError("xdotool must not run")) as mock_run,
+        ):
+            ctrl._restore_pointer_silent(0.25, 0.75)
+
+        mock_run.assert_not_called()
+        self.assertEqual(moves, [(0.25, 0.75, 0.0)])
+        self.assertEqual((ctrl._uinput._cur_x, ctrl._uinput._cur_y), (0.25, 0.75))
+
+    def test_read_gdk_pointer_xy_on_main_short_circuits_without_main_loop(self) -> None:
+        ctrl = DesktopInputController()
+        fake_ctx = MagicMock()
+        fake_ctx.acquire.return_value = True
+        fake_display = MagicMock()
+
+        with (
+            patch("gi.repository.Gdk.Display.get_default", return_value=fake_display),
+            patch("gi.repository.GLib.MainContext.default", return_value=fake_ctx),
+            patch("gi.repository.GLib.idle_add", side_effect=AssertionError("idle_add must not leak")),
+        ):
+            res = ctrl._read_gdk_pointer_xy_on_main()
+
+        self.assertIsNone(res)
+        fake_ctx.acquire.assert_called_once()
+        fake_ctx.release.assert_called_once()
+
+    def test_screen_and_desktop_size_cache_ttl(self) -> None:
+        from tchiko import desktop_agent as da
+
+        prev_screen = (da._CACHED_SCREEN_SIZE, da._CACHED_SCREEN_SIZE_TS)
+        prev_desktop = (da._CACHED_DESKTOP_SIZE, da._CACHED_DESKTOP_SIZE_TS)
+        try:
+            da._CACHED_SCREEN_SIZE = (1280, 720)
+            da._CACHED_SCREEN_SIZE_TS = da.time.monotonic()
+            da._CACHED_DESKTOP_SIZE = (2560, 1440)
+            da._CACHED_DESKTOP_SIZE_TS = da.time.monotonic()
+            with patch("tchiko.desktop_agent.subprocess.check_output", side_effect=AssertionError("xrandr must not run")):
+                self.assertEqual(da.get_screen_size(), (1280, 720))
+                self.assertEqual(da.get_desktop_size(), (2560, 1440))
+        finally:
+            da._CACHED_SCREEN_SIZE, da._CACHED_SCREEN_SIZE_TS = prev_screen
+            da._CACHED_DESKTOP_SIZE, da._CACHED_DESKTOP_SIZE_TS = prev_desktop
+
+    def test_virtual_red_cursor_cancels_timers_on_hide_and_destroy(self) -> None:
+        from tchiko.virtual_cursor import VirtualRedCursor
+
+        vc = VirtualRedCursor(is_enabled=lambda: True)
+        removed: list[int] = []
+        vc._GLib = MagicMock()
+        vc._GLib.source_remove.side_effect = lambda tid: removed.append(tid)
+        vc._win = MagicMock()
+        vc._visible = True
+        vc._anim_timer_id = 11
+        vc._ripple_timer_id = 22
+        vc._reticle_timer_id = 33
+
+        vc._hide_on_main()
+        self.assertEqual(removed, [11, 22, 33])
+        self.assertIsNone(vc._anim_timer_id)
+        self.assertIsNone(vc._ripple_timer_id)
+        self.assertIsNone(vc._reticle_timer_id)
+        self.assertFalse(vc._visible)
+
+        removed.clear()
+        vc._anim_timer_id = 44
+        vc._reticle_timer_id = 55
+        vc._win = MagicMock()
+        vc._schedule = lambda fn, *args: fn(*args)  # type: ignore[method-assign]
+        vc.destroy()
+        self.assertEqual(removed, [44, 55])
+        self.assertIsNone(vc._win)
+
+    def test_virtual_red_cursor_destroyed_guard_prevents_resurrection_and_sync_cleans_on_main_thread(self) -> None:
+        from tchiko.virtual_cursor import VirtualRedCursor
+
+        vc = VirtualRedCursor(is_enabled=lambda: True)
+        removed: list[int] = []
+        vc._GLib = MagicMock()
+        vc._GLib.source_remove.side_effect = lambda tid: removed.append(tid)
+        fake_win = MagicMock()
+        vc._win = fake_win
+        vc._area = MagicMock()
+        vc._visible = True
+        vc._anim_timer_id = 11
+        vc._ripple_timer_id = 22
+        vc._reticle_timer_id = 33
+
+        # Main-thread destroy() must synchronously cancel timers and destroy _win without waiting for idle_add
+        vc.destroy()
+        self.assertTrue(vc._destroyed)
+        self.assertEqual(removed, [11, 22, 33])
+        self.assertIsNone(vc._anim_timer_id)
+        self.assertIsNone(vc._ripple_timer_id)
+        self.assertIsNone(vc._reticle_timer_id)
+        self.assertIsNone(vc._win)
+        self.assertIsNone(vc._area)
+        self.assertFalse(vc._visible)
+        fake_win.destroy.assert_called_once()
+        vc._GLib.idle_add.assert_not_called()
+
+        # Late events and main-thread helpers must never resurrect _win or schedule timers after destroy()
+        vc.handle_cursor_event("click", 0.2, 0.2, "late")
+        vc.handle_cursor_event("reticle", 0.5, 0.5, "late")
+        vc._apply_event_on_main("show", 0.5, 0.5, "")
+        vc._flash_reticle_on_main(0.5, 0.5)
+        self.assertFalse(vc._ensure_gtk_window())
+        self.assertIsNone(vc._win)
+        self.assertFalse(vc._visible)
+        vc._GLib.idle_add.assert_not_called()
+        vc._GLib.timeout_add.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

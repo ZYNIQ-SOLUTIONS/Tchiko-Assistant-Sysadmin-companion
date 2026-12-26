@@ -2,6 +2,8 @@
 
 This document details the internal architecture, IPC protocols, mathematical rendering pipeline, and security model of **Tchiko Assistant (`Tchiko-Assistant-Sysadmin-companion`)**.
 
+> For visual schemas, ER diagrams, state machines, sequence diagrams, and flowcharts generated from the current codebase, see [`docs/diagrams/README.md`](diagrams/README.md).
+
 ---
 
 ## 1. Architectural Design Principles

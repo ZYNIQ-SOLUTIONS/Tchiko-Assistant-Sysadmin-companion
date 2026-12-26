@@ -1,6 +1,6 @@
 {
-  "updated_at": 1798220797.913781,
-  "count": 18,
+  "updated_at": 1798270420.719123,
+  "count": 24,
   "items": [
     {
       "slug": "change-light-cooling-system",
@@ -10,8 +10,8 @@
       "risk_tier": "MUTATING_LOCAL",
       "version": 1,
       "enabled": true,
-      "runs": 0,
-      "success_rate": 1.0
+      "runs": 1,
+      "success_rate": 0.0
     },
     {
       "slug": "change-light-fans-msi",
@@ -69,9 +69,42 @@
       "success_rate": 1.0
     },
     {
+      "slug": "expand-code-window-maximize",
+      "title": "Expand Code Window Maximize",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "instant-open-groq-bot",
+      "title": "Instant Open Groq Bot",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
       "slug": "light-colors-didnt-changed",
       "title": "Light Colors Didnt Changed",
       "category": "networking",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "okay-now-open-current",
+      "title": "Okay Now Open Current",
+      "category": "files",
       "maturity": "VERIFIED",
       "risk_tier": "MUTATING_LOCAL",
       "version": 1,
@@ -91,8 +124,30 @@
       "success_rate": 1.0
     },
     {
+      "slug": "open-current-chrome-then",
+      "title": "Open Current Chrome Then",
+      "category": "files",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
       "slug": "open-postman-also",
       "title": "Open Postman Also",
+      "category": "packages",
+      "maturity": "VERIFIED",
+      "risk_tier": "MUTATING_LOCAL",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 1.0
+    },
+    {
+      "slug": "open-record",
+      "title": "Open Record",
       "category": "packages",
       "maturity": "VERIFIED",
       "risk_tier": "MUTATING_LOCAL",
@@ -184,10 +239,21 @@
       "category": "services",
       "maturity": "VERIFIED",
       "risk_tier": "MUTATING_LOCAL",
-      "version": 1,
+      "version": 2,
       "enabled": true,
       "runs": 0,
       "success_rate": 1.0
+    },
+    {
+      "slug": "close-code-application",
+      "title": "Close Code Application",
+      "category": "files",
+      "maturity": "DRAFT",
+      "risk_tier": "PRIVILEGED_DESTRUCTIVE",
+      "version": 1,
+      "enabled": true,
+      "runs": 0,
+      "success_rate": 0.0
     },
     {
       "slug": "close-current-chrome-app",

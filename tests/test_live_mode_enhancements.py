@@ -184,8 +184,95 @@ class TestVirtualRedCursorAndConfig(unittest.TestCase):
             self.assertNotIn(LIVE_RESPONSE_TAG_INSTRUCTION, brief_off)
 
             cfg.data["live_mode"]["enabled"] = True
+            brief_silent = engine._build_context_brief(include_history=False)
+            self.assertIn("VirtualRedCursor", brief_silent)
+            self.assertNotIn("<tchiko_response", brief_silent)
+
+            cfg.data["live_mode"]["silent_actions"] = False
+            cfg.data["voice"]["speak_completions"] = True
             brief_on = engine._build_context_brief(include_history=False)
             self.assertIn("<tchiko_response", brief_on)
+            self.assertIn("VirtualRedCursor", brief_on)
+
+    def test_should_use_virtual_red_cursor_in_live_mode_even_when_setting_off(self) -> None:
+        from tchiko.live_config import should_use_virtual_red_cursor
+
+        self.assertFalse(should_use_virtual_red_cursor({"live_mode": {"enabled": False}, "desktop_control": {"show_virtual_cursor": False}}))
+        self.assertTrue(should_use_virtual_red_cursor({"live_mode": {"enabled": True}, "desktop_control": {"show_virtual_cursor": False}}))
+        self.assertTrue(should_use_virtual_red_cursor({"voice": {"enabled": True}, "desktop_control": {"show_virtual_cursor": False}}))
+        self.assertTrue(should_use_virtual_red_cursor({"live_mode": {"enabled": False}, "desktop_control": {"show_virtual_cursor": True}}))
+
+    def test_drag_normalizes_unit_coords_and_uses_instant_hop_when_preserving(self) -> None:
+        events: list[tuple[str, float, float]] = []
+        drag_calls: list[tuple[float, float, float, float, object]] = []
+        ctrl = DesktopInputController(on_cursor_event=lambda ev, x, y, _d: events.append((ev, x, y)))
+        ctrl.backend = "uinput"
+        ctrl.preserve_system_pointer = True
+        ctrl._query_pointer_norm = lambda: (0.1, 0.2)  # type: ignore[method-assign]
+        ctrl._restore_pointer_silent = lambda _x, _y: None  # type: ignore[method-assign]
+
+        class _FakeUInput:
+            def drag_norm(self, x1, y1, x2, y2, duration=None):
+                drag_calls.append((x1, y1, x2, y2, duration))
+
+        ctrl._uinput = _FakeUInput()  # type: ignore[assignment]
+        ctrl.execute_action({"action": "drag", "x": 0.2, "y": 0.3, "x2": 0.8, "y2": 0.7})
+        self.assertEqual(events, [("drag", 0.8, 0.7)])
+        self.assertEqual(drag_calls, [(0.2, 0.3, 0.8, 0.7, 0.0)])
+
+    def test_ensure_persistent_controller_refreshes_preserve_flag_when_live_mode_toggles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            agent = DesktopVisionAgent(cfg, LinuxSystemToolkit(cfg))
+            agent._controller_ready = True
+            agent._controller.backend = "uinput"
+            agent._controller._configured_mode = "auto"
+            agent._controller._configured_mcp_url = ""
+            agent._controller.preserve_system_pointer = False
+
+            cfg.data["live_mode"]["enabled"] = True
+            agent._ensure_persistent_controller()
+            self.assertTrue(agent._controller.preserve_system_pointer)
+
+            cfg.data["live_mode"]["enabled"] = False
+            agent._ensure_persistent_controller()
+            self.assertFalse(agent._controller.preserve_system_pointer)
+
+    def test_live_mode_enables_and_hides_virtual_red_cursor_even_when_switch_off(self) -> None:
+        from types import SimpleNamespace
+        from tchiko.live_mode import LiveModeController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            cfg.data["desktop_control"]["show_virtual_cursor"] = False
+            events: list[str] = []
+            controller = SimpleNamespace(
+                preserve_system_pointer=False,
+                _emit_cursor=lambda ev, *_a: events.append(ev),
+            )
+            ve = SimpleNamespace(
+                is_active=True,
+                start_live=lambda: True,
+                stop_live=lambda: None,
+                invalidate_live_session=lambda: None,
+            )
+            da = SimpleNamespace(
+                is_live_vision_running=False,
+                is_active=False,
+                arm_live_vision=lambda: (False, "off"),
+                disarm_live_vision=lambda: None,
+                cancel=lambda: None,
+                _controller=controller,
+            )
+            lm = LiveModeController(cfg, ve, da)  # type: ignore[arg-type]
+            lm.upgrade = None
+            ok, _ = lm.start()
+            self.assertTrue(ok)
+            self.assertTrue(controller.preserve_system_pointer)
+            self.assertIn("show", events)
+            lm.stop()
+            self.assertFalse(controller.preserve_system_pointer)
+            self.assertEqual(events[-1], "hide")
 
     def test_desktop_agent_set_cursor_callback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

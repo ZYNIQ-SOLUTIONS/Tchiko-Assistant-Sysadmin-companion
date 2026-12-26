@@ -29,6 +29,7 @@ daemon worker thread while marshaling UI updates (`on_thought`, `on_tool_call`,
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import json
 import os
@@ -72,22 +73,29 @@ from .conversation import (
     strip_tchiko_response_tags,
 )
 from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
+from .live_config import should_speak_live_action, should_use_virtual_red_cursor
 from .live_mode import detect_execution_mode, strip_execution_mode_hint
+from .antigravity_runtime import (
+    Agent,
+    AgyLaunchSpec,
+    CapabilitiesConfig,
+    HAS_ANTIGRAVITY_SDK,
+    LocalAgentConfig,
+    WarmAgySession,
+    WarmSdkAgent,
+    build_sdk_config,
+    resolve_agy_model,
+    resolve_cli_effort,
+    resolve_thinking_level,
+)
 from .experiences import EXPERIENCES_DIR, ExperienceRegistry
 from .skills_loader import SkillsLoader
 from .system_tools import LinuxSystemToolkit, ToolResult
 
-# Attempt to import the official Google Antigravity Python SDK
-try:
-    from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig  # type: ignore
 
-    HAS_ANTIGRAVITY_SDK = True
-except Exception:
-    Agent = None  # type: ignore
-    CapabilitiesConfig = None  # type: ignore
-    LocalAgentConfig = None  # type: ignore
-    HAS_ANTIGRAVITY_SDK = False
-
+_ACTIVE_TURN_CAPTURE: contextvars.ContextVar[Optional[Callable[[TchikoResponse], None]]] = (
+    contextvars.ContextVar("tchiko_active_turn_capture", default=None)
+)
 
 MEMORY_FILE = PROJECT_ROOT / "config" / "agent_memory.json"
 
@@ -186,6 +194,8 @@ class TchikoAgentEngine:
         self._prompt_lock = threading.Lock()  # kept for backward compatibility
         self._machine_profile_cache: Optional[str] = None
         self._tls_backend_notes = threading.local()  # per-worker thread isolation under concurrency
+        self._warm_agy = WarmAgySession(event_idle_timeout_sec=AGY_EVENT_IDLE_TIMEOUT_SEC)
+        self._warm_sdk = WarmSdkAgent(agent_factory=lambda cfg: Agent(cfg))
         # Warm the machine profile off-thread so the very first prompt does not pay for it.
         threading.Thread(target=self._machine_profile, daemon=True).start()
         # Start periodic Adaptive Brain consolidation scheduler (runs initial warm sync off-thread).
@@ -249,6 +259,62 @@ class TchikoAgentEngine:
             or self.config.data.get("voice", {}).get("enabled", False)
         )
 
+    def _should_append_live_response_tag(self) -> bool:
+        return self._is_live_mode_active() and should_speak_live_action(
+            self.config.data, "speak_completions"
+        )
+
+    def _build_agy_launch_spec(self, resume_conv_id: str = "") -> Optional[AgyLaunchSpec]:
+        if not self.agy_bin or not os.path.exists(self.agy_bin):
+            return None
+        active_cwd = self.memory.get("cwd", str(Path.home()))
+        if not os.path.isdir(active_cwd):
+            active_cwd = str(Path.home())
+        skip_perms = bool(
+            self.config.is_all_permissions_approved() or not self.config.requires_manual_review()
+        )
+        live_active = self._is_live_mode_active()
+        thinking = resolve_thinking_level(self.config.data, live_mode=live_active)
+        effort = resolve_cli_effort(thinking)
+        model = resolve_agy_model(self.config.data)
+        return AgyLaunchSpec(
+            agy_bin=str(self.agy_bin),
+            cwd=active_cwd,
+            skip_permissions=skip_perms,
+            model=model,
+            effort=effort,
+            resume_conv_id=resume_conv_id,
+            disable_slash_commands=True,
+        )
+
+    def warm_antigravity_session(self) -> bool:
+        """Pre-warm the persistent Antigravity CLI session off-thread for fast Live Mode dispatch."""
+        agent_cfg = self.config.data.get("agent", {})
+        if not bool(agent_cfg.get("warm_session", True)):
+            return False
+        if HAS_ANTIGRAVITY_SDK and bool(agent_cfg.get("use_antigravity_sdk", True)):
+            return False
+        if not bool(agent_cfg.get("use_agy_cli_fallback", True)):
+            return False
+        prev_conv_id = str(self.memory.get("agy_conversation_id", "") or "")
+        last_used = float(self.memory.get("agy_conversation_ts", 0) or 0)
+        resumable = bool(prev_conv_id) and (time.time() - last_used) < AGY_SESSION_MAX_IDLE_SEC
+        spec = self._build_agy_launch_spec(resume_conv_id=prev_conv_id if resumable else "")
+        if spec is None:
+            return False
+        return self._warm_agy.prewarm_async(spec)
+
+    def shutdown(self) -> None:
+        """Stop persistent warm Antigravity runtime sessions cleanly."""
+        try:
+            self._warm_agy.shutdown()
+        except Exception:
+            pass
+        try:
+            self._warm_sdk.shutdown()
+        except Exception:
+            pass
+
     def set_tchiko_response_callback(
         self, callback: Optional[Callable[[TchikoResponse], None]]
     ) -> None:
@@ -256,6 +322,10 @@ class TchikoAgentEngine:
         self._on_tchiko_response = callback
 
     def _capture_tchiko_response(self, resp: TchikoResponse) -> None:
+        turn_capture = _ACTIVE_TURN_CAPTURE.get()
+        if turn_capture is not None:
+            turn_capture(resp)
+            return
         self.last_tchiko_response = resp
         cb = self._on_tchiko_response
         if cb is not None:
@@ -264,10 +334,47 @@ class TchikoAgentEngine:
             except Exception:
                 pass
 
-    def _build_context_brief(self, include_history: bool = True, prompt_hint: str = "") -> str:
+    def _build_context_brief(
+        self,
+        include_history: bool = True,
+        prompt_hint: str = "",
+        *,
+        live_direct: bool = False,
+    ) -> str:
         """Persona + machine facts + user memory + matching Experiences + working rules."""
+        if live_direct:
+            exec_mode = detect_execution_mode(prompt_hint)
+            parts: List[str] = [
+                "You are Tchiko, an autonomous Ubuntu Linux companion and sysadmin agent.",
+                f"Current working directory: `{self.memory.get('cwd', str(Path.home()))}`",
+            ]
+            if self._machine_profile_cache:
+                parts.append("This machine:\n" + self._machine_profile_cache)
+            parts.append(
+                "[LIVE MODE FAST EXECUTION]: Execute the user's spoken order immediately end-to-end "
+                "using the fastest safe approach (CLI/bash first; `<desktop goal=\"...\" />` only for "
+                "open GUI elements; `<screen question=\"...\" />` for screen queries). Do not ask "
+                "clarifying questions unless blocked by missing input or dangerous ambiguity. Keep your "
+                "final reply brief."
+            )
+            if self._should_append_live_response_tag():
+                parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
+            if exec_mode == "cli":
+                parts.append(
+                    "[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                )
+            elif should_use_virtual_red_cursor(self.config.data):
+                parts.append(
+                    "[LIVE DESKTOP POINTER]: Tchiko drives a red second cursor overlay (VirtualRedCursor). "
+                    "Do NOT run xdotool, ydotool, wmctrl mouse moves, pyautogui, or other CLI pointer tools — "
+                    "those steal the user's system cursor. Always use `<desktop goal=\"...\" />` so Tchiko's "
+                    "red companion cursor moves and clicks while the user's normal pointer stays put."
+                )
+            return "\n\n".join(parts)
+
         persona = (self.config.data.get("agent", {}).get("system_instructions", "") or "").strip()
-        parts: List[str] = []
+        parts = []
         if persona:
             parts.append(persona)
         parts.append("This machine:\n" + self._machine_profile())
@@ -321,13 +428,25 @@ class TchikoAgentEngine:
             pass
         parts.append(OPERATING_RULES)
         if self._is_live_mode_active():
-            parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
-            if bool(self.config.data.get("desktop_control", {}).get("show_virtual_cursor", False)):
+            exec_mode = detect_execution_mode(prompt_hint)
+            if self._should_append_live_response_tag():
+                parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
+            else:
                 parts.append(
-                    "[LIVE DESKTOP POINTER]: Tchiko drives a red second cursor overlay. "
-                    "Do NOT run xdotool, ydotool, wmctrl mouse moves, or other CLI pointer tools — "
-                    "those steal the user's system cursor. Use `<desktop goal=\"...\" />` so Tchiko's "
-                    "companion cursor clicks and the user's pointer stays put."
+                    "[LIVE MODE FAST EXECUTION]: Silent action mode is active. Execute immediately with the "
+                    "fastest approach, skip narration tags, and keep your final reply brief."
+                )
+            if exec_mode == "cli":
+                parts.append(
+                    "[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                )
+            elif should_use_virtual_red_cursor(self.config.data):
+                parts.append(
+                    "[LIVE DESKTOP POINTER]: Tchiko drives a red second cursor overlay (VirtualRedCursor). "
+                    "Do NOT run xdotool, ydotool, wmctrl mouse moves, pyautogui, or other CLI pointer tools — "
+                    "those steal the user's system cursor. Always use `<desktop goal=\"...\" />` so Tchiko's "
+                    "red companion cursor moves and clicks while the user's normal pointer stays put."
                 )
         return "\n\n".join(parts)
 
@@ -357,6 +476,8 @@ class TchikoAgentEngine:
             self.memory["pending_task"] = None
             self.memory["last_suggested_command"] = ""
             self._save_memory()
+        self._warm_agy.reset()
+        self._warm_sdk.reset()
         return sess.session_id
 
     def switch_session(self, session_id: str) -> List[Dict[str, Any]]:
@@ -378,6 +499,8 @@ class TchikoAgentEngine:
                 for m in msgs[-24:]
             ]
             self._save_memory()
+        self._warm_agy.reset()
+        self._warm_sdk.reset()
         return msgs
 
     def reset_conversation(self) -> None:
@@ -498,11 +621,19 @@ class TchikoAgentEngine:
         on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_experience_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
+        *,
+        live_direct: bool = False,
+        on_tchiko_response: Optional[Callable[[TchikoResponse], None]] = None,
     ) -> None:
         """Run prompt handling on a background thread with streaming UI callbacks."""
+        if not (prompt or "").strip():
+            on_state_change("idle")
+            on_complete("")
+            return
 
         def _worker() -> None:
             sid_for_task = self.active_session_id
+            completed = False
             with self._memory_lock:
                 self._task_seq += 1
                 tid = self._task_seq
@@ -510,11 +641,28 @@ class TchikoAgentEngine:
             try:
                 user_text = prompt.strip()
                 self.sessions.append_message(sid_for_task, "user", user_text)
+                turn_captured_resp: Optional[TchikoResponse] = None
+                turn_capture_lock = threading.Lock()
+
+                def _capture_for_this_turn(resp: TchikoResponse) -> None:
+                    nonlocal turn_captured_resp
+                    with turn_capture_lock:
+                        turn_captured_resp = resp
+                    self.last_tchiko_response = resp
+                    cb = on_tchiko_response if on_tchiko_response is not None else self._on_tchiko_response
+                    if cb is not None:
+                        try:
+                            cb(resp)
+                        except Exception:
+                            pass
 
                 def _wrapped_complete(final_text: str) -> None:
+                    nonlocal completed
                     parsed_resp = parse_tchiko_response_tag(final_text)
-                    if parsed_resp is not None and self.last_tchiko_response is None:
-                        self._capture_tchiko_response(parsed_resp)
+                    with turn_capture_lock:
+                        already_captured = turn_captured_resp is not None
+                    if parsed_resp is not None and not already_captured:
+                        _capture_for_this_turn(parsed_resp)
                     final_text = strip_tchiko_response_tags(final_text)
                     self.record_turn("assistant", final_text)
                     self.sessions.append_message(sid_for_task, "assistant", final_text)
@@ -541,30 +689,38 @@ class TchikoAgentEngine:
                         with self._memory_lock:
                             self.memory["last_suggested_command"] = suggested
                             self._save_memory()
+                    completed = True
                     on_complete(final_text)
 
                 # Allow up to 4 concurrent tasks in parallel (bounded by semaphore)
                 with self._task_semaphore:
                     self.record_turn("user", user_text)
                     self._backend_notes = []
-                    asyncio.run(
-                        self._handle_prompt(
-                            user_text,
-                            on_thought,
-                            on_tool_call,
-                            on_token,
-                            _wrapped_complete,
-                            on_state_change,
-                            on_approval_needed,
-                            on_clarification_needed,
-                            on_experience_event,
-                            on_phase,
+                    ctx_tok = _ACTIVE_TURN_CAPTURE.set(_capture_for_this_turn)
+                    try:
+                        asyncio.run(
+                            self._handle_prompt(
+                                user_text,
+                                on_thought,
+                                on_tool_call,
+                                on_token,
+                                _wrapped_complete,
+                                on_state_change,
+                                on_approval_needed,
+                                on_clarification_needed,
+                                on_experience_event,
+                                on_phase,
+                                live_direct=live_direct,
+                            )
                         )
-                    )
+                    finally:
+                        _ACTIVE_TURN_CAPTURE.reset(ctx_tok)
             except Exception as exc:
                 on_state_change("alert")
                 on_token(f"\n⚠️ Error: {exc}\n")
-                on_complete(f"Error: {exc}")
+                if not completed:
+                    completed = True
+                    on_complete(f"Error: {exc}")
             finally:
                 with self._memory_lock:
                     self._active_tasks.pop(tid, None)
@@ -584,8 +740,16 @@ class TchikoAgentEngine:
         on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_experience_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
+        *,
+        live_direct: bool = False,
     ) -> None:
-        self.last_tchiko_response = None
+        if not (prompt or "").strip():
+            on_state_change("idle")
+            on_complete("")
+            return
+        with self._memory_lock:
+            if len(self._active_tasks) <= 1:
+                self.last_tchiko_response = None
         on_state_change("thinking")
 
         # 1. Check built-in Slash Commands (/doctor, /experiences, /learn, /memory, /sysinfo, /run, etc.)
@@ -602,131 +766,104 @@ class TchikoAgentEngine:
         if slash_handled:
             return
 
-        # 1B. Humanized Conversation & Clarification Gate (casual chat, pending clarification, anaphora, ambiguity)
-        ask_ambig = bool(self.config.data.get("learning", {}).get("ask_before_ambiguous", True))
-        conv = self.conversation.analyze(prompt, self.memory, ask_before_ambiguous=ask_ambig)
+        if not live_direct:
+            # 1B. Humanized Conversation & Clarification Gate (casual chat, pending clarification, anaphora, ambiguity)
+            ask_ambig = bool(self.config.data.get("learning", {}).get("ask_before_ambiguous", True))
+            conv = self.conversation.analyze(prompt, self.memory, ask_before_ambiguous=ask_ambig)
 
-        if conv.kind == "casual_chat":
-            live_reply: Optional[str] = None
-            live_enabled = bool(
-                self.config.data.get("live_mode", {}).get("enabled", False)
-                or self.config.data.get("voice", {}).get("enabled", False)
-            )
-            if live_enabled:
-                from .voice_engine import TchikoVoiceEngine
-
-                ve = TchikoVoiceEngine(self.config)
-                live_reply = await asyncio.to_thread(
-                    ve.stream_casual_reply,
-                    prompt,
-                    on_token,
-                    self.memory.get("history", []),
-                    1.5,
+            if conv.kind == "casual_chat":
+                live_reply: Optional[str] = None
+                live_enabled = bool(
+                    self.config.data.get("live_mode", {}).get("enabled", False)
+                    or self.config.data.get("voice", {}).get("enabled", False)
                 )
-            if live_reply:
+                if live_enabled:
+                    from .voice_engine import TchikoVoiceEngine
+
+                    ve = TchikoVoiceEngine(self.config)
+                    live_reply = await asyncio.to_thread(
+                        ve.stream_casual_reply,
+                        prompt,
+                        on_token,
+                        self.memory.get("history", []),
+                        1.5,
+                    )
+                if live_reply:
+                    on_state_change("happy")
+                    on_complete(live_reply)
+                    return
+                await self._stream_markdown(conv.reply_text, on_token)
                 on_state_change("happy")
-                on_complete(live_reply)
+                on_complete(conv.reply_text)
                 return
-            await self._stream_markdown(conv.reply_text, on_token)
-            on_state_change("happy")
-            on_complete(conv.reply_text)
-            return
 
-        if conv.kind == "cancel_pending":
-            self.memory["pending_task"] = None
-            self._save_memory()
-            await self._stream_markdown(conv.reply_text, on_token)
-            on_state_change("idle")
-            on_complete(conv.reply_text)
-            return
+            if conv.kind == "cancel_pending":
+                self.memory["pending_task"] = None
+                self._save_memory()
+                await self._stream_markdown(conv.reply_text, on_token)
+                on_state_change("idle")
+                on_complete(conv.reply_text)
+                return
 
-        if conv.kind == "needs_clarification" and conv.clarification is not None:
-            clar = conv.clarification
-            self.memory["pending_task"] = PendingTask(
-                id=clar.id,
-                original_prompt=clar.original_prompt or prompt,
-                question=clar.question,
-                options=list(clar.options),
-                context=clar.context,
-            ).to_dict()
-            self._save_memory()
-            if on_phase is not None:
-                on_phase("ASK_USER", clar.question[:120])
-            md = clar.format_markdown()
-            await self._stream_markdown(md, on_token)
-            if on_clarification_needed is not None:
-                try:
-                    on_clarification_needed(clar.to_dict())
-                except Exception:
-                    pass
-            on_state_change("thinking")
-            on_complete(md)
-            return
+            if conv.kind == "needs_clarification" and conv.clarification is not None:
+                clar = conv.clarification
+                self.memory["pending_task"] = PendingTask(
+                    id=clar.id,
+                    original_prompt=clar.original_prompt or prompt,
+                    question=clar.question,
+                    options=list(clar.options),
+                    context=clar.context,
+                ).to_dict()
+                self._save_memory()
+                if on_phase is not None:
+                    on_phase("ASK_USER", clar.question[:120])
+                md = clar.format_markdown()
+                await self._stream_markdown(md, on_token)
+                if on_clarification_needed is not None:
+                    try:
+                        on_clarification_needed(clar.to_dict())
+                    except Exception:
+                        pass
+                on_state_change("thinking")
+                on_complete(md)
+                return
 
-        if conv.kind == "anaphora_command" and conv.suggested_command:
-            on_thought(f"Resolved reference to suggested command: `{conv.suggested_command}`")
-            await self._run_and_report(
-                f"Running the suggested command (`{conv.suggested_command}`):",
-                conv.suggested_command,
-                on_thought,
-                on_tool_call,
-                on_token,
-                on_complete,
-                on_state_change,
-                on_approval_needed,
-            )
-            return
-
-        if conv.kind == "clarification_reply":
-            self.memory["pending_task"] = None
-            self._save_memory()
-            prompt = conv.resolved_prompt
-            on_thought("Merged your clarification into the pending task; proceeding...")
-            # Check if the user selected a built-in slash shortcut inside the option text
-            m_slash_opt = re.search(r"(/[a-z][a-z0-9_-]*)", prompt.splitlines()[-1].lower())
-            if m_slash_opt and m_slash_opt.group(1) in ("/doctor", "/procs", "/net", "/disk", "/gpu", "/experiences"):
-                if await self._try_handle_slash_commands(
-                    m_slash_opt.group(1),
+            if conv.kind == "anaphora_command" and conv.suggested_command:
+                on_thought(f"Resolved reference to suggested command: `{conv.suggested_command}`")
+                await self._run_and_report(
+                    f"Running the suggested command (`{conv.suggested_command}`):",
+                    conv.suggested_command,
                     on_thought,
                     on_tool_call,
                     on_token,
                     on_complete,
                     on_state_change,
                     on_approval_needed,
-                    on_experience_event=on_experience_event,
-                ):
-                    return
+                )
+                return
 
-        # 2. Check Contextual Memory & Follow-up Actions ("copy it", "remember ...", "cd ...")
-        context_handled = await self._try_contextual_followup(
-            prompt,
-            on_thought,
-            on_tool_call,
-            on_token,
-            on_complete,
-            on_state_change,
-            on_approval_needed,
-        )
-        if context_handled:
-            return
+            if conv.kind == "clarification_reply":
+                self.memory["pending_task"] = None
+                self._save_memory()
+                prompt = conv.resolved_prompt
+                on_thought("Merged your clarification into the pending task; proceeding...")
+                # Check if the user selected a built-in slash shortcut inside the option text
+                m_slash_opt = re.search(r"(/[a-z][a-z0-9_-]*)", prompt.splitlines()[-1].lower())
+                if m_slash_opt and m_slash_opt.group(1) in ("/doctor", "/procs", "/net", "/disk", "/gpu", "/experiences"):
+                    if await self._try_handle_slash_commands(
+                        m_slash_opt.group(1),
+                        on_thought,
+                        on_tool_call,
+                        on_token,
+                        on_complete,
+                        on_state_change,
+                        on_approval_needed,
+                        on_experience_event=on_experience_event,
+                    ):
+                        return
 
-        # 3. Check Autonomous Natural-Language Linux Action Planner (SSH keys, Doctor, Ports, Files, DevOps)
-        action_handled = await self._try_autonomous_linux_action(
-            prompt,
-            on_thought,
-            on_tool_call,
-            on_token,
-            on_complete,
-            on_state_change,
-            on_approval_needed,
-        )
-        if action_handled:
-            return
-
-        # 3B. A prompt that is plainly a shell command ("df -h", "git status") runs instantly
-        #     instead of waiting on an AI backend to decide to run it.
-        if self._looks_like_direct_shell_command(prompt):
-            await self._execute_command_with_policy(
+            # 2. Check Contextual Memory & Follow-up Actions ("copy it", "remember ...", "cd ...")
+            context_handled = await self._try_contextual_followup(
                 prompt,
                 on_thought,
                 on_tool_call,
@@ -735,7 +872,35 @@ class TchikoAgentEngine:
                 on_state_change,
                 on_approval_needed,
             )
-            return
+            if context_handled:
+                return
+
+            # 3. Check Autonomous Natural-Language Linux Action Planner (SSH keys, Doctor, Ports, Files, DevOps)
+            action_handled = await self._try_autonomous_linux_action(
+                prompt,
+                on_thought,
+                on_tool_call,
+                on_token,
+                on_complete,
+                on_state_change,
+                on_approval_needed,
+            )
+            if action_handled:
+                return
+
+            # 3B. A prompt that is plainly a shell command ("df -h", "git status") runs instantly
+            #     instead of waiting on an AI backend to decide to run it.
+            if self._looks_like_direct_shell_command(prompt):
+                await self._execute_command_with_policy(
+                    prompt,
+                    on_thought,
+                    on_tool_call,
+                    on_token,
+                    on_complete,
+                    on_state_change,
+                    on_approval_needed,
+                )
+                return
 
         # 3C. Live Mode mouse/GUI goals use Tchiko's red cursor + local vision,
         # not a fresh Antigravity spawn (that path hijacks the system pointer).
@@ -758,18 +923,28 @@ class TchikoAgentEngine:
 
         # 4. If Google Antigravity Python SDK is installed & enabled, run via SDK!
         if HAS_ANTIGRAVITY_SDK and self.config.data.get("agent", {}).get("use_antigravity_sdk", True):
-            on_thought("Initializing Google Antigravity SDK `LocalAgentConfig`...")
+            agent_cfg = self.config.data.get("agent", {})
+            live_active = self._is_live_mode_active()
             all_perms = self.config.is_all_permissions_approved()
             caps_enabled = all_perms or (
                 self.config.data.get("permissions", {}).get("tool_execution_policy") == "always-proceed"
             )
+            thinking_lvl = resolve_thinking_level(self.config.data, live_mode=live_active)
+            sdk_model = resolve_agy_model(self.config.data)
+            use_warm_sdk = bool(agent_cfg.get("warm_session", True))
+            on_thought(
+                f"Dispatching via warm Google Antigravity SDK (thinking={thinking_lvl})..."
+                if use_warm_sdk
+                else f"Initializing Google Antigravity SDK (thinking={thinking_lvl})..."
+            )
             exec_mode = detect_execution_mode(prompt)
-            sys_instructions = self._build_context_brief(prompt_hint=prompt)
+            sys_instructions = self._build_context_brief(prompt_hint=prompt, live_direct=live_direct)
             if exec_mode == "cli":
-                sys_instructions += (
-                    "\n\n[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
-                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
-                )
+                if "[LIVE MODE EXECUTION DIRECTIVE]" not in sys_instructions:
+                    sys_instructions += (
+                        "\n\n[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                        "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                    )
             else:
                 sys_instructions += (
                     "\n\n[LIVE MODE FAST-ACTION ROUTING]: You are running in Tchiko Live Mode with both CLI/bash "
@@ -782,45 +957,95 @@ class TchikoAgentEngine:
                     "- Use <screen question=\"...\" /> when the user asks what is on their screen."
                 )
 
-            sdk_config = LocalAgentConfig(
+            sdk_config = build_sdk_config(
                 system_instructions=sys_instructions,
-                capabilities=CapabilitiesConfig() if caps_enabled else None,
+                caps_enabled=caps_enabled,
+                thinking_level=thinking_lvl,
+                model_name=sdk_model,
+                local_config_cls=LocalAgentConfig,
+                capabilities_cls=CapabilitiesConfig,
             )
+            ask_filter = AskUserStreamFilter()
+            turn_capture = _ACTIVE_TURN_CAPTURE.get() or self._capture_tchiko_response
+            resp_filter = TchikoResponseStreamFilter(on_response=turn_capture)
+            sdk_reply = ""
+            ran_warm = False
+            if use_warm_sdk:
+                fingerprint = (
+                    self.active_session_id,
+                    str(self.memory.get("cwd", "")),
+                    bool(caps_enabled),
+                    bool(live_active),
+                    bool(live_direct),
+                    thinking_lvl,
+                    sdk_model,
+                    exec_mode,
+                )
 
-            full_text: list[str] = []
-            async with Agent(sdk_config) as agent:
-                response = await agent.chat(prompt)
+                warm_emitted = False
 
-                async def _stream_thoughts() -> None:
-                    if hasattr(response, "thoughts"):
-                        async for thought in response.thoughts:
-                            on_thought(str(thought))
-
-                async def _stream_tools() -> None:
-                    if hasattr(response, "tool_calls"):
-                        async for call in response.tool_calls:
-                            on_state_change("executing")
-                            on_tool_call(getattr(call, "name", "tool"), str(getattr(call, "args", "")))
-
-                thought_task = asyncio.create_task(_stream_thoughts())
-                tool_task = asyncio.create_task(_stream_tools())
-                ask_filter = AskUserStreamFilter()
-                resp_filter = TchikoResponseStreamFilter(on_response=self._capture_tchiko_response)
-
-                async for token in response:
-                    tok_str = str(token)
-                    full_text.append(tok_str)
+                def _on_warm_tok(tok_str: str) -> None:
+                    nonlocal warm_emitted
+                    warm_emitted = True
                     visible_chunk = resp_filter.feed(ask_filter.feed(tok_str))
                     if visible_chunk:
                         on_token(visible_chunk)
 
-                rem_chunk = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
-                if rem_chunk:
-                    on_token(rem_chunk)
+                ran_warm, warm_text, warm_err = await asyncio.to_thread(
+                    self._warm_sdk.try_run_turn,
+                    fingerprint=fingerprint,
+                    sdk_config=sdk_config,
+                    prompt=prompt,
+                    on_thought=on_thought,
+                    on_tool_call=on_tool_call,
+                    on_token_raw=_on_warm_tok,
+                    on_state_change=on_state_change,
+                )
+                if ran_warm and (warm_err is None or warm_emitted):
+                    sdk_reply = warm_text
+                    rem_chunk = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
+                    if rem_chunk:
+                        on_token(rem_chunk)
+                elif ran_warm and warm_err is not None:
+                    on_thought(f"Warm SDK session reset ({warm_err}); retrying cleanly...")
+                    ran_warm = False
 
-                await asyncio.gather(thought_task, tool_task, return_exceptions=True)
+            if not ran_warm:
+                full_text: list[str] = []
+                ask_filter = AskUserStreamFilter()
+                turn_capture = _ACTIVE_TURN_CAPTURE.get() or self._capture_tchiko_response
+                resp_filter = TchikoResponseStreamFilter(on_response=turn_capture)
+                async with Agent(sdk_config) as agent:
+                    response = await agent.chat(prompt)
 
-            sdk_reply = "".join(full_text)
+                    async def _stream_thoughts() -> None:
+                        if hasattr(response, "thoughts"):
+                            async for thought in response.thoughts:
+                                on_thought(str(thought))
+
+                    async def _stream_tools() -> None:
+                        if hasattr(response, "tool_calls"):
+                            async for call in response.tool_calls:
+                                on_state_change("executing")
+                                on_tool_call(getattr(call, "name", "tool"), str(getattr(call, "args", "")))
+
+                    thought_task = asyncio.create_task(_stream_thoughts())
+                    tool_task = asyncio.create_task(_stream_tools())
+
+                    async for token in response:
+                        tok_str = str(token)
+                        full_text.append(tok_str)
+                        visible_chunk = resp_filter.feed(ask_filter.feed(tok_str))
+                        if visible_chunk:
+                            on_token(visible_chunk)
+
+                    rem_chunk = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
+                    if rem_chunk:
+                        on_token(rem_chunk)
+
+                    await asyncio.gather(thought_task, tool_task, return_exceptions=True)
+
+                sdk_reply = "".join(full_text)
             # Execute any <desktop .../> or <screen .../> action tags chosen by the Antigravity SDK
             sdk_actions = [
                 a for a in self._extract_tool_actions(sdk_reply) if a.get("tool") in ("desktop", "screen")
@@ -879,7 +1104,7 @@ class TchikoAgentEngine:
             return
 
         # 4A-Fallback: Deterministic instant app/URL launcher when Antigravity SDK is unavailable
-        if detect_execution_mode(prompt) != "mouse":
+        if not live_direct and detect_execution_mode(prompt) != "mouse":
             smart_launch = try_smart_app_or_url_launch(prompt)
             if smart_launch is not None:
                 narr, argv = smart_launch
@@ -901,6 +1126,7 @@ class TchikoAgentEngine:
 
         # 4B. If Antigravity CLI (`agy`) is installed & enabled, run via `agy -p --output-format stream-json`!
         if self.agy_bin and self.config.data.get("agent", {}).get("use_agy_cli_fallback", True):
+            extra_kw: Dict[str, Any] = {"live_direct": True} if live_direct else {}
             agy_handled = await self._run_agy_cli_stream_json(
                 prompt,
                 on_thought,
@@ -911,11 +1137,13 @@ class TchikoAgentEngine:
                 on_clarification_needed=on_clarification_needed,
                 on_experience_event=on_experience_event,
                 on_phase=on_phase,
+                **extra_kw,
             )
             if agy_handled:
                 return
 
         # 5. Try Optional Gemini API / Local Ollama LLM with Resilient Do->Try/Catch->Verify Loop
+        extra_llm_kw: Dict[str, Any] = {"live_direct": True} if live_direct else {}
         llm_reply = await self._try_external_llm_with_tools(
             prompt,
             on_thought,
@@ -927,6 +1155,7 @@ class TchikoAgentEngine:
             on_clarification_needed=on_clarification_needed,
             on_experience_event=on_experience_event,
             on_phase=on_phase,
+            **extra_llm_kw,
         )
         if llm_reply:
             return
@@ -1802,6 +2031,8 @@ class TchikoAgentEngine:
         on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_experience_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
+        *,
+        live_direct: bool = False,
     ) -> bool:
         """Answer via the Antigravity CLI (`agy -p --output-format stream-json`).
 
@@ -1818,9 +2049,16 @@ class TchikoAgentEngine:
         attempts = [prev_conv_id, ""] if resumable else [""]
 
         last_error = "no response"
+        agy_turn_kw: Dict[str, Any] = {"live_direct": True} if live_direct else {}
         for conv_id in attempts:
             status, text, error, episode = await self._agy_turn(
-                prompt, conv_id, on_thought, on_tool_call, on_token, on_state_change
+                prompt,
+                conv_id,
+                on_thought,
+                on_tool_call,
+                on_token,
+                on_state_change,
+                **agy_turn_kw,
             )
             if status == "ok":
                 clean_text, clar = await self._finalize_clarification_turn(
@@ -1855,12 +2093,28 @@ class TchikoAgentEngine:
             self.memory["agy_conversation_id"] = ""
             self.memory["agy_conversation_ts"] = 0
             self._save_memory()
+            self._warm_agy.reset()
             if conv_id:
                 on_thought("Could not resume the previous agent session; starting a fresh one...")
 
         self._backend_notes.append(f"**Antigravity CLI (`agy`):** {last_error}")
         on_thought(f"Antigravity CLI unavailable ({last_error[:120]}); trying the next backend...")
         return False
+
+    def _build_agy_prompt(self, prompt: str, *, already_briefed: bool, live_direct: bool = False) -> str:
+        """Build the prompt sent to `agy`, omitting the full briefing once a session is primed."""
+        if already_briefed:
+            parts: List[str] = [prompt]
+            if (live_direct or self._is_live_mode_active()) and detect_execution_mode(prompt) == "cli":
+                parts.append(
+                    "[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                )
+            if self._should_append_live_response_tag():
+                parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
+            return "\n\n".join(parts)
+        brief = self._build_context_brief(prompt_hint=prompt, live_direct=live_direct)
+        return f"{brief}\n\nUser request:\n{prompt}"
 
     async def _agy_turn(
         self,
@@ -1870,45 +2124,171 @@ class TchikoAgentEngine:
         on_tool_call: Callable[[str, str], None],
         on_token: Callable[[str], None],
         on_state_change: Callable[[str], None],
+        *,
+        live_direct: bool = False,
     ) -> Tuple[str, str, str, Dict[str, Any]]:
-        """Run one `agy` turn. Returns (status, text, error, episode) with status ok | partial | failed.
+        """Run one `agy` turn via the persistent warm stream-json session, with one-shot fallback.
 
+        Returns (status, text, error, episode) with status ok | partial | failed.
         `partial` means the agent already streamed text or ran tools before failing.
         """
-        active_cwd = self.memory.get("cwd", str(Path.home()))
-        if not os.path.isdir(active_cwd):
-            active_cwd = str(Path.home())
+        spec = self._build_agy_launch_spec(resume_conv_id=conv_id)
+        if spec is None:
+            return "failed", "", "`agy` binary not found", {"prompt": prompt, "steps": []}
 
-        # A resumed conversation already holds the briefing; a new one gets it up front so the
-        # first request lands with the machine, memory, matching Experiences, and rules already known.
-        if conv_id:
-            agent_prompt = (
-                f"{prompt}\n\n{LIVE_RESPONSE_TAG_INSTRUCTION}"
-                if self._is_live_mode_active()
-                else prompt
-            )
-        else:
-            agent_prompt = f"{self._build_context_brief(prompt_hint=prompt)}\n\nUser request:\n{prompt}"
-        cmd_args = [
-            str(self.agy_bin), "-p", agent_prompt,
-            "--output-format", "stream-json",
-            "--add-dir", active_cwd,
-        ]
-        if self.config.is_all_permissions_approved() or not self.config.requires_manual_review():
-            cmd_args.append("--dangerously-skip-permissions")
-        if conv_id:
-            cmd_args.extend(["--conversation", conv_id])
-
-        on_thought("Continuing with the Antigravity agent..." if conv_id else "Briefing the Antigravity agent...")
         tokens: List[str] = []
         ask_filter = AskUserStreamFilter()
-        resp_filter = TchikoResponseStreamFilter(on_response=self._capture_tchiko_response)
+        turn_capture = _ACTIVE_TURN_CAPTURE.get() or self._capture_tchiko_response
+        resp_filter = TchikoResponseStreamFilter(on_response=turn_capture)
         final_response_text = ""
         tools_ran = 0
         captured_steps: List[Dict[str, Any]] = []
         last_text_step: Any = None
         error = ""
         denied: List[str] = []
+        started = time.monotonic()
+
+        def _record_conv_id(new_id: str) -> None:
+            if not new_id:
+                return
+            if self.memory.get("agy_conversation_id") != new_id:
+                self.memory["agy_conversation_id"] = new_id
+                self.memory["agy_conversation_ts"] = int(time.time())
+                self._save_memory()
+
+        def _handle_event(ev: Dict[str, Any]) -> None:
+            nonlocal final_response_text, tools_ran, last_text_step, denied
+            ev_type = ev.get("event")
+            if ev_type == "init":
+                _record_conv_id(str(ev.get("conversation_id", "") or ""))
+            elif ev_type == "step_update":
+                su = ev.get("step_update", {})
+                step_type = su.get("step_type", "")
+                state = su.get("state", "")
+                if step_type == "tool":
+                    t_info = su.get("tool_info", {})
+                    t_name = su.get("tool_name") or t_info.get("name", "tool")
+                    params_obj = t_info.get("parameters", {}) or {}
+                    param_str = json.dumps(params_obj)[:160]
+                    t_out = t_info.get("output", "")
+                    if state == "ACTIVE":
+                        tools_ran += 1
+                        on_state_change("executing")
+                        on_tool_call(t_name, param_str)
+                        on_thought(f"Executing `{t_name}`: {param_str}")
+                    elif state == "DONE":
+                        if t_out:
+                            on_thought(f"Completed `{t_name}` → {str(t_out)[:120]}")
+                        cmd_val = ""
+                        if isinstance(params_obj, dict):
+                            cmd_val = str(
+                                params_obj.get("CommandLine")
+                                or params_obj.get("command")
+                                or params_obj.get("cmd")
+                                or ""
+                            ).strip()
+                        if cmd_val:
+                            captured_steps.append({
+                                "step_index": len(captured_steps) + 1,
+                                "phase": "ACT",
+                                "tool": "bash",
+                                "args_summary": cmd_val,
+                                "ok": "exit code 0" in str(t_out).lower() or "error" not in str(t_out).lower()[:120],
+                            })
+                elif step_type == "agent_response":
+                    delta = su.get("text_delta", "")
+                    if delta:
+                        step_idx = su.get("step_index")
+                        if tokens and step_idx != last_text_step and not tokens[-1].endswith("\n"):
+                            tokens.append("\n\n")
+                            vis_sep = resp_filter.feed(ask_filter.feed("\n\n"))
+                            if vis_sep:
+                                on_token(vis_sep)
+                        last_text_step = step_idx
+                        tokens.append(delta)
+                        vis_delta = resp_filter.feed(ask_filter.feed(delta))
+                        if vis_delta:
+                            on_token(vis_delta)
+            elif ev_type == "result":
+                res_obj = ev.get("result", {})
+                final_response_text = res_obj.get("response", "") or ""
+                denied = [
+                    str(d.get("display_name") or d.get("action") or "tool")
+                    for d in res_obj.get("denied_actions", []) or []
+                ]
+
+        # Fast path: reuse persistent warm `agy --input-format stream-json` process (0ms init on turn 2+).
+        use_warm = bool(self.config.data.get("agent", {}).get("warm_session", True))
+        if use_warm:
+            is_warm_hit = self._warm_agy.is_compatible(spec)
+            on_thought(
+                f"Dispatching to warm Antigravity agent (effort={spec.effort})..."
+                if is_warm_hit
+                else f"Starting warm Antigravity agent (effort={spec.effort})..."
+            )
+            outcome, warm_err, emitted = await asyncio.to_thread(
+                self._warm_agy.try_run_turn,
+                spec=spec,
+                prompt_builder=lambda briefed: self._build_agy_prompt(
+                    prompt, already_briefed=briefed, live_direct=live_direct
+                ),
+                on_init=_record_conv_id,
+                on_event=_handle_event,
+            )
+            if outcome == "done" or (outcome == "failed" and emitted):
+                error = warm_err
+                rem_vis = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
+                if rem_vis:
+                    on_token(rem_vis)
+                if not error and denied:
+                    error = (
+                        f"permission denied for {', '.join(sorted(set(denied)))} — Tchiko is in review mode; "
+                        "enable 'Grant All System Permissions' in Settings (or `/grant-all`) to let the agent act"
+                    )
+                combined = "".join(tokens).strip() or final_response_text.strip()
+                episode = {
+                    "prompt": prompt,
+                    "steps": captured_steps,
+                    "succeeded": bool(combined and not error),
+                    "verified": bool(combined and not error and len(captured_steps) >= 2),
+                    "recoveries_succeeded": 0,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                }
+                if combined and not error:
+                    if not tokens:
+                        clean_fallback = strip_ask_user_tags(final_response_text)
+                        if clean_fallback:
+                            await self._stream_markdown(clean_fallback, on_token)
+                    self.memory["agy_conversation_ts"] = int(time.time())
+                    self._save_memory()
+                    return "ok", combined, "", episode
+                if combined or tools_ran:
+                    return "partial", combined, error or "it returned no final answer", episode
+                return "failed", "", error or "it returned an empty response", episode
+            # Warm session was busy (concurrent turn) or failed before emitting anything: fall back to one-shot.
+            if outcome == "busy":
+                on_thought("Warm agent busy; running parallel Antigravity turn...")
+            elif warm_err:
+                on_thought(f"Warm agent unavailable ({warm_err[:100]}); falling back to one-shot...")
+
+        agent_prompt = self._build_agy_prompt(prompt, already_briefed=bool(conv_id), live_direct=live_direct)
+        cmd_args = [
+            spec.agy_bin, "-p", agent_prompt,
+            "--output-format", "stream-json",
+            "--add-dir", spec.cwd,
+        ]
+        if spec.disable_slash_commands:
+            cmd_args.append("--disable-slash-commands")
+        if spec.skip_permissions:
+            cmd_args.append("--dangerously-skip-permissions")
+        if spec.model:
+            cmd_args.extend(["--model", spec.model])
+        if spec.effort:
+            cmd_args.extend(["--effort", spec.effort])
+        if conv_id:
+            cmd_args.extend(["--conversation", conv_id])
+
+        on_thought("Continuing with the Antigravity agent..." if conv_id else "Briefing the Antigravity agent...")
         proc = None
         stderr_task: Optional["asyncio.Task[bytes]"] = None
         started = time.monotonic()
@@ -1919,7 +2299,7 @@ class TchikoAgentEngine:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=active_cwd,
+                cwd=spec.cwd,
                 limit=32 * 1024 * 1024,  # tool-output events can be far larger than the 64 KB default
             )
             assert proc.stdout is not None and proc.stderr is not None
@@ -1938,71 +2318,7 @@ class TchikoAgentEngine:
                     ev = json.loads(line)
                 except Exception:
                     continue
-
-                ev_type = ev.get("event")
-                if ev_type == "init":
-                    new_id = ev.get("conversation_id", "")
-                    if new_id:
-                        self.memory["agy_conversation_id"] = new_id
-                        self.memory["agy_conversation_ts"] = int(time.time())
-                        self._save_memory()
-
-                elif ev_type == "step_update":
-                    su = ev.get("step_update", {})
-                    step_type = su.get("step_type", "")
-                    state = su.get("state", "")
-                    if step_type == "tool":
-                        t_info = su.get("tool_info", {})
-                        t_name = su.get("tool_name") or t_info.get("name", "tool")
-                        params_obj = t_info.get("parameters", {}) or {}
-                        param_str = json.dumps(params_obj)[:160]
-                        t_out = t_info.get("output", "")
-                        if state == "ACTIVE":
-                            tools_ran += 1
-                            on_state_change("executing")
-                            on_tool_call(t_name, param_str)
-                            on_thought(f"Executing `{t_name}`: {param_str}")
-                        elif state == "DONE":
-                            if t_out:
-                                on_thought(f"Completed `{t_name}` → {str(t_out)[:120]}")
-                            cmd_val = ""
-                            if isinstance(params_obj, dict):
-                                cmd_val = str(
-                                    params_obj.get("CommandLine")
-                                    or params_obj.get("command")
-                                    or params_obj.get("cmd")
-                                    or ""
-                                ).strip()
-                            if cmd_val:
-                                captured_steps.append({
-                                    "step_index": len(captured_steps) + 1,
-                                    "phase": "ACT",
-                                    "tool": "bash",
-                                    "args_summary": cmd_val,
-                                    "ok": "exit code 0" in str(t_out).lower() or "error" not in str(t_out).lower()[:120],
-                                })
-                    elif step_type == "agent_response":
-                        delta = su.get("text_delta", "")
-                        if delta:
-                            step_idx = su.get("step_index")
-                            if tokens and step_idx != last_text_step and not tokens[-1].endswith("\n"):
-                                tokens.append("\n\n")
-                                vis_sep = resp_filter.feed(ask_filter.feed("\n\n"))
-                                if vis_sep:
-                                    on_token(vis_sep)
-                            last_text_step = step_idx
-                            tokens.append(delta)
-                            vis_delta = resp_filter.feed(ask_filter.feed(delta))
-                            if vis_delta:
-                                on_token(vis_delta)
-
-                elif ev_type == "result":
-                    res_obj = ev.get("result", {})
-                    final_response_text = res_obj.get("response", "") or ""
-                    denied = [
-                        str(d.get("display_name") or d.get("action") or "tool")
-                        for d in res_obj.get("denied_actions", []) or []
-                    ]
+                _handle_event(ev)
 
             await asyncio.wait_for(proc.wait(), timeout=15.0)
         except asyncio.TimeoutError:
@@ -2337,9 +2653,11 @@ class TchikoAgentEngine:
         on_clarification_needed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_experience_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
+        *,
+        live_direct: bool = False,
     ) -> bool:
         """Run the resilient Do -> Observe -> Try/Catch & Recover -> Verify loop against Gemini or Ollama."""
-        matched_skills = self.skills.match_skills(prompt)
+        matched_skills = [] if live_direct else self.skills.match_skills(prompt)
         skills_block = ""
         if matched_skills:
             skills_block = "\n\nRelevant Runbooks:\n" + "\n\n".join(
@@ -2347,7 +2665,9 @@ class TchikoAgentEngine:
             )
 
         sys_prompt = (
-            self._build_context_brief(include_history=False, prompt_hint=prompt) + skills_block + "\n\n"
+            self._build_context_brief(include_history=False, prompt_hint=prompt, live_direct=live_direct)
+            + skills_block
+            + "\n\n"
             "Tools. To act, end your message with tool tags, then stop and wait. "
             "Read-only tools can be batched together; mutating tools run one at a time.\n"
             "- Run a shell command: <bash>ls -la ~/.config</bash> (use `<bash>pkexec ...</bash>` for root, never `<pkexec>`)\n"

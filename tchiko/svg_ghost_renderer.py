@@ -237,15 +237,19 @@ class SvgGhostRenderer:
             self.target_look_x = -float(self.peek_side) * 0.85 * self.peek_progress
             self.target_look_y = math.sin(self.phase * 0.35) * 0.18 * self.peek_progress
 
-        self.vel_x *= 0.82
-        self.vel_y *= 0.82
-        self.squish_boost *= 0.86
+        # The original drag and squish damping was tuned for a 36 ms timer.
+        # Keep that decay rate independent of the display's refresh rate.
+        velocity_decay = 0.82 ** (dt / 0.036)
+        spring_decay = 0.86 ** (dt / 0.036)
+        self.vel_x *= velocity_decay
+        self.vel_y *= velocity_decay
+        self.squish_boost *= spring_decay
         self.pet_accumulator = max(0.0, self.pet_accumulator - dt * 8.0)
 
         # Antenna spring oscillator coupled to horizontal drag velocity
         target_ant = max(-22.0, min(22.0, -self.vel_x * 0.85))
         force_ant = (target_ant - self._antenna_x) * 145.0
-        self._antenna_vx = (self._antenna_vx + force_ant * dt) * 0.86
+        self._antenna_vx = (self._antenna_vx + force_ant * dt) * spring_decay
         self._antenna_x += self._antenna_vx * dt
 
         # Natural periodic blinking when awake

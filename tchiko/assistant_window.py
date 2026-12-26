@@ -16,9 +16,11 @@ All styling comes from `tchiko/ui_theme.py`.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 import html
+import inspect
 import os
 import threading
 import time
@@ -81,6 +83,8 @@ SLASH_MENU: List[Tuple[str, str]] = [
 ]
 
 MAX_TIMELINE_ROWS = 400
+_MAX_TRACKED_LIVE_TIDS = 512
+_TASK_SEQ_INIT_LOCK = threading.Lock()
 
 
 @dataclass
@@ -102,6 +106,17 @@ class _ReplyTask:
     tools: int = 0
     pending_clarification: Optional[Dict[str, Any]] = None
     pending_exp_events: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class _ChatColumn(Gtk.Box):
+    """Pure C-backed chat column (avoids Python do_get_preferred_width trampolines)."""
+
+    def __init__(self) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_halign(Gtk.Align.FILL)
+        self.set_hexpand(True)
+        self.set_margin_start(24)
+        self.set_margin_end(24)
 
 
 class TchikoAssistantWindow(Gtk.Window):
@@ -142,15 +157,24 @@ class TchikoAssistantWindow(Gtk.Window):
 
         # Active concurrent reply tasks (supports multiple parallel jobs at once).
         self._task_seq = 0
+        self._task_seq_lock = threading.Lock()
         self._active_tasks: Dict[int, _ReplyTask] = {}
+        self._task_done_callbacks: Dict[int, Callable[[str, str, bool], None]] = {}
+        self._task_tool_callbacks: Dict[int, Callable[[str, str], None]] = {}
+        self._live_submitted_tids: OrderedDict[int, bool] = OrderedDict()
+        self._live_bound_tids: OrderedDict[int, bool] = OrderedDict()
+        self._aborted_live_tids: set[int] = set()
+        self._destroyed = False
         self._welcome: Optional[Gtk.Widget] = None
-        self._welcome_avatar: Optional[Gtk.Image] = None
-        self._side_margin = -1
+        self._welcome_avatar: Optional[ui.AvatarImage] = None
         self._live_mode: Any = None
         self._live_probe_busy = False
         self._live_probe_pending = False
+        self._last_probe_active = False
         self._live_status_rows: List[RequirementStatus] = []
         self._live_log_seq = 0
+        self._log_sync_lock = threading.Lock()
+        self._log_sync_pending = False
         self._live_monitor_expanded = True
 
         ui.apply_theme()
@@ -169,12 +193,46 @@ class TchikoAssistantWindow(Gtk.Window):
         self.config.subscribe(self._on_config_changed)
         self._on_config_changed(self.config.data)
 
-        GLib.timeout_add(80, self._tick_avatars)
-        GLib.timeout_add_seconds(3, self._refresh_telemetry)
-        self._refresh_telemetry()
+        self._avatar_frame_us = 0
+        self.add_tick_callback(self._tick_avatars)
+        self._telemetry_busy = False
+        self._telemetry_timer_id: Optional[int] = GLib.timeout_add_seconds(3, self._refresh_telemetry)
+        self.stack.connect("notify::visible-child", lambda *_: self._refresh_telemetry())
         self.connect("destroy", self._on_live_monitor_destroy)
         self.connect("show", self._on_live_monitor_window_show)
-        GLib.timeout_add_seconds(2, self._tick_live_monitor)
+        self._live_monitor_timer_id: Optional[int] = GLib.timeout_add_seconds(2, self._tick_live_monitor)
+
+    def _get_task_seq_lock(self) -> threading.Lock:
+        lock = getattr(self, "_task_seq_lock", None)
+        if lock is not None:
+            return lock
+        with _TASK_SEQ_INIT_LOCK:
+            lock = getattr(self, "_task_seq_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._task_seq_lock = lock
+            return lock
+
+    @staticmethod
+    def _record_bounded_tid(store: OrderedDict[int, bool], tid: int) -> None:
+        store[tid] = True
+        store.move_to_end(tid)
+        while len(store) > _MAX_TRACKED_LIVE_TIDS:
+            store.popitem(last=False)
+
+    def _mark_live_submitted_tid_locked(self, tid: int) -> None:
+        submitted = getattr(self, "_live_submitted_tids", None)
+        if submitted is None:
+            submitted = OrderedDict()
+            self._live_submitted_tids = submitted
+        self._record_bounded_tid(submitted, tid)
+
+    def _mark_live_bound_tid_locked(self, tid: int) -> None:
+        bound = getattr(self, "_live_bound_tids", None)
+        if bound is None:
+            bound = OrderedDict()
+            self._live_bound_tids = bound
+        self._record_bounded_tid(bound, tid)
 
     # ── Window chrome ────────────────────────────────────────────────────────
     def _on_delete_event(self, _widget: Gtk.Widget, _event: Any) -> bool:
@@ -206,7 +264,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self.sidebar_toggle_btn = ui.icon_button("open-menu-symbolic", "Toggle chat history sidebar (Ctrl+B)", pixel_size=15)
         self.sidebar_toggle_btn.connect("clicked", lambda *_: self._toggle_history_sidebar())
         brand.pack_start(self.sidebar_toggle_btn, False, False, 0)
-        self.mini_avatar_img = Gtk.Image()
+        self.mini_avatar_img = ui.AvatarImage(self._mini_renderer, 34)
         brand.pack_start(self.mini_avatar_img, False, False, 0)
         name_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         name_box.set_valign(Gtk.Align.CENTER)
@@ -255,6 +313,8 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def set_remote_connected(self, connected: bool, device_name: str = "") -> None:
         """Update the Tchiko RC header pill with live connection status."""
+        if getattr(self, "_destroyed", False):
+            return
         if self.rc_pill is None:
             return
         ctx = self.rc_pill.get_style_context()
@@ -280,35 +340,13 @@ class TchikoAssistantWindow(Gtk.Window):
         self.experiences_view = self.brain_view.experiences_view
         self.stack.add_titled(self.brain_view, "brain", "Brain")
         self.stack.add_titled(self._build_activity_page(), "activity", "Activity")
-        self.stack.connect("size-allocate", self._on_stack_allocate)
 
         root.pack_start(self.stack, True, True, 0)
         self.add(root)
 
-    def _on_stack_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
-        """Keep chat content in a readable centred column however wide the window is."""
-        sidebar_w = 226 if (hasattr(self, "history_revealer") and self.history_revealer.get_reveal_child()) else 0
-        avail = max(320, alloc.width - sidebar_w)
-        margin = max(20, (avail - 760) // 2)
-        if margin == self._side_margin:
-            return
-        self._side_margin = margin
-
-        def _apply() -> bool:
-            widgets = [self.feed_box, self.composer_wrap, self.approval_bar]
-            if hasattr(self, "live_monitor_wrap"):
-                widgets.append(self.live_monitor_wrap)
-            for widget in widgets:
-                widget.set_margin_start(margin)
-                widget.set_margin_end(margin)
-            return False
-
-        GLib.idle_add(_apply)
-
     def _toggle_history_sidebar(self) -> None:
         revealed = self.history_revealer.get_reveal_child()
         self.history_revealer.set_reveal_child(not revealed)
-        self._side_margin = -1
         if not revealed:
             self._refresh_sessions_sidebar()
 
@@ -359,7 +397,7 @@ class TchikoAssistantWindow(Gtk.Window):
         self.history_revealer.add(sidebar)
         outer.pack_start(self.history_revealer, False, False, 0)
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        page = _ChatColumn()
 
         self.chat_scroll = Gtk.ScrolledWindow()
         self.chat_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -569,13 +607,57 @@ class TchikoAssistantWindow(Gtk.Window):
         self._sync_live_monitor_visibility()
 
     def _on_live_mode_monitor_state(self, state: str, _detail: str) -> None:
+        if getattr(self, "_destroyed", False):
+            return
+
         def _apply() -> bool:
-            self._refresh_live_monitor()
+            if getattr(self, "_destroyed", False):
+                return False
+            # Listening/hearing/speaking events can arrive many times per
+            # second. Only transitions on/off need a probe between ticks.
+            active = bool(self._live_mode and self._live_mode.is_active)
+            if active != self._last_probe_active:
+                self._refresh_live_monitor()
             return False
 
         GLib.idle_add(_apply)
 
     def _on_live_monitor_destroy(self, *_args: Any) -> None:
+        self._destroyed = True
+        for attr in ("_telemetry_timer_id", "_live_monitor_timer_id"):
+            tid = getattr(self, attr, None)
+            if tid is not None:
+                setattr(self, attr, None)
+                if isinstance(tid, int) and tid > 0:
+                    try:
+                        GLib.source_remove(tid)
+                    except Exception:
+                        pass
+        for task in list(self._active_tasks.values()):
+            fid = getattr(task, "flush_id", None)
+            if isinstance(fid, int) and fid > 0:
+                try:
+                    GLib.source_remove(fid)
+                except Exception:
+                    pass
+                task.flush_id = None
+        self._active_tasks.clear()
+        with self._get_task_seq_lock():
+            task_callbacks = getattr(self, "_task_done_callbacks", None)
+            if task_callbacks is not None:
+                task_callbacks.clear()
+            tool_callbacks = getattr(self, "_task_tool_callbacks", None)
+            if tool_callbacks is not None:
+                tool_callbacks.clear()
+            aborted_tids = getattr(self, "_aborted_live_tids", None)
+            if aborted_tids is not None:
+                aborted_tids.clear()
+            live_submitted = getattr(self, "_live_submitted_tids", None)
+            if live_submitted is not None:
+                live_submitted.clear()
+            live_bound = getattr(self, "_live_bound_tids", None)
+            if live_bound is not None:
+                live_bound.clear()
         try:
             LIVE_LOG.unsubscribe(self._on_live_log_entry)
         except Exception:
@@ -585,17 +667,28 @@ class TchikoAssistantWindow(Gtk.Window):
                 self._live_mode.unsubscribe(self._on_live_mode_monitor_state)
             except Exception:
                 pass
+        if hasattr(self.config, "unsubscribe"):
+            try:
+                self.config.unsubscribe(self._on_config_changed)
+            except Exception:
+                pass
 
     def _on_live_monitor_window_show(self, *_args: Any) -> None:
         self._sync_live_monitor_visibility()
+        self._sync_live_log()
+        self._refresh_telemetry()
         self._refresh_live_monitor()
 
     def _tick_live_monitor(self) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         if self.get_visible():
             self._refresh_live_monitor()
         return True
 
     def _refresh_live_monitor(self) -> None:
+        if getattr(self, "_destroyed", False):
+            return
         if not self.get_visible() and hasattr(self, "live_status_box"):
             return
         if self._live_probe_busy:
@@ -604,21 +697,27 @@ class TchikoAssistantWindow(Gtk.Window):
         self._live_probe_busy = True
         self._live_probe_pending = False
         config_data = dict(self.config.data)
-        runtime = runtime_view_from_controller(self._live_mode)
+        controller = self._live_mode
+        self._last_probe_active = bool(controller and controller.is_active)
 
         def _worker() -> None:
             try:
+                runtime = runtime_view_from_controller(controller)
                 rows = probe_live_requirements(config_data, runtime)
             except Exception as exc:
                 rows = [
                     RequirementStatus("probe", "Live Mode probe", "down", f"Probe failed: {exc}"),
                 ]
-            GLib.idle_add(self._apply_live_status, rows)
+            if not getattr(self, "_destroyed", False):
+                GLib.idle_add(self._apply_live_status, rows)
 
         threading.Thread(target=_worker, daemon=True, name="tchiko-live-monitor").start()
 
     def _apply_live_status(self, rows: List[RequirementStatus]) -> bool:
         self._live_probe_busy = False
+        if getattr(self, "_destroyed", False) or not self.get_visible():
+            self._live_probe_pending = False
+            return False
         previous = {(row.key, row.state, row.detail) for row in self._live_status_rows}
         self._live_status_rows = list(rows)
         for child in list(self.live_status_box.get_children()):
@@ -650,7 +749,24 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _on_live_log_entry(self, entry: LiveLogEntry) -> None:
-        GLib.idle_add(self._sync_live_log)
+        if getattr(self, "_destroyed", False):
+            return
+        # A burst from a worker needs one GTK refresh, not one full scan
+        # of the ring per log entry. Never render a hidden Chat window.
+        with self._log_sync_lock:
+            if self._log_sync_pending:
+                return
+            self._log_sync_pending = True
+        GLib.idle_add(self._flush_live_log)
+
+    def _flush_live_log(self) -> bool:
+        with self._log_sync_lock:
+            self._log_sync_pending = False
+        if getattr(self, "_destroyed", False):
+            return False
+        if self.get_visible():
+            self._sync_live_log()
+        return False
 
     def _live_log_row_box(self, row: Gtk.Widget) -> Gtk.Widget:
         return row.get_child() if isinstance(row, Gtk.ListBoxRow) else row
@@ -675,15 +791,17 @@ class TchikoAssistantWindow(Gtk.Window):
         shown = self._shown_live_log_seqs()
         if not force and shown == wanted:
             return False
-        if not force and shown and wanted[: len(shown)] == shown and len(wanted) > len(shown):
-            for entry in entries[len(shown) :]:
-                self._append_live_log_row(entry)
-            self._scroll_live_log()
-            self._live_log_seq = entries[-1].seq
-            return False
-        for child in list(self.live_log_list.get_children()):
-            self.live_log_list.remove(child)
-        for entry in entries:
+        # Sequence numbers are monotonic: after rollover the surviving
+        # suffix is still in order. Retain those widgets, not just on append.
+        drop = len(shown)
+        if not force and wanted and wanted[0] in shown:
+            drop = shown.index(wanted[0])
+            if shown[drop:] != wanted[:len(shown) - drop]:
+                drop = len(shown)
+        if drop:
+            for child in self.live_log_list.get_children()[:drop]:
+                self.live_log_list.remove(child)
+        for entry in entries[len(shown) - drop:]:
             self._append_live_log_row(entry)
         if entries:
             self._scroll_live_log()
@@ -713,15 +831,18 @@ class TchikoAssistantWindow(Gtk.Window):
         row.pack_start(body, True, True, 0)
         self.live_log_list.add(row)
         row.show_all()
-        rows = self.live_log_list.get_children()
-        if len(rows) > 400:
-            self.live_log_list.remove(rows[0])
         return False
 
     def _scroll_live_log(self) -> None:
+        if getattr(self, "_destroyed", False):
+            return
+
         def _scroll() -> bool:
+            if getattr(self, "_destroyed", False):
+                return False
             adj = self.live_log_scroll.get_vadjustment()
-            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+            if adj is not None:
+                adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
             return False
 
         GLib.idle_add(_scroll)
@@ -732,7 +853,7 @@ class TchikoAssistantWindow(Gtk.Window):
 
     # ── Chat history sidebar helpers ─────────────────────────────────────────
     def _refresh_sessions_sidebar(self) -> None:
-        if not hasattr(self, "session_list"):
+        if getattr(self, "_destroyed", False) or not hasattr(self, "session_list"):
             return
         self._reloading_sessions = True
         try:
@@ -887,7 +1008,7 @@ class TchikoAssistantWindow(Gtk.Window):
         avatar_eb.set_visible_window(False)
         avatar_eb.set_halign(Gtk.Align.CENTER)
         avatar_eb.set_tooltip_text("Click to boop Tchiko!")
-        self._welcome_avatar = Gtk.Image()
+        self._welcome_avatar = ui.AvatarImage(self._mini_renderer, 120)
         self._welcome_avatar.set_halign(Gtk.Align.CENTER)
         avatar_eb.add(self._welcome_avatar)
         avatar_eb.connect("button-press-event", self._on_welcome_avatar_boop)
@@ -1007,7 +1128,27 @@ class TchikoAssistantWindow(Gtk.Window):
         return scroll
 
     def _refresh_telemetry(self) -> bool:
-        t = self.toolkit.get_system_telemetry()
+        if getattr(self, "_destroyed", False):
+            return False
+        if self._telemetry_busy or not self.get_visible() or self.stack.get_visible_child_name() != "system":
+            return True
+        self._telemetry_busy = True
+
+        def _worker() -> None:
+            try:
+                data = self.toolkit.get_system_telemetry()
+            except Exception:
+                data = None
+            if not getattr(self, "_destroyed", False):
+                GLib.idle_add(self._apply_telemetry, data)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-telemetry").start()
+        return True
+
+    def _apply_telemetry(self, t: Optional[Dict[str, Any]]) -> bool:
+        self._telemetry_busy = False
+        if getattr(self, "_destroyed", False) or not t or not self.get_visible():
+            return False
         self.host_title_lbl.set_text(str(t["hostname"]))
         self.host_sub_lbl.set_text(f"{t['distro']}   ·   up {t['uptime_str']}")
 
@@ -1022,7 +1163,7 @@ class TchikoAssistantWindow(Gtk.Window):
             ring.set_fraction(fraction)
             value_lbl.set_text(value)
             detail_lbl.set_text(detail)
-        return True
+        return False
 
     # ── Activity page ────────────────────────────────────────────────────────
     def _build_activity_page(self) -> Gtk.Widget:
@@ -1097,31 +1238,39 @@ class TchikoAssistantWindow(Gtk.Window):
             self.timeline.remove(rows[0])
 
         def _scroll() -> bool:
+            if getattr(self, "_destroyed", False):
+                return False
             adj = self.timeline_scroll.get_vadjustment()
-            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+            if adj is not None:
+                adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
             return False
 
         GLib.idle_add(_scroll)
 
     # ── Avatars, status, config ──────────────────────────────────────────────
-    def _tick_avatars(self) -> bool:
-        if self.get_visible():
-            self._mini_renderer.step(0.08)
-            self._update_avatars()
+    def _tick_avatars(self, _widget: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
+        get_mapped = getattr(self, "get_mapped", None)
+        if not self.get_visible() or (callable(get_mapped) and not get_mapped()):
+            self._avatar_frame_us = 0
+            return True
+        now = frame_clock.get_frame_time()
+        elapsed = now - self._avatar_frame_us
+        min_interval = 33_000 if getattr(self._mini_renderer, "state", None) == "sleepy" else 15_000
+        if elapsed < min_interval:
+            return True
+        self._avatar_frame_us = now
+        self._mini_renderer.step(min(elapsed / 1_000_000, 0.05))
+        self._update_avatars()
         return True
 
     def _update_avatars(self) -> None:
         theme = self.config.data.get("ghost_widget", {}).get("theme", "phantom_cyan")
-        scale = max(1, self.get_scale_factor())
-        targets = [(getattr(self, "mini_avatar_img", None), 34)]
-        if self.stack.get_visible_child_name() == "chat":
-            targets.append((self._welcome_avatar, 120))
-        for image, size in targets:
-            if image is not None:
-                px = size * scale
-                ui.set_hidpi_pixbuf(
-                    image, self._mini_renderer.render_to_pixbuf(px, px, theme_name=theme, opacity=1.0), size
-                )
+        if hasattr(self, "mini_avatar_img"):
+            self.mini_avatar_img.refresh(34, theme)
+        if self._welcome_avatar is not None and self.stack.get_visible_child_name() == "chat":
+            self._welcome_avatar.refresh(120, theme)
 
     def _set_status(self, state: str, text: str) -> None:
         color = {
@@ -1135,6 +1284,8 @@ class TchikoAssistantWindow(Gtk.Window):
         )
 
     def _on_config_changed(self, _data: Dict[str, Any]) -> None:
+        if getattr(self, "_destroyed", False):
+            return
         if threading.current_thread() is not threading.main_thread():
             GLib.idle_add(self._on_config_changed, _data)
             return
@@ -1185,6 +1336,8 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def set_voice_active(self, active: bool) -> None:
         """Highlight the chat composer's Live Mode button when Live Mode is active."""
+        if getattr(self, "_destroyed", False):
+            return
         ctx = self.voice_btn.get_style_context()
         if active:
             ctx.add_class("voice-active")
@@ -1192,14 +1345,177 @@ class TchikoAssistantWindow(Gtk.Window):
         else:
             ctx.remove_class("voice-active")
             self.voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen + Desktop Control)")
-        if hasattr(self, "live_monitor_summary"):
-            self._refresh_live_monitor()
 
     def submit_inline_prompt(self, prompt: str, from_voice: bool = False) -> None:
         """Run a prompt typed into the companion's quick-input bar or spoken via live voice."""
+        if getattr(self, "_destroyed", False):
+            return
         cmd = prompt.strip()
         if cmd:
             self._dispatch_prompt(cmd, from_voice=from_voice)
+
+    def _cleanup_failed_live_task(self, tid: int) -> bool:
+        with self._get_task_seq_lock():
+            task_callbacks = getattr(self, "_task_done_callbacks", None)
+            if task_callbacks is not None:
+                task_callbacks.pop(tid, None)
+            tool_callbacks = getattr(self, "_task_tool_callbacks", None)
+            popped_tool_cb = tool_callbacks.pop(tid, None) if tool_callbacks is not None else None
+            live_submitted = getattr(self, "_live_submitted_tids", None)
+            was_live_submitted = bool(live_submitted.pop(tid, False)) if live_submitted is not None else False
+            if popped_tool_cb is not None or was_live_submitted:
+                self._mark_live_bound_tid_locked(tid)
+            aborted = getattr(self, "_aborted_live_tids", None)
+            if aborted is not None:
+                aborted.discard(tid)
+        active_tasks = getattr(self, "_active_tasks", None)
+        task = active_tasks.pop(tid, None) if active_tasks is not None else None
+        if task is not None:
+            fid = getattr(task, "flush_id", None)
+            if isinstance(fid, int) and fid > 0:
+                try:
+                    GLib.source_remove(fid)
+                except Exception:
+                    pass
+                task.flush_id = None
+            for attr in ("chip_row", "footer"):
+                w = getattr(task, attr, None)
+                if w is not None and hasattr(w, "destroy"):
+                    try:
+                        w.destroy()
+                    except Exception:
+                        pass
+        if not getattr(self, "_destroyed", False):
+            self._sync_send_state()
+            self._refresh_multi_status("idle", "Ready")
+        return False
+
+    def _attach_live_task_ui(self, tid: int, prompt: str, from_voice: bool, ts: str) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
+        with self._get_task_seq_lock():
+            aborted = getattr(self, "_aborted_live_tids", None)
+            if aborted is not None and tid in aborted:
+                aborted.discard(tid)
+                return False
+        self._last_prompt_text = prompt
+        self._last_prompt_from_voice = bool(from_voice)
+        self._sync_send_state()
+        self._hide_welcome()
+        self._append_user_bubble(prompt)
+        task = self._create_reply_task(tid, prompt, from_voice, ts)
+        self._active_tasks[tid] = task
+        self._scroll_feed_to_bottom(force=True)
+        self._refresh_multi_status("thinking", "Thinking…")
+        return False
+
+    def submit_live_prompt_off_gtk(
+        self,
+        prompt: str,
+        *,
+        from_voice: bool = True,
+        live_direct: bool = True,
+        on_response_token: Optional[Callable[[int, str, bool], None]] = None,
+        on_response_done: Optional[Callable[[str, str, bool], None]] = None,
+        on_tchiko_response: Optional[Callable[[Any], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
+        on_tool_progress: Optional[Callable[[str, str], None]] = None,
+    ) -> Optional[int]:
+        """Dispatch a live voice prompt to the engine immediately off the GTK main thread."""
+        if getattr(self, "_destroyed", False) or (should_abort is not None and should_abort()):
+            return None
+        cmd = prompt.strip()
+        if not cmd:
+            return None
+        ts = datetime.now().strftime("%H:%M")
+        with self._get_task_seq_lock():
+            if getattr(self, "_destroyed", False):
+                return None
+            self._task_seq += 1
+            tid = self._task_seq
+            if on_response_done is not None:
+                if not hasattr(self, "_task_done_callbacks"):
+                    self._task_done_callbacks = {}
+                self._task_done_callbacks[tid] = on_response_done
+            if on_tool_progress is not None:
+                if not hasattr(self, "_task_tool_callbacks"):
+                    self._task_tool_callbacks = {}
+                self._task_tool_callbacks[tid] = on_tool_progress
+                self._mark_live_bound_tid_locked(tid)
+            else:
+                self._mark_live_submitted_tid_locked(tid)
+            GLib.idle_add(self._attach_live_task_ui, tid, cmd, bool(from_voice), ts)
+
+        tok_cb = on_response_token if on_response_token is not None else self.on_response_token
+
+        def _on_tok_fast(
+            tok: str,
+            _id: int = tid,
+            _fv: bool = bool(from_voice),
+            _cb: Optional[Callable[[int, str, bool], None]] = tok_cb,
+        ) -> None:
+            if getattr(self, "_destroyed", False):
+                return
+            if _cb is not None:
+                try:
+                    _cb(_id, tok, _fv)
+                except Exception:
+                    pass
+            GLib.idle_add(self._append_token, _id, tok)
+
+        effective_tchiko_cb = (
+            on_tchiko_response if on_tchiko_response is not None else (None if from_voice else (lambda _r: None))
+        )
+        extra_kwargs: Dict[str, Any] = {}
+        if effective_tchiko_cb is not None:
+            try:
+                sig = inspect.signature(self.engine.process_prompt_async)
+                if "on_tchiko_response" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    extra_kwargs["on_tchiko_response"] = effective_tchiko_cb
+            except (TypeError, ValueError):
+                pass
+
+        def _abort_queued_task() -> None:
+            with self._get_task_seq_lock():
+                task_callbacks = getattr(self, "_task_done_callbacks", None)
+                if task_callbacks is not None:
+                    task_callbacks.pop(tid, None)
+                tool_callbacks = getattr(self, "_task_tool_callbacks", None)
+                popped_tool_cb = tool_callbacks.pop(tid, None) if tool_callbacks is not None else None
+                live_submitted = getattr(self, "_live_submitted_tids", None)
+                was_live_submitted = bool(live_submitted.pop(tid, False)) if live_submitted is not None else False
+                if popped_tool_cb is not None or was_live_submitted:
+                    self._mark_live_bound_tid_locked(tid)
+                if not hasattr(self, "_aborted_live_tids"):
+                    self._aborted_live_tids = set()
+                self._aborted_live_tids.add(tid)
+            GLib.idle_add(self._cleanup_failed_live_task, tid)
+
+        try:
+            if getattr(self, "_destroyed", False) or (should_abort is not None and should_abort()):
+                _abort_queued_task()
+                return None
+
+            self.engine.process_prompt_async(
+                prompt=cmd,
+                on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
+                on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
+                on_token=_on_tok_fast,
+                on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id, _full),
+                on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
+                on_approval_needed=lambda c, yes, no: GLib.idle_add(self._prompt_inline_approval, c, yes, no),
+                on_clarification_needed=lambda payload, _id=tid: GLib.idle_add(self._on_clarification_needed, _id, payload),
+                on_experience_event=lambda payload, _id=tid: GLib.idle_add(self._on_experience_event, _id, payload),
+                on_phase=lambda phase, text, _id=tid: GLib.idle_add(self._on_phase_update, _id, phase, text),
+                live_direct=live_direct,
+                **extra_kwargs,
+            )
+        except Exception:
+            _abort_queued_task()
+            raise
+        return tid
 
     def submit_external_command(self, cmd: str) -> None:
         """Bring the chat forward and run a command."""
@@ -1245,13 +1561,18 @@ class TchikoAssistantWindow(Gtk.Window):
             self._set_status("idle", "Ready")
 
     def _dispatch_prompt(self, prompt: str, from_voice: bool = False) -> None:
+        if getattr(self, "_destroyed", False):
+            return
         self._last_prompt_text = prompt
         self._last_prompt_from_voice = bool(from_voice)
         self._sync_send_state()
         self._hide_welcome()
 
-        self._task_seq += 1
-        tid = self._task_seq
+        with self._get_task_seq_lock():
+            if getattr(self, "_destroyed", False):
+                return
+            self._task_seq += 1
+            tid = self._task_seq
         ts = datetime.now().strftime("%H:%M")
         self._append_user_bubble(prompt)
         task = self._create_reply_task(tid, prompt, from_voice, ts)
@@ -1260,6 +1581,8 @@ class TchikoAssistantWindow(Gtk.Window):
         self._refresh_multi_status("thinking", "Thinking…")
 
         def _on_tok_fast(tok: str, _id: int = tid, _fv: bool = from_voice) -> None:
+            if getattr(self, "_destroyed", False):
+                return
             if self.on_response_token is not None:
                 try:
                     self.on_response_token(_id, tok, _fv)
@@ -1267,18 +1590,34 @@ class TchikoAssistantWindow(Gtk.Window):
                     pass
             GLib.idle_add(self._append_token, _id, tok)
 
-        self.engine.process_prompt_async(
-            prompt=prompt,
-            on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
-            on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
-            on_token=_on_tok_fast,
-            on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id, _full),
-            on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
-            on_approval_needed=lambda cmd, yes, no: GLib.idle_add(self._prompt_inline_approval, cmd, yes, no),
-            on_clarification_needed=lambda payload, _id=tid: GLib.idle_add(self._on_clarification_needed, _id, payload),
-            on_experience_event=lambda payload, _id=tid: GLib.idle_add(self._on_experience_event, _id, payload),
-            on_phase=lambda phase, text, _id=tid: GLib.idle_add(self._on_phase_update, _id, phase, text),
-        )
+        extra_kwargs: Dict[str, Any] = {}
+        if not from_voice:
+            try:
+                sig = inspect.signature(self.engine.process_prompt_async)
+                if "on_tchiko_response" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    extra_kwargs["on_tchiko_response"] = lambda _r: None
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            self.engine.process_prompt_async(
+                prompt=prompt,
+                on_thought=lambda th, _id=tid: GLib.idle_add(self._on_thought_update, _id, th),
+                on_tool_call=lambda name, args, _id=tid: GLib.idle_add(self._on_tool_update, _id, name, args),
+                on_token=_on_tok_fast,
+                on_complete=lambda _full, _id=tid: GLib.idle_add(self._on_response_complete, _id, _full),
+                on_state_change=lambda st, _id=tid: GLib.idle_add(self._on_engine_state, _id, st),
+                on_approval_needed=lambda cmd, yes, no: GLib.idle_add(self._prompt_inline_approval, cmd, yes, no),
+                on_clarification_needed=lambda payload, _id=tid: GLib.idle_add(self._on_clarification_needed, _id, payload),
+                on_experience_event=lambda payload, _id=tid: GLib.idle_add(self._on_experience_event, _id, payload),
+                on_phase=lambda phase, text, _id=tid: GLib.idle_add(self._on_phase_update, _id, phase, text),
+                **extra_kwargs,
+            )
+        except Exception:
+            self._cleanup_failed_live_task(tid)
+            raise
 
     def _append_user_bubble(self, text: str) -> None:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -1352,6 +1691,8 @@ class TchikoAssistantWindow(Gtk.Window):
             task.chip_label.set_text(" ".join(text.split())[:160])
 
     def _on_thought_update(self, tid: int, thought_text: str) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         self._append_activity("think", thought_text)
         self._set_task_chip(task, thought_text)
@@ -1360,18 +1701,24 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _on_phase_update(self, tid: int, phase: str, text: str) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         self._append_activity(phase.lower(), text)
         self._set_task_chip(task, f"[{phase}] {text}")
         return False
 
     def _on_clarification_needed(self, tid: int, payload: Dict[str, Any]) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         if task is not None:
             task.pending_clarification = dict(payload)
         return False
 
     def _on_experience_event(self, tid: int, payload: Dict[str, Any]) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         if task is not None:
             task.pending_exp_events.append(dict(payload))
@@ -1474,15 +1821,34 @@ class TchikoAssistantWindow(Gtk.Window):
         container.pack_start(banner, False, False, 0)
 
     def _on_tool_update(self, tid: int, name: str, args: str) -> bool:
-        task = self._active_tasks.get(tid)
+        if getattr(self, "_destroyed", False):
+            return False
+        tool_cb: Optional[Callable[[str, str], None]] = None
+        suppress_unbound_fallback = False
+        tool_callbacks = getattr(self, "_task_tool_callbacks", None)
+        aborted = getattr(self, "_aborted_live_tids", None)
+        live_bound = getattr(self, "_live_bound_tids", None)
+        if tool_callbacks is not None or aborted is not None or live_bound is not None:
+            with self._get_task_seq_lock():
+                if aborted is not None and tid in aborted:
+                    return False
+                if tool_callbacks is not None:
+                    tool_cb = tool_callbacks.get(tid)
+                if tool_cb is None and live_bound is not None and tid in live_bound:
+                    suppress_unbound_fallback = True
+        if tool_cb is None and suppress_unbound_fallback:
+            return False
+        active_tasks = getattr(self, "_active_tasks", None)
+        task = active_tasks.get(tid) if active_tasks is not None else None
         if task is not None:
             task.tools += 1
         self._append_activity("tool", f"{name}  {args}")
         self._set_task_chip(task, f"Running {name}…")
         self._refresh_multi_status("executing", f"Running {name}…")
-        if self.on_tool_progress is not None:
+        resolved_tool_cb = tool_cb if tool_cb is not None else getattr(self, "on_tool_progress", None)
+        if resolved_tool_cb is not None:
             try:
-                self.on_tool_progress(name, args)
+                resolved_tool_cb(name, args)
             except Exception:
                 pass
         if task is not None and not task.tokens:
@@ -1490,6 +1856,8 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _on_engine_state(self, tid: int, state: str) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         if tid in self._active_tasks and state in ("idle", "happy"):
             if len(self._active_tasks) <= 1:
                 self.on_ghost_state(state, None)
@@ -1501,6 +1869,8 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _append_token(self, tid: int, token: str) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         if task is None:
             return False
@@ -1510,6 +1880,8 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _flush_stream(self, tid: int) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         task = self._active_tasks.get(tid)
         if task is None:
             return False
@@ -1523,12 +1895,30 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _on_response_complete(self, tid: int, final_text: str = "") -> bool:
-        task = self._active_tasks.pop(tid, None)
+        done_cb: Optional[Callable[[str, str, bool], None]] = None
+        task_callbacks = getattr(self, "_task_done_callbacks", None)
+        tool_callbacks = getattr(self, "_task_tool_callbacks", None)
+        live_submitted = getattr(self, "_live_submitted_tids", None)
+        if task_callbacks is not None or tool_callbacks is not None or live_submitted is not None:
+            with self._get_task_seq_lock():
+                if task_callbacks is not None:
+                    done_cb = task_callbacks.pop(tid, None)
+                popped_tool_cb = tool_callbacks.pop(tid, None) if tool_callbacks is not None else None
+                was_live_submitted = bool(live_submitted.pop(tid, False)) if live_submitted is not None else False
+                if popped_tool_cb is not None or was_live_submitted:
+                    self._mark_live_bound_tid_locked(tid)
+        active_tasks = getattr(self, "_active_tasks", None)
+        task = active_tasks.pop(tid, None) if active_tasks is not None else None
         if task is None:
             return False
         if task.flush_id is not None:
-            GLib.source_remove(task.flush_id)
+            try:
+                GLib.source_remove(task.flush_id)
+            except Exception:
+                pass
             task.flush_id = None
+        if getattr(self, "_destroyed", False):
+            return False
         streamed_raw = "".join(task.tokens).strip()
         if task.pending_clarification is None:
             fallback_clar = parse_ask_user_tag(streamed_raw or final_text, original_prompt=task.prompt)
@@ -1563,9 +1953,10 @@ class TchikoAssistantWindow(Gtk.Window):
         self._sync_send_state()
         self._refresh_cwd()
         GLib.timeout_add(350, lambda: (self._refresh_sessions_sidebar(), False)[1])
-        if self.on_response_done is not None:
+        resolved_done = done_cb if done_cb is not None else self.on_response_done
+        if resolved_done is not None:
             try:
-                self.on_response_done(task.prompt, full_raw, task.from_voice)
+                resolved_done(task.prompt, full_raw, task.from_voice)
             except Exception:
                 pass
         if has_clarification:
@@ -1620,6 +2011,8 @@ class TchikoAssistantWindow(Gtk.Window):
     def _prompt_inline_approval(
         self, cmd: str, approve_cb: Callable[[], None], deny_cb: Callable[[], None]
     ) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
         if self._approve_cb is not None or self._deny_cb is not None:
             self._approval_queue.append((cmd, approve_cb, deny_cb))
             return False
@@ -1661,6 +2054,8 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _scroll_feed_to_bottom(self, force: bool = False) -> None:
         """Follow new content, unless the user has scrolled up to read something."""
+        if getattr(self, "_destroyed", False):
+            return
         adj = self.chat_scroll.get_vadjustment()
         if adj is None:
             return
@@ -1669,7 +2064,11 @@ class TchikoAssistantWindow(Gtk.Window):
             return
 
         def _do_scroll() -> bool:
-            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+            if getattr(self, "_destroyed", False):
+                return False
+            cur_adj = self.chat_scroll.get_vadjustment()
+            if cur_adj is not None:
+                cur_adj.set_value(max(0.0, cur_adj.get_upper() - cur_adj.get_page_size()))
             return False
 
         GLib.idle_add(_do_scroll)

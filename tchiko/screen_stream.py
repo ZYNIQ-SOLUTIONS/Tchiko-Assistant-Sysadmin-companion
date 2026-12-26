@@ -19,14 +19,43 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Iterator, Optional, Tuple
 
 from .config_manager import PROJECT_ROOT
 
 _log = logging.getLogger("tchiko.screen_stream")
 
 RESTORE_TOKEN_PATH = PROJECT_ROOT / "config" / "screencast_token.txt"
+
+
+@contextmanager
+def portal_response(bus: Any, path: str, callback: Callable) -> Iterator[Callable]:
+    """Deliver portal replies on this worker, never dispatch GTK's default context."""
+    from gi.repository import Gio, GLib
+
+    ctx = GLib.MainContext.new()
+
+    def wait(done: threading.Event, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while not done.is_set() and time.monotonic() < deadline:
+            ctx.iteration(False)
+            done.wait(min(0.02, max(0.0, deadline - time.monotonic())))
+
+    # GDBus records the calling thread's default context at subscription time.
+    ctx.push_thread_default()
+    try:
+        sub = bus.signal_subscribe(
+            "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
+            path, None, Gio.DBusSignalFlags.NO_MATCH_RULE, callback, None,
+        )
+        try:
+            yield wait
+        finally:
+            bus.signal_unsubscribe(sub)
+    finally:
+        ctx.pop_thread_default()
 
 
 def compute_frame_diff(jpg_a: bytes, jpg_b: bytes) -> float:
@@ -157,17 +186,7 @@ class LiveScreenStream:
                     finally:
                         done.set()
 
-                sub = bus.signal_subscribe(
-                    "org.freedesktop.portal.Desktop",
-                    "org.freedesktop.portal.Request",
-                    "Response",
-                    req_path,
-                    None,
-                    Gio.DBusSignalFlags.NO_MATCH_RULE,
-                    _cb,
-                    None,
-                )
-                try:
+                with portal_response(bus, req_path, _cb) as wait:
                     bus.call_sync(
                         "org.freedesktop.portal.Desktop",
                         "/org/freedesktop/portal/desktop",
@@ -179,19 +198,7 @@ class LiveScreenStream:
                         5000,
                         None,
                     )
-                    ctx = GLib.MainContext.default()
-                    deadline = time.monotonic() + timeout_sec
-                    while not done.is_set() and time.monotonic() < deadline:
-                        if ctx.acquire():
-                            try:
-                                ctx.iteration(False)
-                            finally:
-                                ctx.release()
-                            time.sleep(0.02)
-                        else:
-                            done.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
-                finally:
-                    bus.signal_unsubscribe(sub)
+                    wait(done, timeout_sec)
                 return res_holder["code"], res_holder["results"]
 
             uid = f"{os.getpid()}_{int(time.time() * 1000)}"

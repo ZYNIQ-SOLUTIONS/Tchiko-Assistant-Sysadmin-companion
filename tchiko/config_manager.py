@@ -37,8 +37,10 @@ CURRENT_CONFIG_VERSION = "2.0.0"
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = PROJECT_ROOT / "config" / "settings.json"
-ANTIGRAVITY_YAML_PATH = PROJECT_ROOT / "antigravity.yaml"
+REPO_SETTINGS_PATH = PROJECT_ROOT / "config" / "settings.json"
+REPO_ANTIGRAVITY_YAML_PATH = PROJECT_ROOT / "antigravity.yaml"
+CONFIG_PATH = REPO_SETTINGS_PATH
+ANTIGRAVITY_YAML_PATH = REPO_ANTIGRAVITY_YAML_PATH
 
 
 def ollama_base_urls() -> List[str]:
@@ -204,6 +206,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         ),
         "use_antigravity_sdk": True,
         "use_agy_cli_fallback": True,
+        "thinking_level": "low",
+        "live_thinking_level": "low",
+        "agy_model": "",
+        "warm_session": True,
         "local_backend": "auto",
         "vllm_base_url": "http://127.0.0.1:8001",
         "vllm_api_key": "",
@@ -242,6 +248,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "live_mode": {
         "enabled": False,
         "early_start": True,
+        "silent_actions": True,
+        "direct_execute": True,
         "vision_fps": 4,
         "telemetry": True,
         "command_path": "current",
@@ -265,13 +273,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "voice": "female-american-english",
         "wake_word_only": False,
         "barge_in": True,
-        "speak_acknowledgements": True,
-        "speak_progress": True,
-        "speak_completions": True,
+        "speak_acknowledgements": False,
+        "speak_progress": False,
+        "speak_completions": False,
         "vad_sensitivity": 1.0,
-        "silence_cutoff_ms": 620,
-        "turn_combine_ms": 650,
-        "incomplete_wait_ms": 1550,
+        "silence_cutoff_ms": 350,
+        "turn_combine_ms": 250,
+        "incomplete_wait_ms": 850,
         "stream_tts": True,
         "llm_acks": False,
         "prefer_tchiko_response_tag": True,
@@ -310,8 +318,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 class ConfigManager:
     """Thread-safe configuration and Antigravity permission manager."""
 
-    def __init__(self, config_path: Path = CONFIG_PATH) -> None:
-        self.config_path = config_path
+    def __init__(self, config_path: Optional[Path] = None) -> None:
+        self.config_path = CONFIG_PATH if config_path is None else config_path
         self._lock = threading.RLock()
         self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
@@ -1068,11 +1076,26 @@ class ConfigManager:
             f"      auto_approve: {str(all_ok or bool(caps.get('desktop_automation', False))).lower()}\n"
         )
         try:
-            tmp_yaml = ANTIGRAVITY_YAML_PATH.with_name(
-                f".{ANTIGRAVITY_YAML_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            target_yaml = Path(ANTIGRAVITY_YAML_PATH)
+            try:
+                is_patched_yaml = target_yaml.resolve() != REPO_ANTIGRAVITY_YAML_PATH.resolve()
+            except OSError:
+                is_patched_yaml = True
+            if is_patched_yaml:
+                dest_yaml = target_yaml
+            else:
+                try:
+                    is_repo_settings = Path(self.config_path).resolve() == REPO_SETTINGS_PATH.resolve()
+                except OSError:
+                    is_repo_settings = False
+                dest_yaml = target_yaml if is_repo_settings else Path(self.config_path).with_name("antigravity.yaml")
+
+            dest_yaml.parent.mkdir(parents=True, exist_ok=True)
+            tmp_yaml = dest_yaml.with_name(
+                f".{dest_yaml.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
             tmp_yaml.write_text(yaml_text, encoding="utf-8")
-            os.replace(tmp_yaml, ANTIGRAVITY_YAML_PATH)
+            os.replace(tmp_yaml, dest_yaml)
         except Exception:
             pass
 
