@@ -34,17 +34,25 @@ import pytest
 
 import config as app_config
 import tchiko.agent_engine as agent_engine_mod
+import tchiko.brain as brain_mod
 import tchiko.chat_sessions as chat_sessions_mod
 import tchiko.config_manager as config_manager_mod
 import tchiko.desktop_agent as desktop_agent_mod
 import tchiko.env_store as env_store_mod
+import tchiko.live_reflection as live_reflection_mod
+import tchiko.live_telemetry as live_telemetry_mod
 import tchiko.noca_live as noca_live_mod
+import tchiko.screen_stream as screen_stream_mod
+import tchiko.semantic_memory as semantic_memory_mod
+import tchiko.system_tools as system_tools_mod
 from tchiko.antigravity_runtime import WarmAgySession
 from tchiko.chat_sessions import PerSessionMem0Store
 from tchiko.config_manager import PROJECT_ROOT, ConfigManager
 from tchiko.desktop_agent import DesktopActionRecorder
 from tchiko.gemini_speech import reset_gemini_speech_backoff
 from tchiko.live_mode import LiveModeController
+from tchiko.live_reflection import maybe_export_jsonl, run_reflection
+from tchiko.live_telemetry import LiveTelemetryStore
 from tchiko.model_probe_cache import invalidate_model_probe_cache
 from tchiko.noca_live import invalidate_noca_probe_cache
 from tchiko.remote.crypto import (
@@ -60,6 +68,8 @@ from tchiko.remote.crypto import (
     transcript_hash,
 )
 from tchiko.remote.service import RemoteControlService
+from tchiko.screen_stream import LiveScreenStream
+from tchiko.semantic_memory import SemanticMemory
 from tchiko.system_tools import LinuxSystemToolkit
 from tchiko.voice_engine import TchikoVoiceEngine, pcm16_to_wav_bytes
 

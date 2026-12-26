@@ -1050,7 +1050,7 @@ def _build_headless_stack(
     cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
     cfg.save(notify=False)
 
-    toolkit = LinuxSystemToolkit(cfg)
+    toolkit = LinuxSystemToolkit(cfg, audit_log_path=env["audit_log_path"])
     engine = agent_engine_mod.TchikoAgentEngine(
         cfg, toolkit, experiences_dir=tmp_path / "experiences"
     )
@@ -1130,8 +1130,8 @@ def _build_headless_stack(
     if live_mode.upgrade is not None:
         live_mode.upgrade = LiveUpgradeRuntime(
             cfg,
-            telemetry_path=tmp_path / "telemetry.jsonl",
-            memory_path=tmp_path / "semantic_mem",
+            telemetry_path=env["telemetry_path"],
+            memory_path=env["semantic_path"],
         )
         live_mode.upgrade.desktop_agent = engine.desktop_agent
         voice_engine.live_upgrade = live_mode.upgrade
@@ -1361,20 +1361,23 @@ def _benchmark_stt(
         get_complete_wait=lambda: 0.65,
         get_incomplete_wait=lambda: 1.55,
     )
-    flushed.clear()
-    t0 = time.perf_counter()
-    coalescer.add_segment("tell me why the server is slow", generation=1, session=1)
-    if not flushed.wait(timeout=2.0):
-        raise TimeoutError("Coalescer before-mode flush timed out")
-    coalescer_before_ms = (time.perf_counter() - t0) * 1000.0
+    try:
+        flushed.clear()
+        t0 = time.perf_counter()
+        coalescer.add_segment("tell me why the server is slow", generation=1, session=1)
+        if not flushed.wait(timeout=2.0):
+            raise TimeoutError("Coalescer before-mode flush timed out")
+        coalescer_before_ms = (time.perf_counter() - t0) * 1000.0
 
-    flushed.clear()
-    t0 = time.perf_counter()
-    coalescer.add_segment("turn dark mode on", generation=2, session=2)
-    coalescer.flush_now()
-    if not flushed.wait(timeout=1.0):
-        raise TimeoutError("Coalescer after-mode flush timed out")
-    coalescer_after_ms = (time.perf_counter() - t0) * 1000.0
+        flushed.clear()
+        t0 = time.perf_counter()
+        coalescer.add_segment("turn dark mode on", generation=2, session=2)
+        coalescer.flush_now()
+        if not flushed.wait(timeout=1.0):
+            raise TimeoutError("Coalescer after-mode flush timed out")
+        coalescer_after_ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        coalescer.clear()
 
     # 2. Uncached cold probes vs warm cached STT + persistent WS reuse + HTTP keep-alive
     prev_stt = os.environ.get("TCHIKO_STT_URL")
@@ -1542,6 +1545,15 @@ def _run_cold_oneshot_agy(
             proc.wait()
 
 
+def _join_warm_agy_readers(sess: Any, timeout: float = 0.5) -> None:
+    if sess is None:
+        return
+    for attr in ("_reader_thread", "_stderr_thread"):
+        th = getattr(sess, attr, None)
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout)
+
+
 def _benchmark_agy(
     env: Dict[str, Any], engine: Any, *, run_real_agy: bool
 ) -> Dict[str, Any]:
@@ -1591,12 +1603,12 @@ def _benchmark_agy(
             t0 = time.perf_counter()
             ttft_ms = 0.0
 
-            def _on_ev(ev: Dict[str, Any]) -> None:
+            def _on_ev(ev: Dict[str, Any], *, t_start: float = t0) -> None:
                 nonlocal ttft_ms
                 if ev.get("event") == "step_update":
                     su = ev.get("step_update") or {}
                     if su.get("step_type") == "agent_response" and ttft_ms == 0.0:
-                        ttft_ms = (time.perf_counter() - t0) * 1000.0
+                        ttft_ms = (time.perf_counter() - t_start) * 1000.0
 
             outcome, err, _em = warm_sess.try_run_turn(
                 spec=spec,
@@ -1611,6 +1623,7 @@ def _benchmark_agy(
             warm_totals.append(total_ms)
     finally:
         warm_sess.shutdown()
+        _join_warm_agy_readers(warm_sess)
 
     conv_id_reused = len(conv_ids) >= 2 and len(set(conv_ids)) == 1
 
@@ -1686,12 +1699,12 @@ def _benchmark_agy(
                     t_turn = time.perf_counter()
                     t_ttft = 0.0
 
-                    def _on_real_ev(ev: Dict[str, Any]) -> None:
+                    def _on_real_ev(ev: Dict[str, Any], *, t_start: float = t_turn) -> None:
                         nonlocal t_ttft
                         if ev.get("event") == "step_update":
                             su = ev.get("step_update") or {}
                             if su.get("step_type") == "agent_response" and t_ttft == 0.0:
-                                t_ttft = (time.perf_counter() - t_turn) * 1000.0
+                                t_ttft = (time.perf_counter() - t_start) * 1000.0
 
                     out, w_err, _em = real_warm.try_run_turn(
                         spec=real_spec,
@@ -1740,6 +1753,7 @@ def _benchmark_agy(
                 real_agy_info = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
             finally:
                 real_warm.shutdown()
+                _join_warm_agy_readers(real_warm)
 
     cold_med = float(statistics.median(cold_totals))
     warm_med = float(statistics.median(warm_totals))
@@ -1926,6 +1940,10 @@ def _teardown_stack(stack: Dict[str, Any]) -> None:
         engine.shutdown()
     except Exception:
         pass
+    try:
+        _join_warm_agy_readers(getattr(engine, "_warm_agy", None))
+    except Exception:
+        pass
 
 
 def run_benchmark(
@@ -1951,6 +1969,14 @@ def run_benchmark(
         finally:
             if stack is not None:
                 _teardown_stack(stack)
+            try:
+                close_realtime_ws_pool(mock_server.base_url)
+            except Exception:
+                pass
+            try:
+                close_http_pool()
+            except Exception:
+                pass
             mock_server.stop()
 
     agy_after = _sha256_file(_ANTIGRAVITY_YAML_FILE)
