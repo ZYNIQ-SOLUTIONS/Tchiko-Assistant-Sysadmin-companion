@@ -62,7 +62,7 @@ def compute_telegraph_controls(
     dist = math.hypot(dx, dy)
     if dist < 1e-6:
         return (sx, sy), (tx, ty)
-    arc = min(0.06, max(0.015, dist * 0.14))
+    arc = min(0.06, dist * 0.14)
     nx = -dy / dist
     ny = dx / dist
     p1 = (sx + dx * 0.30 + nx * arc, sy + dy * 0.30 + ny * arc)
@@ -73,10 +73,10 @@ def compute_telegraph_controls(
 class VirtualRedCursor:
     """Floating, click-through red second cursor overlay rendered with GTK3 + Cairo."""
 
-    WIN_W = 112
-    WIN_H = 68
-    TIP_X = 16
-    TIP_Y = 14
+    WIN_W = 128
+    WIN_H = 82
+    TIP_X = 26
+    TIP_Y = 26
 
     def __init__(
         self,

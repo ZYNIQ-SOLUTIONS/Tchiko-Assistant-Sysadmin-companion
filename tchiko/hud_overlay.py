@@ -31,9 +31,12 @@ def _hex_rgb(hex_color: str) -> Tuple[float, float, float]:
         return (0.65, 0.55, 0.98)
 
 
-def _rounded_rect_path(cr: Any, x: float, y: float, w: float, h: float, r: float) -> None:
+def _rounded_rect_path(cr: Any, x: float, y: float, w: float, h: float, r: float, *, new_path: bool = True) -> None:
     rad = max(0.0, min(r, w * 0.5, h * 0.5))
-    cr.new_path()
+    if new_path:
+        cr.new_path()
+    else:
+        cr.new_sub_path()
     cr.arc(x + rad, y + rad, rad, math.pi, 1.5 * math.pi)
     cr.arc(x + w - rad, y + rad, rad, 1.5 * math.pi, 2.0 * math.pi)
     cr.arc(x + w - rad, y + h - rad, rad, 0.0, 0.5 * math.pi)
@@ -101,7 +104,10 @@ def _primary_geometry(Gdk: Any) -> Tuple[int, int, int, int]:
 class AmbientEdgeVignette:
     """Subtle animated perimeter glow around the screen signaling active AI state."""
 
-    ACTIVE_STATES = frozenset({"listening", "hearing", "thinking", "transcribing", "planning", "executing", "speaking", "controlling", "alert", "confirm"})
+    ACTIVE_STATES = frozenset({
+        "listening", "hearing", "thinking", "transcribing", "planning",
+        "executing", "speaking", "controlling", "alert", "confirm", "error",
+    })
 
     def __init__(self) -> None:
         self._state = "idle"
@@ -309,8 +315,17 @@ class AmbientEdgeVignette:
 
         if threading.current_thread() is threading.main_thread():
             _do_destroy()
-        else:
-            self._schedule(_do_destroy)
+            return
+        try:
+            GLib = self._GLib
+            if GLib is None:
+                from gi.repository import GLib as _GLib
+
+                self._GLib = _GLib
+                GLib = _GLib
+            GLib.idle_add(lambda: (_do_destroy(), False)[1])
+        except Exception:
+            pass
 
 
 class SpotlightCoachmark:
@@ -470,8 +485,9 @@ class SpotlightCoachmark:
 
         if self._dim_outside:
             cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.new_path()
             cr.rectangle(0, 0, w, h)
-            _rounded_rect_path(cr, rx, ry, rw, rh, 14.0)
+            _rounded_rect_path(cr, rx, ry, rw, rh, 14.0, new_path=False)
             cr.set_source_rgba(0.02, 0.03, 0.06, 0.36)
             cr.fill()
             cr.set_fill_rule(cairo.FILL_RULE_WINDING)
@@ -522,5 +538,14 @@ class SpotlightCoachmark:
 
         if threading.current_thread() is threading.main_thread():
             _do_destroy()
-        else:
-            self._schedule(_do_destroy)
+            return
+        try:
+            GLib = self._GLib
+            if GLib is None:
+                from gi.repository import GLib as _GLib
+
+                self._GLib = _GLib
+                GLib = _GLib
+            GLib.idle_add(lambda: (_do_destroy(), False)[1])
+        except Exception:
+            pass

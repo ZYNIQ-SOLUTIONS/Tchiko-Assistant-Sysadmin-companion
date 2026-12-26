@@ -100,7 +100,7 @@ class BrainCurveChart(Gtk.Image):
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(*_hex_to_rgb(ui.SURFACE), 0.72)
+        cr.set_source_rgba(*_hex_to_rgb("#0c0e15"), 0.94)
         cr.rectangle(0, 0, w, h)
         cr.fill()
         cr.set_operator(cairo.OPERATOR_OVER)
@@ -320,7 +320,7 @@ class BrainPillarChart(Gtk.Image):
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(*_hex_to_rgb(ui.SURFACE), 0.72)
+        cr.set_source_rgba(*_hex_to_rgb("#0c0e15"), 0.94)
         cr.rectangle(0, 0, w, h)
         cr.fill()
         cr.set_operator(cairo.OPERATOR_OVER)

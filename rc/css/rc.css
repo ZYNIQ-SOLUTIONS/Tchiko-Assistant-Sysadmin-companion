@@ -4554,6 +4554,11 @@ label.pref-row:hover {
   50% { opacity: 1; transform: scale(1.12); }
 }
 
+@keyframes skydive-pulse-diamond {
+  0%, 100% { opacity: 0.78; transform: rotate(45deg) scale(0.90); }
+  50% { opacity: 1; transform: rotate(45deg) scale(1.12); }
+}
+
 @keyframes skydive-shimmer {
   0% { background-position: -160% 0; }
   100% { background-position: 160% 0; }
@@ -4611,7 +4616,7 @@ label.pref-row:hover {
   border-radius: 4px;
   transform: rotate(45deg);
   box-shadow: 0 0 12px rgba(244, 63, 94, 0.60);
-  animation: skydive-pulse 0.95s ease-in-out infinite;
+  animation: skydive-pulse-diamond 0.95s ease-in-out infinite;
 }
 
 .skydive-orb.alert,
@@ -4862,6 +4867,8 @@ label.pref-row:hover {
 }
 
 .live-tap-ripple {
+  margin-left: 0;
+  margin-top: 0;
   border: 2px solid var(--accent);
   background: rgba(244, 63, 94, 0.16);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55) inset, 0 0 22px rgba(244, 63, 94, 0.55);

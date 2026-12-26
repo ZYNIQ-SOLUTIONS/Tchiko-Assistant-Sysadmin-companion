@@ -124,7 +124,7 @@ window.tchiko-glass-window {{
 window.tchiko-glass-window decoration {{
     border-radius: 18px;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-    border: 1px solid @t_glass_border;
+    border: none;
     background-color: transparent;
 }}
 .tchiko-root label {{ color: @t_text; }}
@@ -1017,7 +1017,6 @@ def enable_frosted_window(win: Gtk.Window, *, frameless: bool = False) -> None:
             visual = screen.get_rgba_visual()
             if visual is not None:
                 win.set_visual(visual)
-                win.set_app_paintable(True)
     except Exception:
         pass
     if frameless:
@@ -1030,6 +1029,7 @@ def enable_frosted_window(win: Gtk.Window, *, frameless: bool = False) -> None:
 STATE_COLORS = {
     "idle": SUCCESS,
     "ready": SUCCESS,
+    "verify": SUCCESS,
     "listening": CYAN,
     "hearing": CYAN,
     "thinking": VIOLET,
@@ -1040,6 +1040,7 @@ STATE_COLORS = {
     "controlling": ACCENT,
     "alert": WARNING,
     "confirm": WARNING,
+    "recover": WARNING,
     "error": WARNING,
     "muted": TEXT_MUTED,
 }
@@ -1252,7 +1253,10 @@ class StateOrb(Gtk.DrawingArea):
         return self._state
 
     def _is_animated(self) -> bool:
-        return self._state in ("listening", "hearing", "thinking", "transcribing", "planning", "executing", "speaking", "controlling", "alert")
+        return self._state in (
+            "listening", "hearing", "thinking", "transcribing", "planning",
+            "executing", "speaking", "controlling", "alert", "confirm", "recover", "error",
+        )
 
     def _sync_timer(self) -> None:
         if self._is_animated() and self.get_mapped():
@@ -1332,7 +1336,7 @@ class StateOrb(Gtk.DrawingArea):
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.85)
             cr.arc(cx, cy, d * 0.28, 0, math.tau)
             cr.fill()
-        elif self._state in ("alert", "confirm", "error"):
+        elif self._state in ("alert", "confirm", "recover", "error"):
             # Beacon pulse (Amber)
             wave = 0.5 + 0.5 * math.sin(p * 1.4)
             cr.set_source_rgba(r, g, b, 0.30)
@@ -1432,11 +1436,11 @@ class BargeInWaveform(Gtk.DrawingArea):
             envelope = 0.65 + 0.35 * math.sin((i + 0.5) / self.BAR_COUNT * math.pi)
             if self._is_active():
                 wave = 0.35 + 0.65 * abs(math.sin(self._phase + i * 0.92))
-                bh = max(2.5, h * amp_base * wave * envelope)
+                bh = max(bar_w, h * amp_base * wave * envelope)
             else:
-                bh = 2.5
+                bh = bar_w
             y = (h - bh) * 0.5
-            rad = bar_w * 0.5
+            rad = min(bar_w * 0.5, bh * 0.5)
             cr.set_source_rgba(r, g, b, 0.92 if self._is_active() else 0.45)
             cr.new_path()
             cr.arc(x + rad, y + rad, rad, math.pi, 2.0 * math.pi)

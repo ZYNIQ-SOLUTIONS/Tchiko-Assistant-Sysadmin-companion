@@ -50,6 +50,9 @@ class TestSkydiveDesignTokens(unittest.TestCase):
         self.assertEqual(ui.state_color("executing"), ui.ACCENT)
         self.assertEqual(ui.state_color("speaking"), ui.ACCENT)
         self.assertEqual(ui.state_color("alert"), ui.WARNING)
+        self.assertEqual(ui.state_color("recover"), ui.WARNING)
+        self.assertEqual(ui.state_color("error"), ui.WARNING)
+        self.assertEqual(ui.state_color("verify"), ui.SUCCESS)
         self.assertEqual(ui.state_color("ready"), ui.SUCCESS)
 
     def test_gtk_css_parses_cleanly(self) -> None:
@@ -89,14 +92,25 @@ class TestSkydiveWidgetsAndHUD(unittest.TestCase):
         self.assertTrue(orb._is_animated())
         orb.set_state("listening")
         self.assertTrue(orb._is_animated())
+        for amber in ("alert", "confirm", "recover", "error"):
+            orb.set_state(amber)
+            self.assertTrue(orb._is_animated(), f"StateOrb should animate for {amber}")
         orb.set_state("idle")
         self.assertFalse(orb._is_animated())
 
-        wave = ui.BargeInWaveform(width=24, height=14)
+        import cairo
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 32)
+        cr = cairo.Context(surf)
+        wave = ui.BargeInWaveform(width=22, height=13)
+        wave.set_mode("idle")
+        self.assertFalse(wave._is_active())
+        wave._on_draw(wave, cr)  # Must render cleanly without self-intersecting arcs
         wave.set_mode("hearing")
         self.assertTrue(wave._is_active())
         wave.set_level(1.5)
         self.assertEqual(wave._level, 1.0)
+        wave._on_draw(wave, cr)
         wave.set_mode("idle")
         self.assertFalse(wave._is_active())
 
@@ -117,13 +131,44 @@ class TestSkydiveWidgetsAndHUD(unittest.TestCase):
         vig.set_state("listening")
         self.assertEqual(vig.state, "listening")
         self.assertGreater(vig.target_alpha, 0.0)
+        vig.set_state("error")
+        self.assertGreater(vig.target_alpha, 0.0)
         vig.set_state("controlling")
         self.assertGreaterEqual(vig.target_alpha, 0.45)
         vig.set_state("idle")
         self.assertEqual(vig.target_alpha, 0.0)
-        vig.destroy()
+
+        # Verify background-thread destroy() dispatches cleanup via GLib.idle_add
+        import threading
+        from unittest.mock import MagicMock
+
+        mock_glib = MagicMock()
+        vig._GLib = mock_glib
+        t = threading.Thread(target=vig.destroy)
+        t.start()
+        t.join(timeout=2.0)
+        self.assertTrue(vig._destroyed)
+        self.assertTrue(mock_glib.idle_add.called, "Background destroy() must dispatch via GLib.idle_add")
+
+        # Verify SpotlightCoachmark dim_outside=True dims OUTSIDE the cutout, not inside!
+        import cairo
+        from unittest.mock import MagicMock as MM
 
         spot = SpotlightCoachmark()
+        spot._cairo = cairo
+        spot._area = MM()
+        spot._area.get_allocation.return_value = MM(width=200, height=200)
+        spot._rect = (0.25, 0.25, 0.50, 0.50)  # Center box: [50..150, 50..150]
+        spot._dim_outside = True
+        spot._label = ""
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 200, 200)
+        spot._on_draw(None, cairo.Context(surf))
+        data = surf.get_data()
+        # ARGB32 alpha byte (little-endian index 3)
+        outer_alpha = data[(10 * 200 + 10) * 4 + 3]
+        inner_alpha = data[(100 * 200 + 100) * 4 + 3]
+        self.assertGreater(outer_alpha, 40, "Outside region must be dimmed")
+        self.assertEqual(inner_alpha, 0, "Inside cutout must stay clear/undimmed")
         spot.show_rect(-0.1, 0.2, 0.3, 0.4, label="Target", state="thinking", dim_outside=True, duration_sec=0.5)
         self.assertIsNotNone(spot._rect)
         assert spot._rect is not None
@@ -153,6 +198,15 @@ class TestBezierGhostCursor(unittest.TestCase):
         dev = math.hypot(mid[0] - straight_mid[0], mid[1] - straight_mid[1])
         self.assertGreater(dev, 0.001)
 
+        # Short move should scale arc proportionally (no exaggerated swoop).
+        from tchiko.virtual_cursor import VirtualRedCursor
+
+        sp1, _sp2 = compute_telegraph_controls(0.5, 0.5, 0.505, 0.5)
+        self.assertLess(abs(sp1[1] - 0.5), 0.002)
+        # Outer ripple (max r=25px) must fit cleanly inside window tip margins.
+        self.assertGreaterEqual(VirtualRedCursor.TIP_X, 25)
+        self.assertGreaterEqual(VirtualRedCursor.TIP_Y, 25)
+
 
 class TestRcPwaSkydiveContracts(unittest.TestCase):
     def test_rc_css_and_js_tokens_present(self) -> None:
@@ -166,6 +220,9 @@ class TestRcPwaSkydiveContracts(unittest.TestCase):
             ".skydive-waveform",
             ".activity-chip",
             ".live-tap-ripple",
+            "margin-left: 0;",
+            "margin-top: 0;",
+            "skydive-pulse-diamond",
             ".bottom-tabbar",
             ".live-topbar",
             "backdrop-filter: blur",
