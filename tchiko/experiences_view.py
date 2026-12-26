@@ -175,16 +175,41 @@ class LearningCurveChart(Gtk.Image):
         cr.set_source(grad)
         cr.fill()
 
-        # Cumulative tools stroke
-        cr.set_source_rgb(ar, ag, ab)
-        cr.set_line_width(2.0)
+        # Success rate translucent emerald area fill
+        sr_grad = cairo.LinearGradient(0, pad_t, 0, pad_t + plot_h)
+        sr_grad.add_color_stop_rgba(0.0, sr, sg, sb, 0.14)
+        sr_grad.add_color_stop_rgba(1.0, sr, sg, sb, 0.01)
+        cr.move_to(rate_coords[0][0], pad_t + plot_h)
+        for x, y in rate_coords:
+            cr.line_to(x, y)
+        cr.line_to(rate_coords[-1][0], pad_t + plot_h)
+        cr.close_path()
+        cr.set_source(sr_grad)
+        cr.fill()
+
+        # Cumulative tools stroke with subtle halo
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_source_rgba(ar, ag, ab, 0.24)
+        cr.set_line_width(5.2)
+        cr.move_to(*cum_coords[0])
+        for x, y in cum_coords[1:]:
+            cr.line_to(x, y)
+        cr.stroke()
+        cr.set_source_rgb(ar, ag, ab)
+        cr.set_line_width(2.2)
         cr.move_to(*cum_coords[0])
         for x, y in cum_coords[1:]:
             cr.line_to(x, y)
         cr.stroke()
 
-        # Success rate stroke (emerald)
+        # Success rate stroke (emerald) with subtle halo
+        cr.set_source_rgba(sr, sg, sb, 0.20)
+        cr.set_line_width(4.8)
+        cr.move_to(*rate_coords[0])
+        for x, y in rate_coords[1:]:
+            cr.line_to(x, y)
+        cr.stroke()
         cr.set_source_rgb(sr, sg, sb)
         cr.set_line_width(2.0)
         cr.move_to(*rate_coords[0])

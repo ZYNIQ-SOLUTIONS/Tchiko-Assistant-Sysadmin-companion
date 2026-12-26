@@ -100,6 +100,8 @@ class _ReplyTask:
     chip_label: Gtk.Label
     footer: Gtk.Box
     meta: Gtk.Label
+    chip_orb: Optional[ui.StateOrb] = None
+    chip_box: Optional[Gtk.Box] = None
     started: float = field(default_factory=time.monotonic)
     tokens: List[str] = field(default_factory=list)
     flush_id: Optional[int] = None
@@ -179,6 +181,7 @@ class TchikoAssistantWindow(Gtk.Window):
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
+        ui.enable_frosted_window(self)
         self.set_default_size(960, 720)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
@@ -1212,7 +1215,7 @@ class TchikoAssistantWindow(Gtk.Window):
         )
         badge_map = {
             "tool": ("TOOL", "tool"),
-            "think": ("THINK", ""),
+            "think": ("THINK", "thinking"),
             "recover": ("RECOVER", "recover"),
             "rollback": ("ROLLBACK", "recover"),
             "verify": ("VERIFY", "verify"),
@@ -1274,8 +1277,12 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _set_status(self, state: str, text: str) -> None:
         color = {
-            "idle": ui.SUCCESS, "happy": ui.SUCCESS,
-            "thinking": ui.ACCENT_TEXT, "executing": ui.ACCENT_TEXT,
+            "idle": ui.SUCCESS,
+            "happy": ui.SUCCESS,
+            "listening": ui.CYAN,
+            "hearing": ui.CYAN,
+            "thinking": ui.VIOLET_TEXT,
+            "executing": ui.ACCENT_TEXT,
             "alert": ui.WARNING,
         }.get(state, ui.TEXT_SECONDARY)
         self.status_lbl.set_markup(
@@ -1642,17 +1649,22 @@ class TchikoAssistantWindow(Gtk.Window):
         )
         reply.pack_start(head, False, False, 0)
 
-        chip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        chip_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        chip_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         chip.get_style_context().add_class("tchiko-activity-chip")
-        spinner = Gtk.Spinner()
-        spinner.start()
+        chip_orb = ui.StateOrb(size=15, state="thinking")
         chip_lbl = Gtk.Label(label="Thinking…", xalign=0.0)
         chip_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         chip_lbl.set_max_width_chars(70)
-        chip.pack_start(spinner, False, False, 0)
+        chip.pack_start(chip_orb, False, False, 0)
         chip.pack_start(chip_lbl, False, False, 0)
-        chip_row.pack_start(chip, False, False, 0)
+        chip_inner.pack_start(chip, False, False, 0)
+        chip_row.pack_start(chip_inner, False, False, 0)
+        shimmer = ui.ShimmerLoader(height=2, color_hex=ui.VIOLET)
+        shimmer.set_size_request(180, 2)
+        shimmer.set_halign(Gtk.Align.START)
+        chip_row.pack_start(shimmer, False, False, 0)
         reply.pack_start(chip_row, False, False, 0)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1683,19 +1695,30 @@ class TchikoAssistantWindow(Gtk.Window):
             chip_label=chip_lbl,
             footer=footer,
             meta=meta,
+            chip_orb=chip_orb,
+            chip_box=chip,
         )
 
     @staticmethod
-    def _set_task_chip(task: Optional[_ReplyTask], text: str) -> None:
-        if task is not None:
-            task.chip_label.set_text(" ".join(text.split())[:160])
+    def _set_task_chip(task: Optional[_ReplyTask], text: str, mode: str = "thinking") -> None:
+        if task is None:
+            return
+        task.chip_label.set_text(" ".join(text.split())[:160])
+        if task.chip_orb is not None:
+            task.chip_orb.set_state(mode)
+        if task.chip_box is not None:
+            ctx = task.chip_box.get_style_context()
+            for cls in ("listening", "thinking", "executing", "verify", "recover"):
+                ctx.remove_class(cls)
+            if mode in ("listening", "executing", "verify", "recover"):
+                ctx.add_class(mode)
 
     def _on_thought_update(self, tid: int, thought_text: str) -> bool:
         if getattr(self, "_destroyed", False):
             return False
         task = self._active_tasks.get(tid)
         self._append_activity("think", thought_text)
-        self._set_task_chip(task, thought_text)
+        self._set_task_chip(task, thought_text, mode="thinking")
         if task is not None and not task.tokens:
             self._mirror_to_bubble(f"*{thought_text}*")
         return False
@@ -1704,8 +1727,10 @@ class TchikoAssistantWindow(Gtk.Window):
         if getattr(self, "_destroyed", False):
             return False
         task = self._active_tasks.get(tid)
-        self._append_activity(phase.lower(), text)
-        self._set_task_chip(task, f"[{phase}] {text}")
+        pl = phase.lower()
+        self._append_activity(pl, text)
+        mode = "verify" if "verif" in pl else ("recover" if ("recover" in pl or "repair" in pl or "roll" in pl) else ("executing" if "tool" in pl or "exec" in pl else "thinking"))
+        self._set_task_chip(task, f"[{phase}] {text}", mode=mode)
         return False
 
     def _on_clarification_needed(self, tid: int, payload: Dict[str, Any]) -> bool:
@@ -1843,7 +1868,7 @@ class TchikoAssistantWindow(Gtk.Window):
         if task is not None:
             task.tools += 1
         self._append_activity("tool", f"{name}  {args}")
-        self._set_task_chip(task, f"Running {name}…")
+        self._set_task_chip(task, f"Running {name}…", mode="executing")
         self._refresh_multi_status("executing", f"Running {name}…")
         resolved_tool_cb = tool_cb if tool_cb is not None else getattr(self, "on_tool_progress", None)
         if resolved_tool_cb is not None:

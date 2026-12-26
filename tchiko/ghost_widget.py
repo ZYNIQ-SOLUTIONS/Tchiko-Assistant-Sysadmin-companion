@@ -31,6 +31,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import ui_theme as ui
 from .config_manager import ConfigManager
+from .hud_overlay import AmbientEdgeVignette
 from .svg_ghost_renderer import EMOTION_LIST, SvgGhostRenderer, THEMES
 from .voice_engine import VOICE_CHOICES
 
@@ -153,12 +154,15 @@ class FloatingGhostWidget(Gtk.Window):
         self._edge_slide_duration: float = 0.30
         self._input_region_clipped: bool = False
         self._anim_tick: int = 0
+        self._edge_vignette = AmbientEdgeVignette()
+        self._desktop_controlling: bool = False
 
         self._apply_transparent_css()
         self._setup_window_properties()
         self._build_composite_widget()
         self.connect("size-allocate", self._on_window_size_allocate)
         self.connect("map-event", self._on_first_map)
+        self.connect("destroy", lambda *_: self._edge_vignette.destroy())
         self.config.subscribe(self._on_config_updated)
 
         self._render_frame()
@@ -243,11 +247,15 @@ class FloatingGhostWidget(Gtk.Window):
         self.bubble_card.get_style_context().add_class("tchiko-bubble")
         self.bubble_card.set_size_request(336, -1)
 
-        # Header: live status dot, name + state badge, then compact icon actions.
-        b_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        # Header: morphing semantic StateOrb (+ hidden status-dot compat), name + state badge, then compact icon actions.
+        b_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.bubble_orb = ui.StateOrb(size=14, state="ready")
+        self.bubble_orb.set_margin_end(2)
+        b_hdr.pack_start(self.bubble_orb, False, False, 0)
         self.bubble_dot = Gtk.Box()
         self.bubble_dot.set_valign(Gtk.Align.CENTER)
-        self.bubble_dot.set_margin_end(5)
+        self.bubble_dot.set_no_show_all(True)
+        self.bubble_dot.hide()
         self.bubble_dot.get_style_context().add_class("tchiko-status-dot")
         b_hdr.pack_start(self.bubble_dot, False, False, 0)
         b_hdr.pack_start(ui.label("Tchiko", "bubble-name"), False, False, 0)
@@ -339,15 +347,22 @@ class FloatingGhostWidget(Gtk.Window):
         self.event_box.connect("drag-data-received", self._on_drag_data_received)
         self.main_vbox.pack_start(self.event_box, False, False, 0)
 
-        # ── 2B. UNIFIED LIVE MODE STATUS PILL (Voice + Screen Stream + Desktop Control) ──
+        # ── 2B. UNIFIED LIVE MODE DYNAMIC PILL (StateOrb + Label + BargeInWaveform) ──
+        self.voice_pill_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.voice_pill_row.set_halign(Gtk.Align.CENTER)
+        self.voice_orb = ui.StateOrb(size=14, state="listening")
+        self.voice_waveform = ui.BargeInWaveform(width=22, height=13)
         self.voice_pill_btn = Gtk.Button(label="🎙 Live · Listening…")
         self.voice_pill_btn.set_halign(Gtk.Align.CENTER)
         self.voice_pill_btn.set_tooltip_text("Live Mode active (Voice + Screen + Control) · Click to turn off")
         self.voice_pill_btn.get_style_context().add_class("tchiko-voice-pill")
         self.voice_pill_btn.connect("clicked", self._on_voice_toggle_clicked)
-        self.voice_pill_btn.set_no_show_all(True)
-        self.voice_pill_btn.hide()
-        self.main_vbox.pack_start(self.voice_pill_btn, False, False, 0)
+        self.voice_pill_row.pack_start(self.voice_orb, False, False, 0)
+        self.voice_pill_row.pack_start(self.voice_pill_btn, False, False, 0)
+        self.voice_pill_row.pack_start(self.voice_waveform, False, False, 0)
+        self.voice_pill_row.set_no_show_all(True)
+        self.voice_pill_row.hide()
+        self.main_vbox.pack_start(self.voice_pill_row, False, False, 0)
 
         # ── 2C. EMERGENCY STOP PILL FOR VISUAL DESKTOP CONTROL ────────────────
         self.desktop_stop_btn = Gtk.Button(label="⏹ Stop Desktop Control")
@@ -580,6 +595,7 @@ class FloatingGhostWidget(Gtk.Window):
         GLib.idle_add(self._apply_desktop_control_active, active, label)
 
     def _apply_desktop_control_active(self, active: bool, label: str) -> bool:
+        self._desktop_controlling = bool(active)
         if active:
             self._touch_activity(wake=True)
             self.desktop_stop_btn.set_label(f"⏹ Stop · {label[:26]}" if label else "⏹ Stop Desktop Control")
@@ -589,7 +605,18 @@ class FloatingGhostWidget(Gtk.Window):
         elif self.desktop_stop_btn.get_visible():
             self.desktop_stop_btn.hide()
             self.resize(1, 1)
+        self._sync_edge_vignette()
         return False
+
+    def _sync_edge_vignette(self) -> None:
+        if self._desktop_controlling:
+            self._edge_vignette.set_state("controlling")
+        elif getattr(self, "_voice_state_name", "") in ("hearing", "listening", "transcribing", "speaking", "controlling", "error"):
+            self._edge_vignette.set_state(self._voice_state_name)
+        elif self._agent_state in ("thinking", "executing", "alert"):
+            self._edge_vignette.set_state(self._agent_state)
+        else:
+            self._edge_vignette.set_state("idle")
 
     # ── Live Voice UI state ───────────────────────────────────────────────────
     def _on_voice_toggle_clicked(self, *_args: Any) -> None:
@@ -604,9 +631,10 @@ class FloatingGhostWidget(Gtk.Window):
     def _apply_voice_state(self, state: str, detail: str) -> bool:
         active = state not in ("off", "")
         self._voice_active = active
+        self._voice_state_name = state if active else ""
         dock_ctx = self.dock_voice_btn.get_style_context()
         pill_ctx = self.voice_pill_btn.get_style_context()
-        for cls in ("hearing", "speaking", "error"):
+        for cls in ("hearing", "transcribing", "speaking", "controlling", "error"):
             pill_ctx.remove_class(cls)
 
         if active:
@@ -615,24 +643,28 @@ class FloatingGhostWidget(Gtk.Window):
             self.dock_voice_btn.set_tooltip_text("Live Mode ON (Voice + Screen + Control) · Click to turn off")
             icons = {
                 "listening": "🎙",
-                "hearing": "🟢",
-                "transcribing": "⏳",
-                "speaking": "🔊",
-                "controlling": "🖱",
-                "error": "⚠️",
+                "hearing": "●",
+                "transcribing": "◌",
+                "speaking": "◈",
+                "controlling": "⌖",
+                "error": "▲",
             }
             ico = icons.get(state, "🎙")
             self.voice_pill_btn.set_label(f"{ico} {detail or state.capitalize()}")
-            if state in ("hearing", "speaking", "controlling", "error"):
+            if state in ("hearing", "transcribing", "speaking", "controlling", "error"):
                 pill_ctx.add_class(state)
-            self.voice_pill_btn.set_no_show_all(False)
-            self.voice_pill_btn.show()
-            self.voice_pill_btn.set_no_show_all(True)
+            self.voice_orb.set_state(state)
+            self.voice_waveform.set_mode(state)
+            self.voice_pill_row.set_no_show_all(False)
+            self.voice_pill_row.show_all()
+            self.voice_pill_row.set_no_show_all(True)
         else:
             dock_ctx.remove_class("voice-active")
             self.dock_voice_btn.set_tooltip_text("Toggle Live Mode (Voice + Screen Stream + Desktop Control)")
-            if self.voice_pill_btn.get_visible():
-                self.voice_pill_btn.hide()
+            self.voice_orb.set_state("ready")
+            self.voice_waveform.set_mode("idle")
+            if self.voice_pill_row.get_visible():
+                self.voice_pill_row.hide()
                 self.resize(1, 1)
 
         self.renderer.listening = state in ("listening", "hearing")
@@ -640,6 +672,7 @@ class FloatingGhostWidget(Gtk.Window):
             self.renderer.speaking = True
         elif not self.bubble_eb.get_visible():
             self.renderer.speaking = False
+        self._sync_edge_vignette()
         return False
 
     # ── Hover micro-dock ──────────────────────────────────────────────────────
@@ -765,9 +798,11 @@ class FloatingGhostWidget(Gtk.Window):
     def _sync_bubble_state_ui(self) -> None:
         label_txt, css_cls = _STATE_META.get(self._agent_state, ("Ready", "ready"))
         ctx = self.bubble_dot.get_style_context()
-        for cls in ("ready", "thinking", "executing", "alert", "muted"):
+        for cls in ("ready", "listening", "thinking", "executing", "alert", "muted"):
             ctx.remove_class(cls)
         ctx.add_class(css_cls)
+        if hasattr(self, "bubble_orb"):
+            self.bubble_orb.set_state(css_cls)
         self.bubble_state_lbl.set_text(f"·  {label_txt}")
 
     def show_watchdog_alert(self, msg: str, trace: str = "") -> None:
@@ -881,6 +916,7 @@ class FloatingGhostWidget(Gtk.Window):
         self._sync_bubble_state_ui()
         duration = 0.0 if state in ("idle", "thinking", "executing") else 4.2
         self.renderer.set_emotion(state, duration=duration)
+        self._sync_edge_vignette()
         self._render_frame()
         return False
 

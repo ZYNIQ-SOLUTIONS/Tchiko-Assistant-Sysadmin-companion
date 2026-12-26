@@ -31,6 +31,45 @@ def _hex_to_rgb(hex_color: str, fallback: Tuple[float, float, float] = (1.0, 0.1
         return fallback
 
 
+def cubic_bezier_point(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    p3: Tuple[float, float],
+    t: float,
+) -> Tuple[float, float]:
+    """Evaluate a 2D cubic Bézier curve at parameter ``t`` in ``[0, 1]``."""
+    u = max(0.0, min(1.0, t))
+    inv = 1.0 - u
+    inv2 = inv * inv
+    inv3 = inv2 * inv
+    u2 = u * u
+    u3 = u2 * u
+    x = inv3 * p0[0] + 3.0 * inv2 * u * p1[0] + 3.0 * inv * u2 * p2[0] + u3 * p3[0]
+    y = inv3 * p0[1] + 3.0 * inv2 * u * p1[1] + 3.0 * inv * u2 * p2[1] + u3 * p3[1]
+    return (x, y)
+
+
+def compute_telegraph_controls(
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Compute smooth S-curve cubic Bézier control points for telegraphed pointer motion."""
+    dx = tx - sx
+    dy = ty - sy
+    dist = math.hypot(dx, dy)
+    if dist < 1e-6:
+        return (sx, sy), (tx, ty)
+    arc = min(0.06, max(0.015, dist * 0.14))
+    nx = -dy / dist
+    ny = dx / dist
+    p1 = (sx + dx * 0.30 + nx * arc, sy + dy * 0.30 + ny * arc)
+    p2 = (sx + dx * 0.72 - nx * (arc * 0.45), sy + dy * 0.72 - ny * (arc * 0.45))
+    return p1, p2
+
+
 class VirtualRedCursor:
     """Floating, click-through red second cursor overlay rendered with GTK3 + Cairo."""
 
@@ -174,21 +213,39 @@ class VirtualRedCursor:
         r, g, b = self._rgb
         tx, ty = float(self.TIP_X), float(self.TIP_Y)
 
-        # Expanding click ripple centered at pointer tip
+        # Expanding dual-ring click ripple + contracting target reticle centered at pointer tip
         if self._ripple_progress > 0.0:
             p = self._ripple_progress
-            radius = 5.0 + p * 18.0
-            alpha = max(0.0, 0.85 * (1.0 - p))
-            if self._ripple_button == "right":
-                cr.set_source_rgba(1.0, 0.55, 0.15, alpha)
-            else:
-                cr.set_source_rgba(r, g, b, alpha)
-            cr.set_line_width(2.4)
-            cr.arc(tx, ty, radius, 0, math.tau)
+            alpha = max(0.0, 0.90 * (1.0 - p))
+            rc, gc, bc = (0.96, 0.65, 0.14) if self._ripple_button == "right" else (r, g, b)
+            outer_r = 5.0 + p * 20.0
+            inner_r = 3.0 + (p ** 0.7) * 12.0
+            # Outer expanding halo ring
+            cr.set_source_rgba(rc, gc, bc, alpha * 0.75)
+            cr.set_line_width(1.6)
+            cr.arc(tx, ty, outer_r, 0, math.tau)
             cr.stroke()
-            cr.set_source_rgba(r, g, b, alpha * 0.22)
-            cr.arc(tx, ty, radius * 0.72, 0, math.tau)
+            # Secondary crisp inner ring
+            cr.set_source_rgba(1.0, 1.0, 1.0, alpha * 0.65)
+            cr.set_line_width(1.2)
+            cr.arc(tx, ty, inner_r, 0, math.tau)
+            cr.stroke()
+            # Translucent fill wash
+            cr.set_source_rgba(rc, gc, bc, alpha * 0.20)
+            cr.arc(tx, ty, outer_r * 0.68, 0, math.tau)
             cr.fill()
+            # 4 precision corner reticle ticks contracting around tip
+            ret = max(5.0, 13.0 - p * 6.0)
+            arm = 3.6
+            cr.set_source_rgba(rc, gc, bc, alpha * 0.95)
+            cr.set_line_width(1.5)
+            for sx_sign, sy_sign in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                cx_r = tx + sx_sign * ret
+                cy_r = ty + sy_sign * ret
+                cr.move_to(cx_r - sx_sign * arm, cy_r)
+                cr.line_to(cx_r, cy_r)
+                cr.line_to(cx_r, cy_r - sy_sign * arm)
+                cr.stroke()
 
         # Pointer arrow polygon (crisp classic cursor tip at (tx, ty))
         pts = [
@@ -223,25 +280,30 @@ class VirtualRedCursor:
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.stroke()
 
-        # Subtle "Tchiko" pill badge beside the tail
-        bx, by, bw, bh = tx + 18.0, ty + 22.0, 48.0, 18.0
-        rad = 6.0
+        # Frosted obsidian capsule "Tchiko" micro-pill beside the tail
+        bx, by, bw, bh = tx + 18.0, ty + 21.0, 50.0, 18.0
+        rad = bh * 0.5
         cr.new_path()
         cr.arc(bx + rad, by + rad, rad, math.pi, 1.5 * math.pi)
         cr.arc(bx + bw - rad, by + rad, rad, 1.5 * math.pi, 2.0 * math.pi)
         cr.arc(bx + bw - rad, by + bh - rad, rad, 0.0, 0.5 * math.pi)
         cr.arc(bx + rad, by + bh - rad, rad, 0.5 * math.pi, math.pi)
         cr.close_path()
-        cr.set_source_rgba(r * 0.85, g * 0.45, b * 0.45, 0.92)
+        cr.set_source_rgba(0.06, 0.07, 0.11, 0.90)
         cr.fill_preserve()
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.85)
-        cr.set_line_width(1.0)
+        cr.set_source_rgba(r, g, b, 0.88)
+        cr.set_line_width(1.1)
         cr.stroke()
 
+        # Tiny live semantic dot inside pill
+        cr.set_source_rgba(r, g, b, 1.0)
+        cr.arc(bx + 8.0, by + bh * 0.5, 2.4, 0, math.tau)
+        cr.fill()
+
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(10.0)
-        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
-        cr.move_to(bx + 7.5, by + 12.6)
+        cr.set_font_size(9.5)
+        cr.set_source_rgba(0.95, 0.96, 0.98, 1.0)
+        cr.move_to(bx + 13.5, by + 12.4)
         cr.show_text("Tchiko")
         return True
 
@@ -374,8 +436,9 @@ class VirtualRedCursor:
             self._move_window_to_norm(tx, ty)
             return
 
-        ctrl_x = (sx + tx) * 0.5 + (ty - sy) * 0.045
-        ctrl_y = (sy + ty) * 0.5 - (tx - sx) * 0.045
+        p0 = (sx, sy)
+        p3 = (tx, ty)
+        p1, p2 = compute_telegraph_controls(sx, sy, tx, ty)
         t_start = time.monotonic()
 
         def _tick() -> bool:
@@ -384,9 +447,7 @@ class VirtualRedCursor:
                 return False
             t = min(1.0, (time.monotonic() - t_start) / duration)
             e = (t ** 3) * (10.0 + t * (-15.0 + 6.0 * t))
-            inv = 1.0 - e
-            px = inv * inv * sx + 2.0 * inv * e * ctrl_x + e * e * tx
-            py = inv * inv * sy + 2.0 * inv * e * ctrl_y + e * e * ty
+            px, py = cubic_bezier_point(p0, p1, p2, p3, e)
             self._cur_nx, self._cur_ny = px, py
             self._move_window_to_norm(px, py)
             if t >= 1.0:

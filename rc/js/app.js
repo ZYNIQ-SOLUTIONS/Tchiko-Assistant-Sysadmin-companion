@@ -1505,7 +1505,7 @@ class TchikoRCApp {
 
     const chip = document.createElement('div');
     chip.className = 'activity-chip';
-    chip.innerHTML = '<span class="spinner"></span><span class="chip-text">Thinking…</span>';
+    chip.innerHTML = '<span class="skydive-orb thinking" aria-hidden="true"></span><span class="chip-text">Thinking…</span><span class="skydive-shimmer" aria-hidden="true"></span>';
 
     const content = document.createElement('div');
     content.className = 'reply-content';

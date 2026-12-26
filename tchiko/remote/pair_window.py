@@ -44,6 +44,7 @@ class TchikoPairWindow(Gtk.Window):
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
+        ui.enable_frosted_window(self)
         self.set_default_size(470, 740)
         self.set_resizable(False)
         self.set_position(Gtk.WindowPosition.CENTER)

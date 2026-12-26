@@ -99,7 +99,18 @@ class BrainCurveChart(Gtk.Image):
         return False
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
-        cr.set_source_rgb(*_hex_to_rgb(ui.SURFACE))
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(*_hex_to_rgb(ui.SURFACE), 0.72)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        # Subtle frosted ambient wash
+        bg_grad = cairo.LinearGradient(0, 0, w, h)
+        bg_grad.add_color_stop_rgba(0.0, 0.65, 0.55, 0.98, 0.05)
+        bg_grad.add_color_stop_rgba(0.55, 0.13, 0.83, 0.93, 0.025)
+        bg_grad.add_color_stop_rgba(1.0, 0.90, 0.28, 0.30, 0.04)
+        cr.set_source(bg_grad)
         cr.rectangle(0, 0, w, h)
         cr.fill()
 
@@ -115,7 +126,7 @@ class BrainCurveChart(Gtk.Image):
         cr.show_text("ADAPTIVE BRAIN LEARNING CURVE")
 
         c_know = _hex_to_rgb(ui.ACCENT)
-        c_adapt = _hex_to_rgb("#a78bfa")  # luminous violet
+        c_adapt = _hex_to_rgb(ui.VIOLET)  # luminous violet
         c_rate = _hex_to_rgb(ui.SUCCESS)
 
         legend = [
@@ -191,15 +202,34 @@ class BrainCurveChart(Gtk.Image):
         cr.set_source(grad)
         cr.fill()
 
-        # Draw series strokes
+        # Soft gradient fill under Adaptation curve (violet glow)
+        a_grad = cairo.LinearGradient(0, pad_t, 0, pad_t + plot_h)
+        a_grad.add_color_stop_rgba(0.0, c_adapt[0], c_adapt[1], c_adapt[2], 0.18)
+        a_grad.add_color_stop_rgba(1.0, c_adapt[0], c_adapt[1], c_adapt[2], 0.01)
+        cr.move_to(adapt_xy[0][0], pad_t + plot_h)
+        for x, y in adapt_xy:
+            cr.line_to(x, y)
+        cr.line_to(adapt_xy[-1][0], pad_t + plot_h)
+        cr.close_path()
+        cr.set_source(a_grad)
+        cr.fill()
+
+        # Draw series strokes with subtle halo
         def _stroke_series(coords: List[tuple[float, float]], col: tuple[float, float, float], width: float, dashed: bool = False) -> None:
             cr.save()
-            cr.set_source_rgb(*col)
-            cr.set_line_width(width)
             cr.set_line_join(cairo.LINE_JOIN_ROUND)
             cr.set_line_cap(cairo.LINE_CAP_ROUND)
             if dashed:
                 cr.set_dash([4.0, 3.0])
+            else:
+                cr.set_source_rgba(col[0], col[1], col[2], 0.22)
+                cr.set_line_width(width + 3.6)
+                cr.move_to(*coords[0])
+                for x, y in coords[1:]:
+                    cr.line_to(x, y)
+                cr.stroke()
+            cr.set_source_rgb(*col)
+            cr.set_line_width(width)
             cr.move_to(*coords[0])
             for x, y in coords[1:]:
                 cr.line_to(x, y)
@@ -210,14 +240,20 @@ class BrainCurveChart(Gtk.Image):
         _stroke_series(know_xy, c_know, 2.2)
         _stroke_series(adapt_xy, c_adapt, 2.4)
 
-        # Endpoint milestone dots
-        for coords, col in ((know_xy, c_know), (adapt_xy, c_adapt)):
+        # Glowing endpoint milestone dots
+        for coords, col in ((know_xy, c_know), (adapt_xy, c_adapt), (rate_xy, c_rate)):
             ex, ey = coords[-1]
-            cr.set_source_rgba(col[0], col[1], col[2], 0.28)
-            cr.arc(ex, ey, 6.0, 0, math.tau)
+            cr.set_source_rgba(col[0], col[1], col[2], 0.22)
+            cr.arc(ex, ey, 8.0, 0, math.tau)
+            cr.fill()
+            cr.set_source_rgba(col[0], col[1], col[2], 0.42)
+            cr.arc(ex, ey, 5.0, 0, math.tau)
             cr.fill()
             cr.set_source_rgb(*col)
-            cr.arc(ex, ey, 3.2, 0, math.tau)
+            cr.arc(ex, ey, 2.8, 0, math.tau)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.90)
+            cr.arc(ex, ey, 1.1, 0, math.tau)
             cr.fill()
 
         # X-axis start/end dates
@@ -283,7 +319,18 @@ class BrainPillarChart(Gtk.Image):
         return False
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
-        cr.set_source_rgb(*_hex_to_rgb(ui.SURFACE))
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(*_hex_to_rgb(ui.SURFACE), 0.72)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        # Subtle frosted ambient wash
+        bg_grad = cairo.LinearGradient(0, 0, w, h)
+        bg_grad.add_color_stop_rgba(0.0, 0.65, 0.55, 0.98, 0.05)
+        bg_grad.add_color_stop_rgba(0.55, 0.13, 0.83, 0.93, 0.025)
+        bg_grad.add_color_stop_rgba(1.0, 0.90, 0.28, 0.30, 0.04)
+        cr.set_source(bg_grad)
         cr.rectangle(0, 0, w, h)
         cr.fill()
 

@@ -33,13 +33,51 @@ export function iconSvg(name, size = 16) {
   return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 }
 
+export const STATE_COLORS = {
+  idle: '#10b981',
+  ready: '#10b981',
+  listening: '#22d3ee',
+  hearing: '#22d3ee',
+  thinking: '#a78bfa',
+  planning: '#a78bfa',
+  transcribing: '#a78bfa',
+  executing: '#f43f5e',
+  speaking: '#f43f5e',
+  controlling: '#f43f5e',
+  alert: '#f59e0b',
+  confirm: '#f59e0b',
+  error: '#f59e0b',
+  muted: '#687086',
+};
+
+export function stateColor(state) {
+  return STATE_COLORS[String(state || 'ready').trim().toLowerCase()] || STATE_COLORS.ready;
+}
+
+export function createStateOrb(state = 'ready') {
+  const orb = document.createElement('span');
+  orb.className = `skydive-orb ${String(state || 'ready').trim().toLowerCase()}`;
+  orb.setAttribute('aria-hidden', 'true');
+  return orb;
+}
+
+export function createWaveformBars(mode = 'idle', count = 5) {
+  const wrap = document.createElement('span');
+  wrap.className = `skydive-waveform ${String(mode || 'idle').trim().toLowerCase()}`;
+  wrap.setAttribute('aria-hidden', 'true');
+  for (let i = 0; i < count; i += 1) {
+    wrap.append(document.createElement('span'));
+  }
+  return wrap;
+}
+
 export function levelColor(fraction) {
   if (fraction >= 0.88) return '#f43f5e';
   if (fraction >= 0.72) return '#f59e0b';
   return '#10b981';
 }
 
-/** Responsive circular utilisation ring gauge styled for the Obsidian Glass theme. */
+/** Responsive circular utilisation ring gauge styled for the Skydive Frosted Glass theme. */
 export class RingGauge {
   constructor(container, size = 84) {
     const stroke = 6.5;
@@ -51,12 +89,18 @@ export class RingGauge {
     svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
     svg.classList.add('ring-gauge');
 
+    const disc = document.createElementNS(SVG_NS, 'circle');
+    disc.setAttribute('cx', String(c));
+    disc.setAttribute('cy', String(c));
+    disc.setAttribute('r', String(Math.max(0, r - stroke * 0.4)));
+    disc.setAttribute('fill', 'rgba(255, 255, 255, 0.025)');
+
     const track = document.createElementNS(SVG_NS, 'circle');
     track.setAttribute('cx', String(c));
     track.setAttribute('cy', String(c));
     track.setAttribute('r', String(r));
     track.setAttribute('fill', 'none');
-    track.setAttribute('stroke', 'rgba(255, 255, 255, 0.08)');
+    track.setAttribute('stroke', 'rgba(255, 255, 255, 0.10)');
     track.setAttribute('stroke-width', String(stroke));
 
     const arc = document.createElementNS(SVG_NS, 'circle');
@@ -70,7 +114,7 @@ export class RingGauge {
     arc.setAttribute('stroke-dasharray', String(this._circ));
     arc.setAttribute('stroke-dashoffset', String(this._circ));
     arc.setAttribute('transform', `rotate(-90 ${c} ${c})`);
-    arc.style.transition = 'stroke-dashoffset 420ms cubic-bezier(0.2, 0.8, 0.2, 1), stroke 260ms ease';
+    arc.style.transition = 'stroke-dashoffset 440ms cubic-bezier(0.22, 1, 0.36, 1), stroke 260ms ease';
 
     const txt = document.createElementNS(SVG_NS, 'text');
     txt.setAttribute('x', String(c));
@@ -83,7 +127,7 @@ export class RingGauge {
     txt.setAttribute('class', 'ring-gauge-text');
     txt.textContent = '0%';
 
-    svg.append(track, arc, txt);
+    svg.append(disc, track, arc, txt);
     container.innerHTML = '';
     container.append(svg);
     this._arc = arc;
@@ -95,7 +139,7 @@ export class RingGauge {
     const col = levelColor(shown);
     this._arc.setAttribute('stroke', col);
     this._arc.setAttribute('stroke-dashoffset', String(this._circ * (1 - shown)));
-    this._arc.style.filter = `drop-shadow(0 0 6px ${col}55)`;
+    this._arc.style.filter = `drop-shadow(0 0 8px ${col}66)`;
     this._txt.textContent = `${Math.round(shown * 100)}%`;
   }
 }
