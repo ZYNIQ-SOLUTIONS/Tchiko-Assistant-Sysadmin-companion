@@ -127,12 +127,26 @@ def isolated_tchiko_env(
     monkeypatch.setattr(chat_sessions_mod, "CHAT_DB_PATH", db_path)
 
     # Also patch default-argument bindings so zero-arg instantiations stay isolated.
+    from tchiko.brain import AdaptiveBrain
+
     orig_cfg_defaults = ConfigManager.__init__.__defaults__
     orig_rec_defaults = DesktopActionRecorder.__init__.__defaults__
     orig_mem0_defaults = PerSessionMem0Store.__init__.__defaults__
+    orig_brain_defaults = AdaptiveBrain.__init__.__defaults__
     ConfigManager.__init__.__defaults__ = (cfg_path,)
     DesktopActionRecorder.__init__.__defaults__ = (macros_path,)
     PerSessionMem0Store.__init__.__defaults__ = (db_path, True)
+    AdaptiveBrain.__init__.__defaults__ = (
+        None,
+        None,
+        None,
+        tmp_path / "brain_knowledge.json",
+        tmp_path / "brain_history.jsonl",
+        db_path,
+        tmp_path / "audit_log.jsonl",
+        mem_path,
+        macros_path,
+    )
 
     monkeypatch.setenv("TCHIKO_LIVE_GEMINI_SPEECH", "0")
     for var in (
@@ -169,6 +183,7 @@ def isolated_tchiko_env(
         ConfigManager.__init__.__defaults__ = orig_cfg_defaults
         DesktopActionRecorder.__init__.__defaults__ = orig_rec_defaults
         PerSessionMem0Store.__init__.__defaults__ = orig_mem0_defaults
+        AdaptiveBrain.__init__.__defaults__ = orig_brain_defaults
         env_store_mod.bind_store_dir(prev_store_dir)
         invalidate_model_probe_cache()
         invalidate_noca_probe_cache()
@@ -916,12 +931,15 @@ def desktop_live_harness(isolated_tchiko_env: Dict[str, Any], fake_agy_factory: 
     cfg.data["voice"]["speak_acknowledgements"] = False
     cfg.data["voice"]["speak_progress"] = False
     cfg.data["voice"]["speak_completions"] = False
+    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
     cfg.save(notify=False)
 
     toolkit = LinuxSystemToolkit(cfg)
     engine = TchikoAgentEngine(cfg, toolkit, experiences_dir=tmp_path / "experiences")
     engine.agy_bin = str(fake_agy_bin)
     engine._warm_agy = WarmAgySession(popen_factory=fake_agy_factory, event_idle_timeout_sec=30.0)
+    engine.desktop_agent.arm_live_vision = lambda: (True, "fake-live-vision")  # type: ignore[method-assign]
+    engine.desktop_agent.disarm_live_vision = lambda: None  # type: ignore[method-assign]
 
     cursor_events: List[Tuple[str, float, float, str]] = []
     fake_uinput = FakeUInput()
@@ -1073,7 +1091,28 @@ def desktop_live_harness(isolated_tchiko_env: Dict[str, Any], fake_agy_factory: 
             )
         finally:
             try:
+                app._quitting = True
+                app._cancel_active_voice_stream(mute_pending=True)
+            except Exception:
+                pass
+            try:
                 live_mode.stop()
+            except Exception:
+                pass
+            try:
+                pool = getattr(app, "_direct_dispatch_pool", None)
+                if pool is not None:
+                    pool.shutdown()
+            except Exception:
+                pass
+            try:
+                deadline = time.monotonic() + 2.0
+                while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+            except Exception:
+                pass
+            try:
+                engine.brain.stop_scheduler()
             except Exception:
                 pass
             try:

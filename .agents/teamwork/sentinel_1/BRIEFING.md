@@ -12,6 +12,8 @@ Coordinate full codebase and Live Mode latency audit, STT-to-text optimization, 
 - Active Orchestrator (Gen 4): 65ed4270-c8b9-4611-a154-1dfcb8ca2e6f
 - Active Orchestrator (Gen 5): 20f0511c-3e4e-4e32-80b5-1575e59d1540
 - Active Orchestrator (Gen 6): e640e6f4-2ec3-45f0-a7d1-74ec91397fcc
+- Active Orchestrator (Gen 7): 524f8352-8d2b-4f9e-918d-ff3ab8dcc03d
+- Active Orchestrator (Gen 8): b31cb584-6704-4b2e-bb91-b124a2c006ca
 - Victory Auditor: [to be spawned on victory claim]
 
 ## 🔒 Key Constraints
@@ -43,4 +45,6 @@ Coordinate full codebase and Live Mode latency audit, STT-to-text optimization, 
 - `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_3/` — Orchestrator Gen 3 working directory
 - `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_4/` — Orchestrator Gen 4 working directory
 - `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_5/` — Orchestrator Gen 5 working directory
-- `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_6/` — Active Orchestrator Gen 6 working directory
+- `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_6/` — Orchestrator Gen 6 working directory
+- `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_7/` — Orchestrator Gen 7 working directory
+- `/home/level-78/Desktop/Tchiko-Assistant-Sysadmin-companion/.agents/teamwork/teamwork_preview_orchestrator_8/` — Active Orchestrator Gen 8 working directory

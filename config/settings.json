@@ -46,7 +46,7 @@
     "show_permission_badge": true,
     "auto_hide_edge": true,
     "auto_hide_delay": 119,
-    "position_x": 46,
+    "position_x": 0,
     "position_y": 0
   },
   "ui": {
@@ -69,6 +69,7 @@
     "enabled": false,
     "early_start": true,
     "silent_actions": true,
+    "direct_execute": true,
     "vision_fps": 4,
     "telemetry": true,
     "command_path": "current"
@@ -76,7 +77,7 @@
   "voice": {
     "enabled": false,
     "backend": "auto",
-    "model": "lfm3-audio:2b",
+    "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
     "stt_model": "lfm3-audio:2b",
     "stt_runtime": "transcriptions",
     "stt_base_url": "http://127.0.0.1:8002",
@@ -107,7 +108,7 @@
   },
   "desktop_control": {
     "enabled": true,
-    "vision_model": "lfm3-vl:2b",
+    "vision_model": "LiquidAI/LFM2.5-VL-3B",
     "vlm_drafter": "LFM2.5-VL-DSpark",
     "vlm_fallback": "Qwen/Qwen2.5-VL-7B-Instruct",
     "verifier_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",

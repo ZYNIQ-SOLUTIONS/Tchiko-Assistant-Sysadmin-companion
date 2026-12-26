@@ -205,6 +205,19 @@ def _get_http_pool() -> Any:
         return _http_pool
 
 
+def close_http_pool() -> None:
+    """Close and reset all pooled HTTP keep-alive connections."""
+    global _http_pool
+    with _pool_lock:
+        pool = _http_pool
+        _http_pool = None
+    if pool is not None:
+        try:
+            pool.clear()
+        except Exception:
+            pass
+
+
 def pooled_urlopen(
     req: Any,
     timeout: float = 10.0,

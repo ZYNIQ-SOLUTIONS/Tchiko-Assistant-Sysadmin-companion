@@ -52,14 +52,21 @@ _APPROVAL_STATES = {"awaiting_feedback", "awaiting_input", "waiting", "requires_
 _OCCUPIED_STATES = {"paused", "interrupted"}
 _PROBE_READY_TTL_SEC = 60.0
 _PROBE_MISSING_TTL_SEC = 15.0
-_settings_cache: Dict[str, Any] = {"path": "", "mtime": -1.0, "value": "current"}
+_SETTINGS_TTL_SEC = 2.0
+_settings_cache: Dict[str, Any] = {"path": "", "mtime": -1.0, "expires": 0.0, "value": "current"}
 _probe_cache: Dict[str, Any] = {"key": None, "expires": 0.0, "value": None}
+
+
+def invalidate_noca_settings_cache() -> None:
+    """Clear cached NOCA settings command_path without wiping runtime probe cache."""
+    _settings_cache["path"] = ""
+    _settings_cache["mtime"] = -1.0
+    _settings_cache["expires"] = 0.0
 
 
 def invalidate_noca_probe_cache() -> None:
     """Clear cached NOCA runtime probe and settings command_path."""
-    _settings_cache["path"] = ""
-    _settings_cache["mtime"] = -1.0
+    invalidate_noca_settings_cache()
     _probe_cache["key"] = None
     _probe_cache["expires"] = 0.0
     _probe_cache["value"] = None
@@ -70,20 +77,25 @@ def _env_flag(name: str) -> bool:
 
 
 def _settings_command_path() -> str:
-    """Return ``live_mode.command_path`` from settings (mtime-cached), or ``current``."""
+    """Return ``live_mode.command_path`` from settings (TTL + mtime cached), or ``current``."""
     try:
         from .config_manager import CONFIG_PATH
 
         path_str = str(CONFIG_PATH)
+        now = time.monotonic()
+        if _settings_cache["path"] == path_str and now < float(_settings_cache.get("expires", 0.0)):
+            return str(_settings_cache["value"])
         st = CONFIG_PATH.stat()
         mtime = float(st.st_mtime)
         if _settings_cache["path"] == path_str and _settings_cache["mtime"] == mtime:
+            _settings_cache["expires"] = now + _SETTINGS_TTL_SEC
             return str(_settings_cache["value"])
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         live = data.get("live_mode") if isinstance(data, dict) else None
         val = str(live.get("command_path") or "current").strip().lower() if isinstance(live, dict) else "current"
         _settings_cache["path"] = path_str
         _settings_cache["mtime"] = mtime
+        _settings_cache["expires"] = now + _SETTINGS_TTL_SEC
         _settings_cache["value"] = val
         return val
     except Exception:

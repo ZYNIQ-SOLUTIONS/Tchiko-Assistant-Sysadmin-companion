@@ -305,13 +305,24 @@ class TchikoAgentEngine:
         return self._warm_agy.prewarm_async(spec)
 
     def shutdown(self) -> None:
-        """Stop persistent warm Antigravity runtime sessions cleanly."""
+        """Stop persistent warm Antigravity runtime sessions and background schedulers cleanly."""
+        try:
+            self.brain.stop_scheduler()
+            sched_t = getattr(self.brain, "_scheduler_thread", None)
+            if sched_t is not None and sched_t.is_alive():
+                sched_t.join(timeout=0.5)
+        except Exception:
+            pass
         try:
             self._warm_agy.shutdown()
         except Exception:
             pass
         try:
             self._warm_sdk.shutdown()
+        except Exception:
+            pass
+        try:
+            self.desktop_agent.shutdown()
         except Exception:
             pass
 
@@ -762,6 +773,7 @@ class TchikoAgentEngine:
             on_state_change,
             on_approval_needed,
             on_experience_event=on_experience_event,
+            live_direct=live_direct,
         )
         if slash_handled:
             return
@@ -920,6 +932,27 @@ class TchikoAgentEngine:
             on_state_change("happy" if dres.ok else "alert")
             on_complete(dres.output)
             return
+
+        # 3D. Live Mode deterministic app/URL launch before SDK/agy (keeps live_direct=False SDK path intact)
+        if live_direct and detect_execution_mode(prompt) != "mouse":
+            smart_launch = try_smart_app_or_url_launch(prompt)
+            if smart_launch is not None:
+                _narr, argv = smart_launch
+                on_thought(f"Fast-launching via CLI (`{' '.join(argv)}`)...")
+                on_state_change("executing")
+                on_tool_call("run_shell_command", f"{{'command': {' '.join(argv)!r}}}")
+                cancel_seq = self.desktop_agent._cancel_seq
+                res = await asyncio.to_thread(
+                    self.desktop_agent.run_goal,
+                    prompt,
+                    None,
+                    self._on_desktop_active,
+                    cancel_seq=cancel_seq,
+                )
+                await self._stream_markdown(res.output, on_token)
+                on_state_change("happy" if res.ok else "alert")
+                on_complete(res.output)
+                return
 
         # 4. If Google Antigravity Python SDK is installed & enabled, run via SDK!
         if HAS_ANTIGRAVITY_SDK and self.config.data.get("agent", {}).get("use_antigravity_sdk", True):
@@ -3403,6 +3436,8 @@ class TchikoAgentEngine:
         on_state_change: Callable[[str], None],
         on_approval_needed: Optional[Callable[[str, Callable[[], None], Callable[[], None]], None]],
         on_experience_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        live_direct: bool = False,
     ) -> bool:
         lower = prompt.lower().strip()
 
@@ -3492,7 +3527,7 @@ class TchikoAgentEngine:
             on_complete(out)
             return True
 
-        has_pending_clar = bool(self.memory.get("pending_task"))
+        has_pending_clar = (not live_direct) and bool(self.memory.get("pending_task"))
         exec_mode = detect_execution_mode(prompt)
         if (
             lower.startswith("/desktop ")

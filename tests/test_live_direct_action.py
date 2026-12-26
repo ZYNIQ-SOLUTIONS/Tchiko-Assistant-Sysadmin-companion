@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import tempfile
 import threading
@@ -1013,32 +1014,54 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
         from gi.repository import GLib, Gtk
 
         from main import TchikoApplication, _StandbyDispatchPool
-        from tchiko import agent_engine, assistant_window, config_manager
+        from tchiko import agent_engine, assistant_window, brain as brain_mod, config_manager
         from tchiko.system_tools import LinuxSystemToolkit
 
-        with (
-            patch.object(config_manager, "ANTIGRAVITY_YAML_PATH", root / "test.yaml"),
-            patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
-            patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
-            patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
-            patch.object(assistant_window, "probe_live_requirements", return_value=[]),
-            patch("tchiko.noca_live.noca_experiment_enabled", return_value=False),
-        ):
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(patch.object(config_manager, "ANTIGRAVITY_YAML_PATH", root / "test.yaml"))
+            stack.enter_context(patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"))
+            stack.enter_context(patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"))
+            stack.enter_context(patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"))
+            stack.enter_context(patch.object(assistant_window, "probe_live_requirements", return_value=[]))
+            stack.enter_context(patch("tchiko.noca_live.noca_experiment_enabled", return_value=False))
+            stack.enter_context(patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"))
+            stack.enter_context(patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"))
+            stack.enter_context(patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"))
+            stack.enter_context(patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"))
+            stack.enter_context(patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"))
+            stack.enter_context(patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"))
+
             cfg = ConfigManager(root / "settings.json")
             cfg.data["live_mode"]["silent_actions"] = True
             cfg.data["live_mode"]["direct_execute"] = True
             cfg.data["voice"]["speak_completions"] = True
             cfg.data["voice"]["stream_tts"] = stream_tts
             cfg.data["voice"]["prefer_tchiko_response_tag"] = prefer_tag
+            cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
 
             toolkit = LinuxSystemToolkit(cfg)
             engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+            engine.brain.stop_scheduler()
+            engine.brain = brain_mod.AdaptiveBrain(
+                config=cfg,
+                experiences=engine.experiences,
+                skills=engine.skills,
+                toolkit=toolkit,
+                knowledge_path=root / "brain_knowledge.json",
+                history_path=root / "brain_history.jsonl",
+                chat_db_path=root / "chat.db",
+                audit_log_path=root / "audit_log.jsonl",
+                memory_path=root / "memory.json",
+                macros_path=root / "desktop_macros.json",
+            )
 
             app = TchikoApplication.__new__(TchikoApplication)
             app.Gtk, app.GLib = Gtk, GLib
             app.config = cfg
             app.toolkit = toolkit
             app.engine = engine
+            app._test_cleanup_stack = stack
             app._live_voice_turn = 0
             app._last_voice_utterance_gen = 0
             app._voice_transcript_lock = threading.Lock()
@@ -1097,6 +1120,9 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
             engine.set_tchiko_response_callback(app._on_tchiko_response_ready)
             engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
             return app, engine, spoken, Gtk
+        except BaseException:
+            stack.close()
+            raise
 
     def test_real_engine_interleaved_brief_and_silent_both_orders(self) -> None:
         from tchiko import agent_engine, config_manager, env_store
@@ -1200,11 +1226,7 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
 
                             self.assertEqual(sorted(spoken), ["CPU is at 12%.", "Disk is 42% full."])
                 finally:
-                    app.assistant_win.destroy()
-                    while Gtk.events_pending():
-                        Gtk.main_iteration_do(False)
-                    engine.shutdown()
-                    app._direct_dispatch_pool.shutdown()
+                    TestLiveStreamCancellationAndIsolation._cleanup_real_app(app, engine, Gtk)
             finally:
                 env_store.bind_store_dir(old_env_dir)
 
@@ -1331,7 +1353,7 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
             pool.shutdown()
 
     def test_agent_engine_per_turn_on_tchiko_response_payload(self) -> None:
-        from tchiko import agent_engine, config_manager, env_store
+        from tchiko import agent_engine, brain as brain_mod, config_manager, env_store
         from tchiko.conversation import TchikoResponse, TchikoResponseStreamFilter
         from tchiko.system_tools import LinuxSystemToolkit
 
@@ -1345,10 +1367,30 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
                     patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
                     patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
                     patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
+                    patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"),
+                    patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"),
+                    patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"),
                 ):
                     cfg = ConfigManager(root / "settings.json")
+                    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
                     toolkit = LinuxSystemToolkit(cfg)
                     engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+                    engine.brain.stop_scheduler()
+                    engine.brain = brain_mod.AdaptiveBrain(
+                        config=cfg,
+                        experiences=engine.experiences,
+                        skills=engine.skills,
+                        toolkit=toolkit,
+                        knowledge_path=root / "brain_knowledge.json",
+                        history_path=root / "brain_history.jsonl",
+                        chat_db_path=root / "chat.db",
+                        audit_log_path=root / "audit_log.jsonl",
+                        memory_path=root / "memory.json",
+                        macros_path=root / "desktop_macros.json",
+                    )
                     engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
                     try:
                         barrier = threading.Barrier(2)
@@ -1411,6 +1453,10 @@ class TestPerTurnAttributionAndPool(unittest.TestCase):
                         self.assertEqual((resps_a[0].text, resps_a[0].tone), ("Alpha done.", "calm"))
                         self.assertEqual((resps_b[0].text, resps_b[0].tone), ("Beta done.", "warm"))
                     finally:
+                        deadline = time.monotonic() + 2.0
+                        while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        engine.brain.stop_scheduler()
                         engine.shutdown()
             finally:
                 env_store.bind_store_dir(old_env_dir)
@@ -1435,10 +1481,24 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 Gtk.main_iteration_do(False)
         except Exception:
             pass
+        deadline = time.monotonic() + 2.0
+        while getattr(engine, "active_task_count", None) and engine.active_task_count() > 0 and time.monotonic() < deadline:
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            time.sleep(0.002)
+        brain = getattr(engine, "brain", None)
+        if brain is not None and hasattr(brain, "stop_scheduler"):
+            try:
+                brain.stop_scheduler()
+            except Exception:
+                pass
         engine.shutdown()
         pool = getattr(app, "_direct_dispatch_pool", None)
         if pool is not None:
             pool.shutdown()
+        stack = getattr(app, "_test_cleanup_stack", None)
+        if stack is not None:
+            stack.close()
 
     def test_2a_barge_in_stop_talking_suppresses_late_stream_tokens_and_summary(self) -> None:
         from tchiko import env_store
@@ -1697,7 +1757,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
         self.assertIs(bare_app._active_voice_stream, talk_stream)
 
     def test_remote_service_prompt_does_not_leak_tchiko_response_to_desktop(self) -> None:
-        from tchiko import agent_engine, config_manager, env_store
+        from tchiko import agent_engine, brain as brain_mod, config_manager, env_store
         from tchiko.conversation import TchikoResponseStreamFilter
         from tchiko.remote.service import RemoteControlService
         from tchiko.system_tools import LinuxSystemToolkit
@@ -1712,10 +1772,30 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                     patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
                     patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
                     patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
+                    patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"),
+                    patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"),
+                    patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"),
                 ):
                     cfg = ConfigManager(root / "settings.json")
+                    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
                     toolkit = LinuxSystemToolkit(cfg)
                     engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+                    engine.brain.stop_scheduler()
+                    engine.brain = brain_mod.AdaptiveBrain(
+                        config=cfg,
+                        experiences=engine.experiences,
+                        skills=engine.skills,
+                        toolkit=toolkit,
+                        knowledge_path=root / "brain_knowledge.json",
+                        history_path=root / "brain_history.jsonl",
+                        chat_db_path=root / "chat.db",
+                        audit_log_path=root / "audit_log.jsonl",
+                        memory_path=root / "memory.json",
+                        macros_path=root / "desktop_macros.json",
+                    )
                     engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
                     desktop_resps: list[str] = []
                     engine.set_tchiko_response_callback(lambda r: desktop_resps.append(r.text))
@@ -1757,6 +1837,10 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                         self.assertEqual(len(completed_frames), 1)
                         self.assertEqual(completed_frames[0]["text"], "Visible RC text.")
                     finally:
+                        deadline = time.monotonic() + 2.0
+                        while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        engine.brain.stop_scheduler()
                         engine.shutdown()
             finally:
                 env_store.bind_store_dir(old_env)
@@ -1869,7 +1953,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 env_store.bind_store_dir(old_env)
 
     def test_agent_engine_does_not_double_invoke_on_complete_when_callback_raises(self) -> None:
-        from tchiko import agent_engine, config_manager, env_store
+        from tchiko import agent_engine, brain as brain_mod, config_manager, env_store
         from tchiko.system_tools import LinuxSystemToolkit
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1882,10 +1966,30 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                     patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
                     patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
                     patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
+                    patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"),
+                    patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"),
+                    patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"),
                 ):
                     cfg = ConfigManager(root / "settings.json")
+                    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
                     toolkit = LinuxSystemToolkit(cfg)
                     engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+                    engine.brain.stop_scheduler()
+                    engine.brain = brain_mod.AdaptiveBrain(
+                        config=cfg,
+                        experiences=engine.experiences,
+                        skills=engine.skills,
+                        toolkit=toolkit,
+                        knowledge_path=root / "brain_knowledge.json",
+                        history_path=root / "brain_history.jsonl",
+                        chat_db_path=root / "chat.db",
+                        audit_log_path=root / "audit_log.jsonl",
+                        memory_path=root / "memory.json",
+                        macros_path=root / "desktop_macros.json",
+                    )
                     engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
                     calls: list[str] = []
                     done_ev = threading.Event()
@@ -1913,6 +2017,10 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                         time.sleep(0.05)
                         self.assertEqual(calls, ["ok"])
                     finally:
+                        deadline = time.monotonic() + 2.0
+                        while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        engine.brain.stop_scheduler()
                         engine.shutdown()
             finally:
                 env_store.bind_store_dir(old_env)
@@ -2356,6 +2464,11 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                                     app.assistant_win.destroy()
                                     while Gtk.events_pending():
                                         Gtk.main_iteration_do(False)
+                                self._pump_until(Gtk, lambda: engine.active_task_count() == 0, timeout=2.0)
+                                engine.brain.stop_scheduler()
+                                stack = getattr(app, "_test_cleanup_stack", None)
+                                if stack is not None:
+                                    stack.close()
                             else:
                                 self._cleanup_real_app(app, engine, Gtk)
                     finally:
@@ -2893,10 +3006,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                     narrated: list[tuple[str, str]] = []
                     app.voice_engine.narrate_action = lambda name, args: narrated.append((name, args))
 
-                    async def _noop_handle(*_a, **_k):
-                        return None
-
-                    engine._handle_prompt = _noop_handle  # type: ignore[method-assign]
+                    engine.process_prompt_async = lambda **_kw: None  # type: ignore[method-assign]
 
                     # 1. Late _on_tool_update after _on_response_complete (with explicit on_tool_progress AND with None)
                     for pass_cb in (True, False):
@@ -3020,7 +3130,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
             win = TchikoAssistantWindow.__new__(TchikoAssistantWindow)
             win._destroyed = False
             win._append_activity = lambda *_a: None
-            win._set_task_chip = lambda *_a: None
+            win._set_task_chip = lambda *_a, **_kw: None
             win._refresh_multi_status = lambda *_a: None
             win._sync_send_state = lambda *_a: None
             win._mirror_to_bubble = lambda *_a: None
@@ -3044,6 +3154,151 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
             win._cleanup_failed_live_task(2)
             win._on_tool_update(2, "run_bash", "stale2")
             self.assertEqual(unbound_calls, [("run_bash", "fake")])
+
+    def test_pending_task_ignored_under_live_direct_but_preserved_for_non_live_chat(self) -> None:
+        from tchiko import agent_engine, brain as brain_mod, config_manager, env_store
+        from tchiko.system_tools import LinuxSystemToolkit, ToolResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_env = env_store.active_store_dir()
+            env_store.bind_store_dir(root / "env")
+            try:
+                with (
+                    patch.object(config_manager, "ANTIGRAVITY_YAML_PATH", root / "test.yaml"),
+                    patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
+                    patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
+                    patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"),
+                    patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"),
+                    patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"),
+                ):
+                    cfg = ConfigManager(root / "settings.json")
+                    cfg.data.setdefault("live_mode", {})["enabled"] = True
+                    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
+                    toolkit = LinuxSystemToolkit(cfg)
+                    engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+                    engine.brain.stop_scheduler()
+                    engine.brain = brain_mod.AdaptiveBrain(
+                        config=cfg,
+                        experiences=engine.experiences,
+                        skills=engine.skills,
+                        toolkit=toolkit,
+                        knowledge_path=root / "brain_knowledge.json",
+                        history_path=root / "brain_history.jsonl",
+                        chat_db_path=root / "chat.db",
+                        audit_log_path=root / "audit_log.jsonl",
+                        memory_path=root / "memory.json",
+                        macros_path=root / "desktop_macros.json",
+                    )
+                    engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
+
+                    agy_calls: list[str] = []
+                    desktop_goals: list[str] = []
+
+                    async def _spy_agy(prompt, _on_thought, _on_tool, _on_tok, on_complete, on_state, **_kw):
+                        agy_calls.append(prompt)
+                        on_state("idle")
+                        on_complete("AGY_OK")
+                        return True
+
+                    def _fake_run_goal(goal, *_a, **_k):
+                        desktop_goals.append(goal)
+                        return ToolResult(ok=True, title="Instant", output="Scrolled down.", exit_code=0)
+
+                    engine._run_agy_cli_stream_json = _spy_agy  # type: ignore[method-assign]
+                    engine.desktop_agent.run_goal = _fake_run_goal  # type: ignore[method-assign]
+
+                    try:
+                        engine.memory["pending_task"] = {
+                            "id": "p1",
+                            "original_prompt": "clean up",
+                            "question": "Which directory?",
+                            "options": ["1. /tmp"],
+                            "context": "",
+                            "created_at": time.time(),
+                        }
+
+                        done_live = threading.Event()
+                        out_live: list[str] = []
+                        engine.process_prompt_async(
+                            "scroll down",
+                            on_thought=lambda _t: None,
+                            on_tool_call=lambda _n, _a: None,
+                            on_token=lambda _t: None,
+                            on_complete=lambda txt: (out_live.append(txt), done_live.set()),
+                            on_state_change=lambda _s: None,
+                            live_direct=True,
+                        )
+                        self.assertTrue(done_live.wait(timeout=3.0))
+                        self.assertEqual(desktop_goals, ["scroll down"])
+                        self.assertEqual(agy_calls, [])
+                        self.assertEqual(out_live, ["Scrolled down."])
+                        self.assertIsNotNone(engine.memory.get("pending_task"))
+
+                        done_chat = threading.Event()
+                        out_chat: list[str] = []
+                        engine.process_prompt_async(
+                            "scroll down",
+                            on_thought=lambda _t: None,
+                            on_tool_call=lambda _n, _a: None,
+                            on_token=lambda _t: None,
+                            on_complete=lambda txt: (out_chat.append(txt), done_chat.set()),
+                            on_state_change=lambda _s: None,
+                            live_direct=False,
+                        )
+                        self.assertTrue(done_chat.wait(timeout=3.0))
+                        self.assertEqual(desktop_goals, ["scroll down"])
+                        self.assertEqual(len(agy_calls), 1)
+                        self.assertIn("clean up", agy_calls[0])
+                        self.assertIn("User answer: scroll down", agy_calls[0])
+                        self.assertIsNone(engine.memory.get("pending_task"))
+                    finally:
+                        deadline = time.monotonic() + 2.0
+                        while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        engine.brain.stop_scheduler()
+                        engine.shutdown()
+            finally:
+                env_store.bind_store_dir(old_env)
+
+    def test_active_turn_none_does_not_hijack_newer_turn_stream(self) -> None:
+        from tchiko.conversation import parse_tchiko_response_tag
+
+        class _FakeStream:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        app = TestDesktopDirectActionSilentMode()._make_app(silent=False, speak_flags=True)
+        bubbles: list[str] = []
+        app.ghost_win.show_speech_bubble = lambda text, **_kw: bubbles.append(text)
+        t1 = app._bump_live_voice_turn()
+        s2 = _FakeStream()
+        t2_holder: list[int] = []
+
+        def _install_t2_between_locks() -> None:
+            t2 = app._bump_live_voice_turn()
+            t2_holder.append(t2)
+            app._active_voice_stream = s2
+            app._active_voice_stream_turn_id = t2
+
+        app._ack_cancel_event = SimpleNamespace(set=_install_t2_between_locks)
+        resp = parse_tchiko_response_tag("<tchiko_response>Stale T1 summary.</tchiko_response>")
+        app._on_tchiko_response_ready(resp)
+
+        self.assertEqual(len(t2_holder), 1)
+        self.assertGreater(t2_holder[0], t1)
+        self.assertFalse(s2.cancelled)
+        self.assertIs(app._active_voice_stream, s2)
+        self.assertEqual(app._active_voice_stream_turn_id, t2_holder[0])
+        self.assertEqual(app._spoken, [])
+        self.assertEqual(bubbles, [])
 
 
 if __name__ == "__main__":

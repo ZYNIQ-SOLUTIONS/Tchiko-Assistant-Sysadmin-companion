@@ -37,6 +37,7 @@ from tchiko.live_config import (
     wants_live_brief_or_followup,
 )
 from tchiko.system_tools import LinuxSystemToolkit
+from tchiko.voice_engine import detect_instant_voice_control, matched_live_desktop_command
 
 _log = logging.getLogger("tchiko.main")
 
@@ -228,7 +229,7 @@ def _talk_is_stopped(app: Any) -> bool:
 class _StandbyWorker:
     """Reusable daemon worker thread parked on an Event for zero-spawn fast dispatch."""
 
-    __slots__ = ("event", "ready", "done", "fn", "args", "kwargs", "skip_events", "pool")
+    __slots__ = ("event", "ready", "done", "fn", "args", "kwargs", "skip_events", "pool", "_thread")
 
     def __init__(self, pool: "_StandbyDispatchPool") -> None:
         self.event = threading.Event()
@@ -240,6 +241,7 @@ class _StandbyWorker:
         self.skip_events: tuple[threading.Event, ...] = ()
         self.pool = pool
         t = threading.Thread(target=self._run, daemon=True, name="tchiko-voice-direct")
+        self._thread = t
         t.start()
 
     def _run(self) -> None:
@@ -305,7 +307,25 @@ class _StandbyDispatchPool:
         with self._lock:
             if self._closed:
                 return None
-            w = self._idle.pop() if self._idle else _StandbyWorker(self)
+            if self._idle:
+                w = self._idle.pop()
+                self._in_flight.add(w)
+                w.done.clear()
+                w.fn = fn
+                w.args = args
+                w.kwargs = kwargs
+                w.skip_events = skip_events
+                w.event.set()
+                return w
+        w = _StandbyWorker(self)
+        with self._lock:
+            if self._closed:
+                w.fn = None
+                w.args = ()
+                w.kwargs = {}
+                w.skip_events = ()
+                w.event.set()
+                return None
             self._in_flight.add(w)
             w.done.clear()
             w.fn = fn
@@ -319,7 +339,7 @@ class _StandbyDispatchPool:
         w = self._dispatch(fn, args, kwargs)
         if w is None:
             return
-        if handover_sec > 0.0:
+        if handover_sec > 0.0 and not w.done.is_set():
             w.done.wait(timeout=handover_sec)
 
     def submit_handover(
@@ -337,9 +357,9 @@ class _StandbyDispatchPool:
             pre_event.set()
             handover_event.set()
             return
-        if pre_timeout_sec > 0.0:
+        if pre_timeout_sec > 0.0 and not pre_event.is_set():
             pre_event.wait(timeout=pre_timeout_sec)
-        if handover_sec > 0.0:
+        if handover_sec > 0.0 and not handover_event.is_set():
             handover_event.wait(timeout=handover_sec)
 
     def shutdown(self) -> None:
@@ -354,8 +374,12 @@ class _StandbyDispatchPool:
                 w.kwargs = {}
                 w.skip_events = ()
                 w.event.set()
-        if in_flight:
+        if workers or in_flight:
             deadline = time.monotonic() + 0.05
+            for w in workers:
+                rem = max(0.0, deadline - time.monotonic())
+                if rem > 0.0 and w._thread.is_alive():
+                    w._thread.join(timeout=rem)
             for w in in_flight:
                 rem = max(0.0, deadline - time.monotonic())
                 if rem > 0.0:
@@ -835,10 +859,21 @@ class TchikoApplication:
 
     def _ensure_direct_dispatch_pool(self, *, prewarm: int = 4, max_idle: int = 12) -> _StandbyDispatchPool:
         pool = getattr(self, "_direct_dispatch_pool", None)
-        if pool is None or getattr(pool, "_closed", False):
-            pool = _StandbyDispatchPool(prewarm=prewarm, max_idle=max_idle)
-            self._direct_dispatch_pool = pool
-        return pool
+        if pool is not None and not getattr(pool, "_closed", False):
+            return pool
+        lock = getattr(self, "_direct_dispatch_pool_lock", None)
+        if lock is None:
+            with _BRIEF_STATE_INIT_LOCK:
+                lock = getattr(self, "_direct_dispatch_pool_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._direct_dispatch_pool_lock = lock
+        with lock:
+            pool = getattr(self, "_direct_dispatch_pool", None)
+            if pool is None or getattr(pool, "_closed", False):
+                pool = _StandbyDispatchPool(prewarm=prewarm, max_idle=max_idle)
+                self._direct_dispatch_pool = pool
+            return pool
 
     def _cancel_active_voice_stream(self, *, mute_pending: bool = False) -> None:
         with self._get_brief_state_lock():
@@ -976,8 +1011,6 @@ class TchikoApplication:
 
     def _route_voice_transcript(self, transcript: str, utterance_gen: Optional[int] = None) -> None:
         """Accept one transcript and start its live routing. Caller holds the transcript lock."""
-        from tchiko.voice_engine import detect_instant_voice_control
-
         if self._voice_transcript_is_stale(utterance_gen):
             return
         if utterance_gen is not None and int(utterance_gen) > 0:
@@ -1046,8 +1079,6 @@ class TchikoApplication:
         self._cancel_active_voice_stream()
         self.voice_engine.stop_speaking()
 
-        from tchiko.voice_engine import matched_live_desktop_command
-
         turn_id = self._bump_live_voice_turn()
         turn_gen = int(utterance_gen or 0)
         if self.live_mode.is_active and matched_live_desktop_command(transcript):
@@ -1080,22 +1111,59 @@ class TchikoApplication:
         # Default Live Mode fast path: dispatch unmatched spoken commands straight to Antigravity
         # with zero classifier or NOCA overhead unless user asked for a brief/chat or opted into NOCA.
         if should_use_direct_live_fast_path(self.config.data, transcript):
-            pre_ev = threading.Event()
-            done_ev = threading.Event()
-            self._ensure_direct_dispatch_pool(prewarm=4).submit_handover(
+            upgrade_rt = getattr(getattr(self, "live_mode", None), "upgrade", None)
+            early = getattr(upgrade_rt, "early", None) if upgrade_rt is not None else None
+            has_early = bool(
+                early is not None
+                and (
+                    not hasattr(early, "_fired_plan")
+                    or getattr(early, "_fired_plan", None) is not None
+                    or getattr(early, "_in_flight_key", "")
+                )
+            )
+            assistant_win = getattr(self, "assistant_win", None)
+            off_gtk_submit = (
+                getattr(assistant_win, "submit_live_prompt_off_gtk", None)
+                if assistant_win is not None
+                else None
+            )
+            pool = self._ensure_direct_dispatch_pool(prewarm=4)
+            if (
+                not has_early
+                and assistant_win is not None
+                and not callable(off_gtk_submit)
+                and silent_actions_enabled(self.config.data)
+            ):
+                self._dispatch_live_prompt_to_agent(
+                    transcript,
+                    turn_id,
+                    turn_gen,
+                    live_direct=True,
+                    speak_done_override=False,
+                )
+                return
+            pre_entry: Optional[dict[str, Any]] = None
+            if not has_early and (transcript or "").strip():
+                pre_entry = self._register_voice_turn_brief_state(
+                    turn_id=turn_id,
+                    prompt=transcript,
+                    brief_requested=False,
+                    require_active=True,
+                )
+                if pre_entry is None:
+                    return
+            pool.submit(
                 self._dispatch_live_prompt_to_agent,
                 transcript,
                 turn_id,
                 turn_gen,
-                pre_event=pre_ev,
-                handover_event=done_ev,
-                pre_timeout_sec=0.02,
-                handover_sec=0.001,
+                handover_sec=0.0,
                 live_direct=True,
                 speak_done_override=False,
-                _pre_dispatch_event=pre_ev,
-                _handover_event=done_ev,
+                _turn_entry=pre_entry,
             )
+            if getattr(pool, "_closed", False) and pre_entry is not None:
+                self._rollback_voice_turn_brief_state(pre_entry)
             return
 
         def _route_and_execute(preclassified_intent: Optional[str] = None) -> None:
@@ -1290,72 +1358,82 @@ class TchikoApplication:
         speak_done_override: bool = False,
         _pre_dispatch_event: Optional[threading.Event] = None,
         _handover_event: Optional[threading.Event] = None,
+        _turn_entry: Optional[dict[str, Any]] = None,
     ) -> None:
         """Dispatch a Live Mode command off-GTK to the agent, settling early-start only if active."""
         try:
             if not (transcript or "").strip():
-                return
-            if (
-                getattr(self, "_quitting", False)
-                or not self._live_turn_is_current(turn_id)
-                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
-            ):
+                if _turn_entry is not None:
+                    self._rollback_voice_turn_brief_state(_turn_entry)
                 return
             upgrade_rt = getattr(getattr(self, "live_mode", None), "upgrade", None)
             has_early = False
-            if upgrade_rt is not None:
-                early = getattr(upgrade_rt, "early", None)
-                has_early = bool(
-                    early is not None
-                    and (
-                        not hasattr(early, "_fired_plan")
-                        or getattr(early, "_fired_plan", None) is not None
-                        or getattr(early, "_in_flight_key", "")
+            if _turn_entry is None:
+                if (
+                    getattr(self, "_quitting", False)
+                    or not self._live_turn_is_current(turn_id)
+                    or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                ):
+                    return
+                if upgrade_rt is not None:
+                    early = getattr(upgrade_rt, "early", None)
+                    has_early = bool(
+                        early is not None
+                        and (
+                            not hasattr(early, "_fired_plan")
+                            or getattr(early, "_fired_plan", None) is not None
+                            or getattr(early, "_in_flight_key", "")
+                        )
                     )
+                    if has_early:
+                        try:
+                            self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
+                            upgrade_rt.speech_timer.mark_planner()
+                            if early.covers(transcript):
+                                if _pre_dispatch_event is not None:
+                                    _pre_dispatch_event.set()
+                                if _handover_event is not None:
+                                    _handover_event.set()
+                                if self._settle_covered_early_start(
+                                    transcript, upgrade_rt, None, False, turn_id, turn_gen
+                                ):
+                                    return
+                                if (
+                                    getattr(self, "_quitting", False)
+                                    or not self._live_turn_is_current(turn_id)
+                                    or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                                ):
+                                    self._release_unowned_early_start(upgrade_rt, turn_id)
+                                    return
+                            self._release_unowned_early_start(upgrade_rt, turn_id)
+                        except Exception:
+                            _log.debug("speech-to-action planner mark failed", exc_info=True)
+                            self._release_unowned_early_start(upgrade_rt, turn_id)
+                        if (
+                            getattr(self, "_quitting", False)
+                            or not self._live_turn_is_current(turn_id)
+                            or getattr(getattr(self, "live_mode", None), "is_active", True) is False
+                        ):
+                            return
+
+                assistant_win = getattr(self, "assistant_win", None)
+                if assistant_win is not None and getattr(assistant_win, "_destroyed", False):
+                    return
+
+                turn_entry = self._register_voice_turn_brief_state(
+                    turn_id=turn_id,
+                    prompt=transcript,
+                    brief_requested=bool(speak_done_override),
+                    require_active=True,
                 )
-                if has_early:
-                    try:
-                        self._claim_early_owner(turn_id, upgrade_rt, turn_gen)
-                        upgrade_rt.speech_timer.mark_planner()
-                        if early.covers(transcript):
-                            if _pre_dispatch_event is not None:
-                                _pre_dispatch_event.set()
-                            if _handover_event is not None:
-                                _handover_event.set()
-                            if self._settle_covered_early_start(
-                                transcript, upgrade_rt, None, False, turn_id, turn_gen
-                            ):
-                                return
-                            if (
-                                getattr(self, "_quitting", False)
-                                or not self._live_turn_is_current(turn_id)
-                                or getattr(getattr(self, "live_mode", None), "is_active", True) is False
-                            ):
-                                self._release_unowned_early_start(upgrade_rt, turn_id)
-                                return
-                        self._release_unowned_early_start(upgrade_rt, turn_id)
-                    except Exception:
-                        _log.debug("speech-to-action planner mark failed", exc_info=True)
-                        self._release_unowned_early_start(upgrade_rt, turn_id)
-                    if (
-                        getattr(self, "_quitting", False)
-                        or not self._live_turn_is_current(turn_id)
-                        or getattr(getattr(self, "live_mode", None), "is_active", True) is False
-                    ):
-                        return
-
-            assistant_win = getattr(self, "assistant_win", None)
-            if assistant_win is not None and getattr(assistant_win, "_destroyed", False):
-                return
-
-            turn_entry = self._register_voice_turn_brief_state(
-                turn_id=turn_id,
-                prompt=transcript,
-                brief_requested=bool(speak_done_override),
-                require_active=True,
-            )
-            if turn_entry is None:
-                return
+                if turn_entry is None:
+                    return
+            else:
+                turn_entry = _turn_entry
+                assistant_win = getattr(self, "assistant_win", None)
+                if assistant_win is not None and getattr(assistant_win, "_destroyed", False):
+                    self._rollback_voice_turn_brief_state(turn_entry)
+                    return
 
             dispatched = False
             ack_cancel: Optional[threading.Event] = None
@@ -2207,9 +2285,14 @@ class TchikoApplication:
                     ack_ev.set()
                 if active_turn is None:
                     with self._get_brief_state_lock():
-                        stream = getattr(self, "_active_voice_stream", None)
-                        self._active_voice_stream = None
-                        self._active_voice_stream_turn_id = None
+                        cur_live_turn = int(getattr(self, "_live_voice_turn", 0) or 0)
+                        stream_tid = getattr(self, "_active_voice_stream_turn_id", None)
+                        if cur_live_turn == (entry_live_turn or 0) and stream_tid in (None, entry_live_turn):
+                            stream = getattr(self, "_active_voice_stream", None)
+                            self._active_voice_stream = None
+                            self._active_voice_stream_turn_id = None
+                        else:
+                            stream = None
                     if stream is not None:
                         try:
                             stream.cancel()

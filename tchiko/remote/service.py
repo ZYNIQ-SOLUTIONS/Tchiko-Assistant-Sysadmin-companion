@@ -1407,278 +1407,312 @@ class RemoteControlService:
             except Exception:
                 pass
 
-        raw_text = ""
-        if wav_b64 and len(wav_b64) <= 6_000_000:
-            try:
-                wav_bytes = base64.b64decode(wav_b64)
-            except Exception:
-                wav_bytes = b""
-            if len(wav_bytes) > 44:
-                raw_text = await asyncio.to_thread(self._transcribe_rc_wav_sync, wav_bytes)
+        prompt_dispatched = False
+        try:
+            raw_text = ""
+            if wav_b64 and len(wav_b64) <= 6_000_000:
+                try:
+                    wav_bytes = base64.b64decode(wav_b64)
+                except Exception:
+                    wav_bytes = b""
+                if len(wav_bytes) > 44:
+                    raw_text = await asyncio.to_thread(self._transcribe_rc_wav_sync, wav_bytes)
 
-        if not raw_text and client_transcript:
-            raw_text = client_transcript
+            if not raw_text and client_transcript:
+                raw_text = client_transcript
 
-        text = normalize_transcript(raw_text)
-        if not text or len(text) < 2 or is_stt_hallucination(text):
-            await self._send_encrypted(
-                client,
-                {
-                    "type": "live_voice_stage",
-                    "utterance_id": uid,
-                    "stage": "empty",
-                    "detail": "Didn't catch that — hold center while talking",
-                },
-            )
-            return
-
-        await self._send_encrypted(
-            client,
-            {"type": "live_voice_transcript", "utterance_id": uid, "text": text, "ts": _now_hm()},
-        )
-
-        # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
-        ctrl = detect_instant_voice_control(text)
-        if ctrl == "mute_speech":
-            self._live_tts_epoch += 1
-            ve.stop_speaking()
-            await self._send_encrypted(client, {"type": "live_tts_stop"})
-            await self._send_encrypted(
-                client,
-                {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Speech stopped"},
-            )
-            return
-        if ctrl == "stop_desktop":
-            current = my_epoch == self._live_tts_epoch
-            if current:
-                self._live_tts_epoch += 1
-            confirm_epoch = self._live_tts_epoch
-            self.engine.stop_desktop_control()
-            ve.stop_speaking()
-            if current:
-                await self._stream_rc_tts_async(
-                    client, "Stopped desktop control.", uid, confirm_epoch, speak_on_host=speak_on_host
-                )
-            return
-        if ctrl == "repeat_last":
-            if my_epoch != self._live_tts_epoch or client.ws.closed:
-                return
-            last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
-            await self._stream_rc_tts_async(client, last, uid, my_epoch, speak_on_host=speak_on_host)
-            return
-
-        if my_epoch != self._live_tts_epoch or client.ws.closed:
-            return
-
-        # 2. Live Safety Guardrails: CorrectionWindow, VerbalConfirmGate, KillSwitch
-        confirm_gate, kill_switch, upgrade = self._live_guardrails(lm)
-        confirmed_destructive = False
-        if upgrade is not None:
-            try:
-                corrected = upgrade.observe_correction(text)
-            except Exception:
-                corrected = None
-            if corrected:
-                self._live_tts_epoch += 1
-                cancel_epoch = self._live_tts_epoch
-                self.engine.stop_desktop_control()
-                ve.stop_speaking()
-                await self._stream_rc_tts_async(
-                    client, "Okay, I'll undo that.", uid, cancel_epoch, speak_on_host=speak_on_host
-                )
-                return
-
-        resolved = confirm_gate.resolve(text)
-        if resolved == "deny":
-            await self._stream_rc_tts_async(
-                client, "Cancelled.", uid, my_epoch, speak_on_host=speak_on_host
-            )
-            return
-        if resolved == "confirm":
-            pending = confirm_gate.take_confirmed()
-            if pending:
-                text = pending
-                confirmed_destructive = True
-
-        gate = guard_action(text, confirmed=confirmed_destructive, kill=kill_switch)
-        if gate == "confirm":
-            confirm_prompt = confirm_gate.request(text)
-            # Keep the first RC TTS chunk self-contained with confirmation wording.
-            rc_confirm_prompt = confirm_prompt.replace(". Say yes to confirm", " — say yes to confirm")
-            # Destructive confirmation prompts must stay audible even when silent_actions is True.
-            await self._stream_rc_tts_async(
-                client, rc_confirm_prompt, uid, my_epoch, speak_on_host=speak_on_host
-            )
-            return
-        if gate == "abort":
-            da = getattr(self.engine, "desktop_agent", None)
-            if da is not None and hasattr(da, "_confirmed_destructive"):
-                da._confirmed_destructive = False
-            await self._stream_rc_tts_async(
-                client, "Stopped.", uid, my_epoch, speak_on_host=speak_on_host
-            )
-            return
-
-        if upgrade is not None:
-            try:
-                upgrade.on_final_turn()
-                upgrade.flash_reticle(text[:40] or "target")
-                upgrade.speech_timer.mark_classify()
-            except Exception:
-                pass
-
-        # 3. Direct-execute STT -> Antigravity fast path (default), deterministic desktop match,
-        #    and explicit casual / brief / NOCA opt-ins.
-        history = list(self.engine.memory.get("history", []))
-        is_matched = matched_live_desktop_command(text)
-        wants_brief = wants_live_brief_or_followup(text)
-        explicit_casual = is_live_casual_talk(text)
-        direct_cfg = direct_execute_enabled(self.config.data)
-        live_cfg = (self.config.data or {}).get("live_mode") or {}
-        noca_cfg = str(live_cfg.get("command_path") or "").strip().lower() == "noca"
-
-        from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
-
-        noca_opt_in = noca_cfg or noca_experiment_enabled()
-        use_direct = should_use_direct_live_fast_path(self.config.data, text)
-        if noca_opt_in:
-            use_direct = False
-
-        intent = "task"
-        if not is_matched:
-            if explicit_casual:
-                intent = "talk"
-            elif not direct_cfg and not wants_brief:
-                # Only invoke the LLM voice-turn classifier when direct_execute is explicitly disabled.
-                intent = await asyncio.to_thread(ve.classify_voice_turn, text, history)
-                if my_epoch != self._live_tts_epoch or client.ws.closed:
-                    return
-
-        if intent == "talk":
-            await self._send_encrypted(
-                client,
-                {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Replying…"},
-            )
-            reply = await asyncio.to_thread(ve.stream_casual_reply, text, lambda _tok: None, history, 3.0)
-            if my_epoch != self._live_tts_epoch or client.ws.closed:
-                return
-            if reply:
-                self.engine.record_turn("user", text)
-                self.engine.record_turn("assistant", reply)
-                await self._send_encrypted(client, {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()})
+            text = normalize_transcript(raw_text)
+            if not text or len(text) < 2 or is_stt_hallucination(text):
                 await self._send_encrypted(
                     client,
                     {
-                        "type": "reply_complete",
-                        "text": reply,
-                        "tools": 0,
-                        "elapsed_sec": 0.1,
-                        "cwd": self._display_cwd(),
-                        "ts": _now_hm(),
+                        "type": "live_voice_stage",
+                        "utterance_id": uid,
+                        "stage": "empty",
+                        "detail": "Didn't catch that — hold center while talking",
                     },
                 )
-                if should_speak_casual_talk(self.config.data):
-                    await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
-                else:
-                    await self._send_encrypted(
-                        client,
-                        {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Done"},
-                    )
                 return
 
-        # 4. Optional NOCA path for unmatched tasks only when explicitly opted in
-        offer_noca = bool(noca_opt_in and intent != "talk" and not is_matched)
-        if offer_noca:
-            try:
-                if my_epoch == self._live_tts_epoch:
-                    if not await self._wait_for_live_busy_slot(my_epoch):
-                        return
-                    if self._busy:
-                        await self._send_encrypted(
-                            client,
-                            {
-                                "type": "live_voice_stage",
-                                "utterance_id": uid,
-                                "stage": "busy",
-                                "detail": "Still finishing previous task…",
-                            },
-                        )
-                        return
-                    self._busy = True
-                    self._noca_busy_epoch = my_epoch
-                    try:
-                        outcome = await asyncio.to_thread(
-                            try_noca_live_command,
-                            text,
-                            should_continue=lambda: my_epoch == self._live_tts_epoch,
-                        )
-                    finally:
-                        if self._noca_busy_epoch == my_epoch:
-                            self._busy = False
-                            self._noca_busy_epoch = None
+            await self._send_encrypted(
+                client,
+                {"type": "live_voice_transcript", "utterance_id": uid, "text": text, "ts": _now_hm()},
+            )
+
+            # 1. Instant zero-latency voice controls ("stop talking", "stop desktop control", "repeat that")
+            ctrl = detect_instant_voice_control(text)
+            if ctrl == "mute_speech":
+                self._live_tts_epoch += 1
+                ve.stop_speaking()
+                await self._send_encrypted(client, {"type": "live_tts_stop"})
+                await self._send_encrypted(
+                    client,
+                    {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Speech stopped"},
+                )
+                return
+            if ctrl == "stop_desktop":
+                current = my_epoch == self._live_tts_epoch
+                if current:
+                    self._live_tts_epoch += 1
+                confirm_epoch = self._live_tts_epoch
+                self.engine.stop_desktop_control()
+                ve.stop_speaking()
+                if current:
+                    await self._stream_rc_tts_async(
+                        client, "Stopped desktop control.", uid, confirm_epoch, speak_on_host=speak_on_host
+                    )
+                return
+            if ctrl == "repeat_last":
+                if my_epoch != self._live_tts_epoch or client.ws.closed:
+                    return
+                last = self._last_rc_spoken_text or ve.last_spoken_text or "I haven't said anything yet."
+                await self._stream_rc_tts_async(client, last, uid, my_epoch, speak_on_host=speak_on_host)
+                return
+
+            if my_epoch != self._live_tts_epoch or client.ws.closed:
+                return
+
+            # 2. Live Safety Guardrails: CorrectionWindow, VerbalConfirmGate, KillSwitch
+            confirm_gate, kill_switch, upgrade = self._live_guardrails(lm)
+            confirmed_destructive = False
+            if upgrade is not None:
+                try:
+                    corrected = upgrade.observe_correction(text)
+                except Exception:
+                    corrected = None
+                if corrected:
+                    self._live_tts_epoch += 1
+                    cancel_epoch = self._live_tts_epoch
+                    self.engine.stop_desktop_control()
+                    ve.stop_speaking()
+                    await self._stream_rc_tts_async(
+                        client, "Okay, I'll undo that.", uid, cancel_epoch, speak_on_host=speak_on_host
+                    )
+                    return
+
+            resolved = confirm_gate.resolve(text)
+            if resolved == "deny":
+                await self._stream_rc_tts_async(
+                    client, "Cancelled.", uid, my_epoch, speak_on_host=speak_on_host
+                )
+                return
+            if resolved == "confirm":
+                pending = confirm_gate.take_confirmed()
+                if pending:
+                    text = pending
+                    confirmed_destructive = True
+
+            gate = guard_action(text, confirmed=confirmed_destructive, kill=kill_switch)
+            if gate == "confirm":
+                confirm_prompt = confirm_gate.request(text)
+                # Keep the first RC TTS chunk self-contained with confirmation wording.
+                rc_confirm_prompt = confirm_prompt.replace(". Say yes to confirm", " — say yes to confirm")
+                # Destructive confirmation prompts must stay audible even when silent_actions is True.
+                await self._stream_rc_tts_async(
+                    client, rc_confirm_prompt, uid, my_epoch, speak_on_host=speak_on_host
+                )
+                return
+            if gate == "abort":
+                da = getattr(self.engine, "desktop_agent", None)
+                if da is not None and hasattr(da, "_confirmed_destructive"):
+                    da._confirmed_destructive = False
+                await self._stream_rc_tts_async(
+                    client, "Stopped.", uid, my_epoch, speak_on_host=speak_on_host
+                )
+                return
+
+            if upgrade is not None:
+                try:
+                    upgrade.on_final_turn()
+                    upgrade.flash_reticle(text[:40] or "target")
+                    upgrade.speech_timer.mark_classify()
+                except Exception:
+                    pass
+
+            # 3. Direct-execute STT -> Antigravity fast path (default), deterministic desktop match,
+            #    and explicit casual / brief / NOCA opt-ins.
+            history = list(self.engine.memory.get("history", []))
+            is_matched = matched_live_desktop_command(text)
+            wants_brief = wants_live_brief_or_followup(text)
+            explicit_casual = is_live_casual_talk(text)
+            direct_cfg = direct_execute_enabled(self.config.data)
+            live_cfg = (self.config.data or {}).get("live_mode") or {}
+            noca_cfg = str(live_cfg.get("command_path") or "").strip().lower() == "noca"
+
+            from tchiko.noca_live import noca_experiment_enabled, try_noca_live_command
+
+            noca_opt_in = noca_cfg or noca_experiment_enabled()
+            use_direct = should_use_direct_live_fast_path(self.config.data, text)
+            if noca_opt_in:
+                use_direct = False
+
+            intent = "task"
+            if not is_matched:
+                if explicit_casual:
+                    intent = "talk"
+                elif not direct_cfg and not wants_brief:
+                    # Only invoke the LLM voice-turn classifier when direct_execute is explicitly disabled.
+                    intent = await asyncio.to_thread(ve.classify_voice_turn, text, history)
                     if my_epoch != self._live_tts_epoch or client.ws.closed:
                         return
-                    if outcome.handled:
-                        spoken = (outcome.output or "Done.").splitlines()[0][:180]
-                        try:
-                            self.engine.record_turn("user", text)
-                            self.engine.record_turn("assistant", outcome.output or spoken)
-                            await self._send_encrypted(
-                                client,
-                                {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()},
-                            )
+
+            if intent == "talk":
+                await self._send_encrypted(
+                    client,
+                    {"type": "live_voice_stage", "utterance_id": uid, "stage": "thinking", "detail": "Replying…"},
+                )
+                reply = await asyncio.to_thread(ve.stream_casual_reply, text, lambda _tok: None, history, 3.0)
+                if my_epoch != self._live_tts_epoch or client.ws.closed:
+                    return
+                if reply:
+                    self.engine.record_turn("user", text)
+                    self.engine.record_turn("assistant", reply)
+                    await self._send_encrypted(client, {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()})
+                    await self._send_encrypted(
+                        client,
+                        {
+                            "type": "reply_complete",
+                            "text": reply,
+                            "tools": 0,
+                            "elapsed_sec": 0.1,
+                            "cwd": self._display_cwd(),
+                            "ts": _now_hm(),
+                        },
+                    )
+                    clean_r = prepare_speech_text(reply, max_chars=420)
+                    speakable_r = bool(clean_r and split_speech_sentences(clean_r))
+                    if speakable_r and should_speak_casual_talk(self.config.data):
+                        await self._stream_rc_tts_async(client, reply, uid, my_epoch, speak_on_host=speak_on_host)
+                    else:
+                        await self._send_encrypted(
+                            client,
+                            {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Done"},
+                        )
+                    return
+
+            # 4. Optional NOCA path for unmatched tasks only when explicitly opted in
+            offer_noca = bool(noca_opt_in and intent != "talk" and not is_matched)
+            if offer_noca:
+                try:
+                    if my_epoch == self._live_tts_epoch:
+                        if not await self._wait_for_live_busy_slot(my_epoch):
+                            return
+                        if self._busy:
                             await self._send_encrypted(
                                 client,
                                 {
-                                    "type": "reply_complete",
-                                    "text": outcome.output or spoken,
-                                    "tools": 0,
-                                    "elapsed_sec": 0.1,
-                                    "cwd": self._display_cwd(),
-                                    "ts": _now_hm(),
+                                    "type": "live_voice_stage",
+                                    "utterance_id": uid,
+                                    "stage": "busy",
+                                    "detail": "Still finishing previous task…",
                                 },
                             )
-                            if wants_brief or should_speak_live_action(self.config.data, "speak_completions"):
-                                await self._stream_rc_tts_async(
-                                    client, spoken, uid, my_epoch, speak_on_host=speak_on_host
+                            return
+                        self._busy = True
+                        self._noca_busy_epoch = my_epoch
+                        try:
+                            outcome = await asyncio.to_thread(
+                                try_noca_live_command,
+                                text,
+                                should_continue=lambda: my_epoch == self._live_tts_epoch,
+                            )
+                        finally:
+                            if self._noca_busy_epoch == my_epoch:
+                                self._busy = False
+                                self._noca_busy_epoch = None
+                        if my_epoch != self._live_tts_epoch or client.ws.closed:
+                            return
+                        if outcome.handled:
+                            spoken = (outcome.output or "Done.").splitlines()[0][:180]
+                            try:
+                                self.engine.record_turn("user", text)
+                                self.engine.record_turn("assistant", outcome.output or spoken)
+                                await self._send_encrypted(
+                                    client,
+                                    {"type": "chat_user", "text": text, "source": "live", "ts": _now_hm()},
                                 )
-                            else:
                                 await self._send_encrypted(
                                     client,
                                     {
-                                        "type": "live_voice_stage",
-                                        "utterance_id": uid,
-                                        "stage": "idle",
-                                        "detail": "Done",
+                                        "type": "reply_complete",
+                                        "text": outcome.output or spoken,
+                                        "tools": 0,
+                                        "elapsed_sec": 0.1,
+                                        "cwd": self._display_cwd(),
+                                        "ts": _now_hm(),
                                     },
                                 )
-                        except Exception:
-                            # The NOCA task already ran; do not start the local agent for the same transcript.
-                            pass
-                        return
-                    if outcome.reason == "live turn superseded":
-                        return
-            except Exception:
-                # NOCA could not take the command, so the current agent path can continue.
-                pass
+                                clean_n = prepare_speech_text(spoken, max_chars=420)
+                                speakable_n = bool(clean_n and split_speech_sentences(clean_n))
+                                if speakable_n and (wants_brief or should_speak_live_action(self.config.data, "speak_completions")):
+                                    await self._stream_rc_tts_async(
+                                        client, spoken, uid, my_epoch, speak_on_host=speak_on_host
+                                    )
+                                else:
+                                    await self._send_encrypted(
+                                        client,
+                                        {
+                                            "type": "live_voice_stage",
+                                            "utterance_id": uid,
+                                            "stage": "idle",
+                                            "detail": "Done",
+                                        },
+                                    )
+                            except Exception:
+                                # The NOCA task already ran; do not start the local agent for the same transcript.
+                                if my_epoch == self._live_tts_epoch and not getattr(getattr(client, "ws", None), "closed", False):
+                                    try:
+                                        await self._send_encrypted(
+                                            client,
+                                            {
+                                                "type": "live_voice_stage",
+                                                "utterance_id": uid,
+                                                "stage": "idle",
+                                                "detail": "Done",
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
+                            return
+                        if outcome.reason == "live turn superseded":
+                            return
+                except Exception:
+                    # NOCA could not take the command, so the current agent path can continue.
+                    pass
 
-        # 5. Direct / full Antigravity agent execution
-        if not await self._wait_for_live_busy_slot(my_epoch):
-            return
-        if my_epoch != self._live_tts_epoch or client.ws.closed:
-            return
+            # 5. Direct / full Antigravity agent execution
+            if not await self._wait_for_live_busy_slot(my_epoch):
+                return
+            if my_epoch != self._live_tts_epoch or client.ws.closed:
+                return
 
-        await self._handle_remote_prompt(
-            client,
-            text,
-            from_live_voice=True,
-            utterance_id=uid,
-            tts_epoch=my_epoch,
-            speak_on_host=speak_on_host,
-            live_direct=use_direct,
-            wants_brief=wants_brief,
-            confirmed_destructive=confirmed_destructive,
-        )
+            prompt_dispatched = True
+            await self._handle_remote_prompt(
+                client,
+                text,
+                from_live_voice=True,
+                utterance_id=uid,
+                tts_epoch=my_epoch,
+                speak_on_host=speak_on_host,
+                live_direct=use_direct,
+                wants_brief=wants_brief,
+                confirmed_destructive=confirmed_destructive,
+            )
+        except BaseException as exc:
+            if (
+                not prompt_dispatched
+                and not isinstance(exc, asyncio.CancelledError)
+                and my_epoch == self._live_tts_epoch
+                and not getattr(getattr(client, "ws", None), "closed", False)
+            ):
+                try:
+                    await self._send_encrypted(
+                        client,
+                        {"type": "live_voice_stage", "utterance_id": uid, "stage": "idle", "detail": "Failed"},
+                    )
+                except Exception:
+                    pass
+            raise
 
     # ── Client command handlers ──────────────────────────────────────────────
     async def _dispatch_client_message(self, client: ActiveClient, msg: Dict[str, Any]) -> None:
@@ -1988,6 +2022,10 @@ class RemoteControlService:
             if self._voice_engine is not None:
                 self._voice_engine.stop_speaking()
             await self._send_encrypted(client, {"type": "live_tts_stop"})
+            await self._send_encrypted(
+                client,
+                {"type": "live_voice_stage", "utterance_id": "", "stage": "idle", "detail": "Stopped"},
+            )
             await self._send_encrypted(client, {"type": "live_state", "live": self._build_live_snapshot()})
             return
 
@@ -2073,20 +2111,14 @@ class RemoteControlService:
     @staticmethod
     def _can_invoke_desktop_run_goal(prompt: str, *, live_direct: bool = False) -> bool:
         """True when TchikoAgentEngine.process_prompt_async can invoke desktop_agent.run_goal."""
+        _ = live_direct
         clean = (prompt or "").strip()
         if not clean:
             return False
         low = clean.lower()
         if low.startswith("/desktop ") or low.startswith("/use "):
             return True
-        if not matched_live_desktop_command(clean):
-            return False
-        if not live_direct:
-            return True
-        from ..desktop_agent import try_instant_desktop_action
-        from ..live_mode import detect_execution_mode
-
-        return detect_execution_mode(clean) == "mouse" or try_instant_desktop_action(clean) is not None
+        return matched_live_desktop_command(clean)
 
     async def _handle_remote_prompt(
         self,
@@ -2140,6 +2172,26 @@ class RemoteControlService:
         def _clear_confirmed_destructive() -> None:
             if da is not None and hasattr(da, "_confirmed_destructive"):
                 da._confirmed_destructive = False
+
+        eff_epoch = self._live_tts_epoch if tts_epoch is None else tts_epoch
+
+        def _emit_live_idle(detail: str = "Done") -> None:
+            if not from_live_voice or eff_epoch != self._live_tts_epoch:
+                return
+            ws = getattr(client, "ws", None)
+            if getattr(ws, "closed", False):
+                return
+            msg = {
+                "type": "live_voice_stage",
+                "utterance_id": utterance_id,
+                "stage": "idle",
+                "detail": detail,
+            }
+            loop = self._loop
+            if loop is not None and loop.is_running():
+                asyncio.run_coroutine_threadsafe(self._send_encrypted(client, msg), loop)
+            else:
+                self._schedule_send(msg)
 
         try:
             if from_live_voice:
@@ -2227,37 +2279,47 @@ class RemoteControlService:
                         "from_live_voice": from_live_voice,
                     }
                 )
-                if from_live_voice and full_text.strip():
-                    loop = self._loop
-                    eff_epoch = self._live_tts_epoch if tts_epoch is None else tts_epoch
-                    if loop is not None and loop.is_running() and eff_epoch == self._live_tts_epoch:
-                        async def _speak_summary() -> None:
-                            ve, _lm = self._ensure_voice_and_live()
-                            speak_summary = bool(
-                                eff_wants_brief or should_speak_live_action(self.config.data, "speak_completions")
-                            )
-                            if not speak_summary:
-                                await self._send_encrypted(
-                                    client,
-                                    {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                if from_live_voice:
+                    if not (full_text or "").strip():
+                        _emit_live_idle("Done")
+                    else:
+                        loop = self._loop
+                        if loop is not None and loop.is_running() and eff_epoch == self._live_tts_epoch:
+                            async def _speak_summary() -> None:
+                                ve, _lm = self._ensure_voice_and_live()
+                                speak_summary = bool(
+                                    eff_wants_brief or should_speak_live_action(self.config.data, "speak_completions")
                                 )
-                                return
-                            summary = await asyncio.to_thread(ve.generate_done_summary, prompt, full_text)
-                            if summary and eff_epoch == self._live_tts_epoch:
-                                await self._stream_rc_tts_async(
-                                    client,
-                                    summary,
-                                    utterance_id or "reply",
-                                    eff_epoch,
-                                    speak_on_host=speak_on_host,
-                                )
-                            elif eff_epoch == self._live_tts_epoch and not client.ws.closed:
-                                await self._send_encrypted(
-                                    client,
-                                    {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
-                                )
+                                if not speak_summary:
+                                    if eff_epoch == self._live_tts_epoch and not getattr(getattr(client, "ws", None), "closed", False):
+                                        await self._send_encrypted(
+                                            client,
+                                            {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                                        )
+                                    return
+                                try:
+                                    summary = await asyncio.to_thread(ve.generate_done_summary, prompt, full_text)
+                                except Exception:
+                                    summary = ""
+                                clean_s = prepare_speech_text(summary, max_chars=420) if summary else ""
+                                speakable = bool(clean_s and split_speech_sentences(clean_s))
+                                if speakable and eff_epoch == self._live_tts_epoch:
+                                    await self._stream_rc_tts_async(
+                                        client,
+                                        summary,
+                                        utterance_id or "reply",
+                                        eff_epoch,
+                                        speak_on_host=speak_on_host,
+                                    )
+                                elif eff_epoch == self._live_tts_epoch and not getattr(getattr(client, "ws", None), "closed", False):
+                                    await self._send_encrypted(
+                                        client,
+                                        {"type": "live_voice_stage", "utterance_id": utterance_id, "stage": "idle", "detail": "Done"},
+                                    )
 
-                        asyncio.run_coroutine_threadsafe(_speak_summary(), loop)
+                            asyncio.run_coroutine_threadsafe(_speak_summary(), loop)
+                        else:
+                            _emit_live_idle("Done")
 
             extra_kwargs: Dict[str, Any] = {}
             try:
@@ -2288,10 +2350,28 @@ class RemoteControlService:
                 on_phase=on_phase,
                 **extra_kwargs,
             )
-        except Exception:
+        except BaseException as exc:
             _clear_confirmed_destructive()
             self._busy = False
             self._agent_status = "idle"
+            if (
+                from_live_voice
+                and eff_epoch == self._live_tts_epoch
+                and not getattr(getattr(client, "ws", None), "closed", False)
+            ):
+                idle_msg = {
+                    "type": "live_voice_stage",
+                    "utterance_id": utterance_id,
+                    "stage": "idle",
+                    "detail": "Cancelled" if isinstance(exc, asyncio.CancelledError) else "Failed",
+                }
+                if isinstance(exc, asyncio.CancelledError):
+                    self._schedule_send(idle_msg)
+                else:
+                    try:
+                        await self._send_encrypted(client, idle_msg)
+                    except Exception:
+                        pass
             raise
 
     def _apply_config_patch(self, patch: Dict[str, Any]) -> None:

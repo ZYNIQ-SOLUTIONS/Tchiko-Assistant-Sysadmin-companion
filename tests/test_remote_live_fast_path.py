@@ -532,6 +532,286 @@ class TestRcLiveFastPathAndGuardrails(unittest.TestCase):
         chat_users = [m for m in rec["sent"] if m.get("type") == "chat_user"]
         self.assertEqual([m["text"] for m in chat_users], ["check cpu"])
 
+    def test_rc_live_deterministic_app_and_url_launch_runs_desktop_agent_without_agy_and_emits_idle(self) -> None:
+        import shutil
+        import threading
+        import time
+
+        from tchiko import agent_engine, brain as brain_mod, config_manager, env_store
+        from tchiko.system_tools import LinuxSystemToolkit, ToolResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_env = env_store.active_store_dir()
+            env_store.bind_store_dir(root / "env")
+            try:
+                with (
+                    patch.object(config_manager, "ANTIGRAVITY_YAML_PATH", root / "test.yaml"),
+                    patch.object(agent_engine, "MEMORY_FILE", root / "memory.json"),
+                    patch.object(agent_engine, "CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(agent_engine, "EXPERIENCES_DIR", root / "experiences"),
+                    patch.object(brain_mod, "BRAIN_KNOWLEDGE_PATH", root / "brain_knowledge.json"),
+                    patch.object(brain_mod, "BRAIN_HISTORY_PATH", root / "brain_history.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_AUDIT_LOG_PATH", root / "audit_log.jsonl"),
+                    patch.object(brain_mod, "DEFAULT_MEMORY_PATH", root / "memory.json"),
+                    patch.object(brain_mod, "DEFAULT_CHAT_DB_PATH", root / "chat.db"),
+                    patch.object(brain_mod, "DEFAULT_MACROS_PATH", root / "desktop_macros.json"),
+                    patch("tchiko.noca_live.noca_experiment_enabled", return_value=False),
+                ):
+                    cfg = ConfigManager(root / "settings.json")
+                    cfg.data.setdefault("live_mode", {}).update(
+                        {"enabled": True, "silent_actions": True, "direct_execute": True, "command_path": "current"}
+                    )
+                    cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
+                    toolkit = LinuxSystemToolkit(cfg)
+                    engine = agent_engine.TchikoAgentEngine(cfg, toolkit, experiences_dir=root / "experiences")
+                    engine.brain.stop_scheduler()
+                    engine.brain = brain_mod.AdaptiveBrain(
+                        config=cfg,
+                        experiences=engine.experiences,
+                        skills=engine.skills,
+                        toolkit=toolkit,
+                        knowledge_path=root / "brain_knowledge.json",
+                        history_path=root / "brain_history.jsonl",
+                        chat_db_path=root / "chat.db",
+                        audit_log_path=root / "audit_log.jsonl",
+                        memory_path=root / "memory.json",
+                        macros_path=root / "desktop_macros.json",
+                    )
+                    engine.sessions.add_turn_memory = lambda *_a, **_k: None  # type: ignore[method-assign]
+
+                    agy_calls: list[str] = []
+                    desktop_goals: list[str] = []
+
+                    async def _spy_agy(prompt, *_a, **_k):
+                        agy_calls.append(prompt)
+                        return True
+
+                    def _fake_run_goal(goal, *_a, **_k):
+                        desktop_goals.append(goal)
+                        return ToolResult(ok=True, title="Launched", output=f"Launched {goal}.", exit_code=0)
+
+                    engine._run_agy_cli_stream_json = _spy_agy  # type: ignore[method-assign]
+                    engine.desktop_agent.run_goal = _fake_run_goal  # type: ignore[method-assign]
+
+                    svc = RemoteControlService.__new__(RemoteControlService)
+                    svc.config = cfg
+                    svc.engine = engine
+                    svc._lock = threading.RLock()
+                    svc._loop = None
+                    svc._busy = False
+                    svc._noca_busy_epoch = None
+                    svc._live_tts_epoch = 0
+                    svc._last_rc_utterance_gen = 0
+                    svc._last_rc_spoken_text = ""
+                    svc._agent_status = "idle"
+                    svc._agent_mood = "idle"
+                    svc._reply_started = 0.0
+                    svc._reply_tools = 0
+                    svc._pending_approvals = {}
+                    svc._activity = []  # type: ignore[assignment]
+                    svc._on_remote_mood = None
+                    svc._on_remote_prompt_mirror = None
+                    svc._live_mode = None
+                    svc._voice_engine = None
+                    svc._owns_live_mode = False
+                    svc._active = None
+                    svc._server = None
+                    svc._tunnel_enabled_override = False
+                    svc._stopping = SimpleNamespace(is_set=lambda: False)  # type: ignore[assignment]
+                    svc._display_cwd = lambda: "~"  # type: ignore[method-assign]
+
+                    sent: list[dict] = []
+
+                    async def _send(_client, payload):
+                        sent.append(payload)
+
+                    svc._send_encrypted = _send  # type: ignore[method-assign]
+                    svc._schedule_send = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+                    ve = SimpleNamespace(
+                        stop_speaking=lambda: None,
+                        last_spoken_text="",
+                        classify_voice_turn=lambda *_a, **_k: "task",
+                        stream_casual_reply=lambda *_a, **_k: "ok",
+                        generate_done_summary=lambda *_a, **_k: "Done.",
+                    )
+                    svc._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
+                    client = SimpleNamespace(ws=SimpleNamespace(closed=False))
+
+                    self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("open calculator", live_direct=True))
+                    self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("navigate to github.com", live_direct=True))
+                    self.assertFalse(RemoteControlService._can_invoke_desktop_run_goal("delete /tmp/foo.log", live_direct=True))
+
+                    orig_which = shutil.which
+
+                    def _fake_which(name: str):
+                        if name in ("gnome-calculator", "xdg-open"):
+                            return f"/usr/bin/{name}"
+                        return orig_which(name)
+
+                    async def _run() -> None:
+                        svc._loop = asyncio.get_running_loop()
+                        for uid, cmd in (("calc1", "open calculator"), ("url1", "navigate to github.com")):
+                            await svc._process_live_voice_utterance(
+                                client,  # type: ignore[arg-type]
+                                {"utterance_id": uid, "client_transcript": cmd},
+                            )
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline:
+                                if any(
+                                    m.get("type") == "live_voice_stage"
+                                    and m.get("utterance_id") == uid
+                                    and m.get("stage") == "idle"
+                                    for m in sent
+                                ):
+                                    break
+                                await asyncio.sleep(0.005)
+
+                    try:
+                        with patch("tchiko.desktop_agent.shutil.which", side_effect=_fake_which):
+                            asyncio.run(_run())
+                        self.assertEqual(agy_calls, [])
+                        self.assertEqual(desktop_goals, ["open calculator", "navigate to github.com"])
+                        for uid in ("calc1", "url1"):
+                            stages = [
+                                m.get("stage")
+                                for m in sent
+                                if m.get("type") == "live_voice_stage" and m.get("utterance_id") == uid
+                            ]
+                            self.assertIn("transcribing", stages)
+                            self.assertIn("thinking", stages)
+                            self.assertIn("idle", stages)
+                    finally:
+                        deadline = time.monotonic() + 2.0
+                        while engine.active_task_count() > 0 and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        engine.brain.stop_scheduler()
+                        engine.shutdown()
+            finally:
+                env_store.bind_store_dir(old_env)
+
+    def test_rc_live_voice_stage_idle_emitted_across_empty_error_stop_and_epoch_suppressed(self) -> None:
+        # 1. Empty full_text emits stage='idle' for current epoch and suppresses when epoch is superseded.
+        svc, client, rec = _make_service(self)
+        next_reply = [""]
+
+        def _proc_empty(**kw):
+            if kw.get("on_complete"):
+                kw["on_complete"](next_reply[0])
+
+        svc.engine.process_prompt_async = _proc_empty
+        asyncio.run(
+            svc._process_live_voice_utterance(
+                client,  # type: ignore[arg-type]
+                {"utterance_id": "emp1", "client_transcript": "check logs"},
+            )
+        )
+        emp1_stages = [
+            m.get("stage") for m in rec["sent"] if m.get("type") == "live_voice_stage" and m.get("utterance_id") == "emp1"
+        ]
+        self.assertEqual(emp1_stages, ["transcribing", "thinking", "idle"])
+
+        def _proc_superseded(**kw):
+            svc._live_tts_epoch += 1
+            if kw.get("on_complete"):
+                kw["on_complete"]("")
+
+        svc.engine.process_prompt_async = _proc_superseded
+        asyncio.run(
+            svc._process_live_voice_utterance(
+                client,  # type: ignore[arg-type]
+                {"utterance_id": "emp2", "client_transcript": "check logs"},
+            )
+        )
+        emp2_stages = [
+            m.get("stage") for m in rec["sent"] if m.get("type") == "live_voice_stage" and m.get("utterance_id") == "emp2"
+        ]
+        self.assertEqual(emp2_stages, ["transcribing", "thinking"])
+
+        # 2. Summary exception and punctuation-only summary emit stage='idle' when loop is running.
+        for case_uid, summary_fn in (
+            ("sum_err", lambda *_a: (_ for _ in ()).throw(RuntimeError("summary boom"))),
+            ("sum_punct", lambda *_a: "***"),
+        ):
+            svc_s, client_s, rec_s = _make_service(self, silent_actions=True)
+            rec_s["ve"].generate_done_summary = summary_fn
+
+            async def _run_sum() -> None:
+                idle_ev = asyncio.Event()
+                orig_send = svc_s._send_encrypted
+
+                async def _watch_send(c, payload):
+                    await orig_send(c, payload)
+                    if payload.get("type") == "live_voice_stage" and payload.get("stage") == "idle":
+                        idle_ev.set()
+
+                svc_s._send_encrypted = _watch_send  # type: ignore[method-assign]
+                svc_s._loop = asyncio.get_running_loop()
+                await svc_s._process_live_voice_utterance(
+                    client_s,  # type: ignore[arg-type]
+                    {"utterance_id": case_uid, "client_transcript": "give me a brief on cpu"},
+                )
+                await asyncio.wait_for(idle_ev.wait(), timeout=2.0)
+
+            asyncio.run(_run_sum())
+            self.assertEqual(rec_s["spoken"], [])
+            stages = [
+                m.get("stage")
+                for m in rec_s["sent"]
+                if m.get("type") == "live_voice_stage" and m.get("utterance_id") == case_uid
+            ]
+            self.assertEqual(stages, ["transcribing", "thinking", "idle"])
+
+        # 3. Synchronous process_prompt_async error emits stage='idle' AND preserves RuntimeError propagation.
+        svc_e, client_e, rec_e = _make_service(self)
+        svc_e.engine.process_prompt_async = lambda **_kw: (_ for _ in ()).throw(RuntimeError("dispatch failed"))
+
+        async def _run_err() -> None:
+            with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+                await svc_e._process_live_voice_utterance(
+                    client_e,  # type: ignore[arg-type]
+                    {"utterance_id": "err1", "client_transcript": "check disk"},
+                )
+
+        asyncio.run(_run_err())
+        self.assertFalse(svc_e._busy)
+        err1_stages = [
+            m.get("stage")
+            for m in rec_e["sent"]
+            if m.get("type") == "live_voice_stage" and m.get("utterance_id") == "err1"
+        ]
+        self.assertEqual(err1_stages, ["transcribing", "thinking", "idle"])
+
+        # 4. Mid-flight classify_voice_turn failure in _process_live_voice_utterance emits stage='idle' and re-raises.
+        svc_c, client_c, rec_c = _make_service(self, direct_execute=False)
+        rec_c["ve"].classify_voice_turn = lambda *_a, **_k: (_ for _ in ()).throw(ValueError("classify failed"))
+
+        async def _run_cls_err() -> None:
+            with self.assertRaisesRegex(ValueError, "classify failed"):
+                await svc_c._process_live_voice_utterance(
+                    client_c,  # type: ignore[arg-type]
+                    {"utterance_id": "cls1", "client_transcript": "inspect logs"},
+                )
+
+        asyncio.run(_run_cls_err())
+        cls1_stages = [
+            m.get("stage")
+            for m in rec_c["sent"]
+            if m.get("type") == "live_voice_stage" and m.get("utterance_id") == "cls1"
+        ]
+        self.assertEqual(cls1_stages, ["transcribing", "idle"])
+
+        # 5. live_stop_control emits live_voice_stage stage='idle'.
+        svc_stop, client_stop, rec_stop = _make_service(self)
+        svc_stop._build_live_snapshot = lambda: {"enabled": True}  # type: ignore[method-assign]
+        asyncio.run(svc_stop._dispatch_client_message(client_stop, {"type": "live_stop_control"}))  # type: ignore[arg-type]
+        self.assertTrue(
+            any(
+                m.get("type") == "live_voice_stage" and m.get("stage") == "idle" and m.get("detail") == "Stopped"
+                for m in rec_stop["sent"]
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

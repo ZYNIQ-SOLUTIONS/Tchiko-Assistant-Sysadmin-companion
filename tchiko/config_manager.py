@@ -638,6 +638,12 @@ class ConfigManager:
                     if stored:
                         self._cleared_secrets.discard(name)
             self._note_config_mtime()
+            try:
+                from .noca_live import invalidate_noca_settings_cache
+
+                invalidate_noca_settings_cache()
+            except Exception:
+                pass
             self._sync_antigravity_yaml()
             listeners = list(self._listeners) if notify else []
             data_ref = self.data
