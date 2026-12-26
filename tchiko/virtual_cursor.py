@@ -315,14 +315,21 @@ class VirtualRedCursor:
         if self._destroyed:
             return
         ev = (event or "").strip().lower()
-        if ev == "reticle":
-            self._schedule(self._flash_reticle_on_main, max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny))))
-            return
-        if ev == "hide" or not self._is_enabled():
+        if ev == "hide" or (ev != "reticle" and not self._is_enabled()):
             self._schedule(self._hide_on_main)
             return
-        clamped_x = max(0.0, min(1.0, float(nx)))
-        clamped_y = max(0.0, min(1.0, float(ny)))
+        try:
+            fx = float(nx)
+            fy = float(ny)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return
+        clamped_x = max(0.0, min(1.0, fx))
+        clamped_y = max(0.0, min(1.0, fy))
+        if ev == "reticle":
+            self._schedule(self._flash_reticle_on_main, clamped_x, clamped_y)
+            return
         self._schedule(self._apply_event_on_main, ev, clamped_x, clamped_y, detail)
 
     def _schedule(self, fn: Callable[..., Any], *args: Any) -> None:

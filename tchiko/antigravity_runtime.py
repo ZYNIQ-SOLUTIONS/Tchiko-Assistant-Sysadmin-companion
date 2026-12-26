@@ -192,6 +192,8 @@ class AgyLaunchSpec:
     effort: str = "low"
     resume_conv_id: str = ""
     disable_slash_commands: bool = True
+    live_direct: bool = False
+    live_mode: bool = False
 
     def compatible_with(self, other: "AgyLaunchSpec") -> bool:
         """True when an existing live process matches runtime flags (ignoring initial resume id)."""
@@ -202,6 +204,7 @@ class AgyLaunchSpec:
             and self.model == other.model
             and self.effort == other.effort
             and self.disable_slash_commands == other.disable_slash_commands
+            and self.live_mode == other.live_mode
         )
 
     def to_cmd(self, *, effort_override: Optional[str] = None) -> List[str]:
@@ -288,7 +291,7 @@ class WarmAgySession:
             return self._effort_override
         return spec.effort
 
-    def _stop_proc_locked(self) -> None:
+    def _detach_proc_locked(self) -> Optional[subprocess.Popen[str]]:
         proc = self._proc
         self._proc = None
         self._spec = None
@@ -296,14 +299,15 @@ class WarmAgySession:
         self._briefed = False
         self._line_q = queue.Queue()
         self._stderr_lines = []
-        if proc is not None:
-            _kill_process_group(proc)
+        return proc
 
     def reset(self) -> None:
         """Terminate the warm process so the next turn starts a clean conversation."""
         with self._state_lock:
             self._generation += 1
-            self._stop_proc_locked()
+            proc = self._detach_proc_locked()
+        if proc is not None:
+            _kill_process_group(proc)
 
     def shutdown(self) -> None:
         """Alias for ``reset()`` used during application exit."""
@@ -369,8 +373,10 @@ class WarmAgySession:
             ):
                 return True, ""
             start_gen = self._generation
-            self._stop_proc_locked()
+            old_proc = self._detach_proc_locked()
             effort_to_use = self._effective_effort(spec)
+        if old_proc is not None:
+            _kill_process_group(old_proc)
 
         attempts = [effort_to_use]
         if effort_to_use in ("none", "minimal"):
@@ -414,7 +420,7 @@ class WarmAgySession:
                 with self._state_lock:
                     if self._generation != start_gen:
                         if self._proc is proc:
-                            self._stop_proc_locked()
+                            self._detach_proc_locked()
                         aborted = True
                     else:
                         aborted = False
@@ -447,7 +453,7 @@ class WarmAgySession:
                 with self._state_lock:
                     if self._generation != start_gen or self._proc is not proc:
                         if self._proc is proc:
-                            self._stop_proc_locked()
+                            self._detach_proc_locked()
                         aborted = True
                     else:
                         aborted = False
@@ -463,7 +469,7 @@ class WarmAgySession:
             last_err = err_tail or "warm agy init timed out"
             with self._state_lock:
                 if self._proc is proc:
-                    self._stop_proc_locked()
+                    self._detach_proc_locked()
                 aborted = self._generation != start_gen
             _kill_process_group(proc)
             if aborted:
@@ -622,8 +628,8 @@ class WarmAgySession:
                     res_obj = ev.get("result") or {}
                     status_str = str(res_obj.get("status") or "").upper()
                     err_str = str(res_obj.get("error") or "").strip()
-                    if status_str == "ERROR" and err_str:
-                        return "failed", err_str, emitted_activity
+                    if status_str == "ERROR":
+                        return "failed", (err_str or "agy returned ERROR status"), emitted_activity
                     return "done", "", emitted_activity
         finally:
             self._turn_lock.release()
@@ -641,6 +647,7 @@ class WarmSdkAgent:
         self._agent_cm: Any = None
         self._agent: Any = None
         self._fingerprint: Optional[Tuple[Any, ...]] = None
+        self._active_fut: Any = None
 
     def _ensure_loop_locked(self) -> asyncio.AbstractEventLoop:
         if self._loop is not None and not self._loop.is_closed() and self._thread is not None and self._thread.is_alive():
@@ -651,7 +658,23 @@ class WarmSdkAgent:
         def _runner() -> None:
             asyncio.set_event_loop(loop)
             ready.set()
-            loop.run_forever()
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    # Drain queued call_soon done-callbacks (e.g. run_coroutine_threadsafe _chain_future).
+                    loop.run_until_complete(asyncio.sleep(0))
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
 
         t = threading.Thread(target=_runner, daemon=True, name="tchiko-ag-sdk-loop")
         t.start()
@@ -701,10 +724,9 @@ class WarmSdkAgent:
         """
         if not self._turn_lock.acquire(blocking=False):
             return False, "", None
+        chunks: List[str] = []
+        fut = None
         try:
-            with self._state_lock:
-                loop = self._ensure_loop_locked()
-
             async def _coro() -> str:
                 agent = await self._ensure_agent_async(fingerprint, sdk_config)
                 response = await agent.chat(prompt)
@@ -722,20 +744,30 @@ class WarmSdkAgent:
 
                 thought_task = asyncio.create_task(_stream_thoughts())
                 tool_task = asyncio.create_task(_stream_tools())
-                chunks: List[str] = []
-                async for token in response:
-                    tok = str(token)
-                    chunks.append(tok)
-                    on_token_raw(tok)
-                await asyncio.gather(thought_task, tool_task, return_exceptions=True)
+                try:
+                    async for token in response:
+                        tok = str(token)
+                        chunks.append(tok)
+                        on_token_raw(tok)
+                finally:
+                    for t in (thought_task, tool_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(thought_task, tool_task, return_exceptions=True)
                 return "".join(chunks)
 
-            fut = asyncio.run_coroutine_threadsafe(_coro(), loop)
+            with self._state_lock:
+                loop = self._ensure_loop_locked()
+                fut = asyncio.run_coroutine_threadsafe(_coro(), loop)
+                self._active_fut = fut
             return True, fut.result(timeout=timeout_sec), None
         except Exception as exc:
             self.reset()
-            return True, "", exc
+            return True, "".join(chunks), exc
         finally:
+            with self._state_lock:
+                if self._active_fut is fut:
+                    self._active_fut = None
             self._turn_lock.release()
 
     def reset(self) -> None:
@@ -753,13 +785,35 @@ class WarmSdkAgent:
                 pass
 
     def shutdown(self) -> None:
+        with self._state_lock:
+            fut = self._active_fut
+            loop = self._loop
+        if fut is not None and not fut.done():
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        if loop is not None and not loop.is_closed():
+            def _cancel_tasks() -> None:
+                for task in asyncio.all_tasks(loop):
+                    if not task.done():
+                        task.cancel()
+
+            try:
+                loop.call_soon_threadsafe(_cancel_tasks)
+            except Exception:
+                pass
         self.reset()
         with self._state_lock:
             loop = self._loop
+            thread = self._thread
             self._loop = None
             self._thread = None
+            self._active_fut = None
         if loop is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(loop.stop)
             except Exception:
                 pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)

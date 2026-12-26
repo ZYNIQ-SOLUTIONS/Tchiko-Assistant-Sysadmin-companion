@@ -96,10 +96,45 @@ class TestGeminiSpeechGate(unittest.TestCase):
             return resp
 
         with patch.dict(os.environ, env, clear=False):
-            with patch("urllib.request.urlopen", side_effect=_fake_urlopen) as mocked:
+            os.environ.pop("MODEL_GEMINI_TTS", None)
+            os.environ.pop("TCHIKO_GEMINI_TTS_MODEL", None)
+            with (
+                patch("tchiko.gemini_speech._settings_voice_dict", return_value={}),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen) as mocked,
+            ):
                 self.assertEqual(transcribe_wav(wav), "open firefox")
                 self.assertEqual(synthesize_wav("Done."), wav)
                 self.assertEqual(mocked.call_count, 2)
+
+    def test_model_resolvers_prefer_settings_then_env_then_defaults(self) -> None:
+        from tchiko.gemini_speech import (
+            gemini_live_duplex_model,
+            gemini_live_model,
+            gemini_tts_model,
+        )
+
+        env = {
+            "MODEL_GEMINI_LIVE_DUPLEX": "gemini-live-duplex-1",
+            "MODEL_GEMINI_LIVE": "gemini-live-1",
+            "MODEL_GEMINI_TTS": "gemini-2.5-flash-preview-tts",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("TCHIKO_GEMINI_TTS_MODEL", None)
+            with patch("tchiko.gemini_speech._settings_voice_dict", return_value={}):
+                self.assertEqual(gemini_live_duplex_model(), "gemini-live-duplex-1")
+                self.assertEqual(gemini_live_model(), "gemini-live-1")
+                self.assertEqual(gemini_tts_model(), "gemini-2.5-flash-preview-tts")
+            with patch(
+                "tchiko.gemini_speech._settings_voice_dict",
+                return_value={
+                    "gemini_live_duplex_model": "custom-duplex",
+                    "gemini_live_model": "custom-live",
+                    "gemini_tts_model": "custom-tts",
+                },
+            ):
+                self.assertEqual(gemini_live_duplex_model(), "custom-duplex")
+                self.assertEqual(gemini_live_model(), "custom-live")
+                self.assertEqual(gemini_tts_model(), "custom-tts")
 
     def test_pooled_http_response_translates_urllib3_body_errors_and_closes(self) -> None:
         import urllib.error

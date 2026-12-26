@@ -1066,6 +1066,12 @@ class FloatingGhostWidget(Gtk.Window):
             if abs(dx) > 4 or abs(dy) > 4:
                 self._drag_moved = True
                 self._hide_hover_dock()
+                display = self.get_display()
+                if display is not None and "Wayland" in type(display).__name__:
+                    # GNOME Wayland ignores client window.move(); hand the drag to the compositor.
+                    self._dragging = False
+                    self.begin_move_drag(1, int(event.x_root), int(event.y_root), event.time)
+                    return True
                 new_x = max(0, self._win_start_x + dx)
                 new_y = max(0, self._win_start_y + dy)
                 self.move(new_x, new_y)

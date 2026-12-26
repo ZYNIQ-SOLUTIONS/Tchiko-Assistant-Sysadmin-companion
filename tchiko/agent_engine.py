@@ -73,7 +73,7 @@ from .conversation import (
     strip_tchiko_response_tags,
 )
 from .desktop_agent import DesktopVisionAgent, try_instant_desktop_action, try_smart_app_or_url_launch
-from .live_config import should_speak_live_action, should_use_virtual_red_cursor
+from .live_config import direct_execute_enabled, should_speak_live_action, should_use_virtual_red_cursor
 from .live_mode import detect_execution_mode, strip_execution_mode_hint
 from .antigravity_runtime import (
     Agent,
@@ -264,7 +264,12 @@ class TchikoAgentEngine:
             self.config.data, "speak_completions"
         )
 
-    def _build_agy_launch_spec(self, resume_conv_id: str = "") -> Optional[AgyLaunchSpec]:
+    def _build_agy_launch_spec(
+        self,
+        resume_conv_id: str = "",
+        *,
+        live_direct: Optional[bool] = None,
+    ) -> Optional[AgyLaunchSpec]:
         if not self.agy_bin or not os.path.exists(self.agy_bin):
             return None
         active_cwd = self.memory.get("cwd", str(Path.home()))
@@ -274,6 +279,11 @@ class TchikoAgentEngine:
             self.config.is_all_permissions_approved() or not self.config.requires_manual_review()
         )
         live_active = self._is_live_mode_active()
+        eff_live_direct = (
+            bool(live_active and direct_execute_enabled(self.config.data))
+            if live_direct is None
+            else bool(live_direct)
+        )
         thinking = resolve_thinking_level(self.config.data, live_mode=live_active)
         effort = resolve_cli_effort(thinking)
         model = resolve_agy_model(self.config.data)
@@ -285,7 +295,18 @@ class TchikoAgentEngine:
             effort=effort,
             resume_conv_id=resume_conv_id,
             disable_slash_commands=True,
+            live_direct=eff_live_direct,
+            live_mode=bool(live_active or eff_live_direct),
         )
+
+    def _agy_mode_key(self, *, live_direct: Optional[bool] = None) -> str:
+        live_active = self._is_live_mode_active()
+        eff_direct = (
+            bool(live_active and direct_execute_enabled(self.config.data))
+            if live_direct is None
+            else bool(live_direct)
+        )
+        return "live" if (live_active or eff_direct) else "chat"
 
     def warm_antigravity_session(self) -> bool:
         """Pre-warm the persistent Antigravity CLI session off-thread for fast Live Mode dispatch."""
@@ -298,7 +319,9 @@ class TchikoAgentEngine:
             return False
         prev_conv_id = str(self.memory.get("agy_conversation_id", "") or "")
         last_used = float(self.memory.get("agy_conversation_ts", 0) or 0)
-        resumable = bool(prev_conv_id) and (time.time() - last_used) < AGY_SESSION_MAX_IDLE_SEC
+        prev_mode = str(self.memory.get("agy_conversation_mode", "") or "")
+        mode_ok = not prev_mode or prev_mode == self._agy_mode_key()
+        resumable = bool(prev_conv_id) and mode_ok and (time.time() - last_used) < AGY_SESSION_MAX_IDLE_SEC
         spec = self._build_agy_launch_spec(resume_conv_id=prev_conv_id if resumable else "")
         if spec is None:
             return False
@@ -1034,11 +1057,15 @@ class TchikoAgentEngine:
                     on_token_raw=_on_warm_tok,
                     on_state_change=on_state_change,
                 )
-                if ran_warm and (warm_err is None or warm_emitted):
+                if ran_warm and (warm_err is None or (warm_emitted and (warm_text or "").strip())):
                     sdk_reply = warm_text
                     rem_chunk = resp_filter.feed(ask_filter.flush()) + resp_filter.flush()
                     if rem_chunk:
                         on_token(rem_chunk)
+                    if warm_err is not None:
+                        err_note = f"\n\n⚠️ **The agent stopped before finishing:** {warm_err}\n"
+                        on_token(err_note)
+                        sdk_reply = (sdk_reply + err_note).strip()
                 elif ran_warm and warm_err is not None:
                     on_thought(f"Warm SDK session reset ({warm_err}); retrying cleanly...")
                     ran_warm = False
@@ -2078,7 +2105,9 @@ class TchikoAgentEngine:
 
         prev_conv_id = str(self.memory.get("agy_conversation_id", "") or "")
         last_used = float(self.memory.get("agy_conversation_ts", 0) or 0)
-        resumable = bool(prev_conv_id) and (time.time() - last_used) < AGY_SESSION_MAX_IDLE_SEC
+        prev_mode = str(self.memory.get("agy_conversation_mode", "") or "")
+        mode_ok = not prev_mode or prev_mode == self._agy_mode_key(live_direct=live_direct)
+        resumable = bool(prev_conv_id) and mode_ok and (time.time() - last_used) < AGY_SESSION_MAX_IDLE_SEC
         attempts = [prev_conv_id, ""] if resumable else [""]
 
         last_error = "no response"
@@ -2125,6 +2154,7 @@ class TchikoAgentEngine:
             last_error = error
             self.memory["agy_conversation_id"] = ""
             self.memory["agy_conversation_ts"] = 0
+            self.memory["agy_conversation_mode"] = ""
             self._save_memory()
             self._warm_agy.reset()
             if conv_id:
@@ -2138,11 +2168,20 @@ class TchikoAgentEngine:
         """Build the prompt sent to `agy`, omitting the full briefing once a session is primed."""
         if already_briefed:
             parts: List[str] = [prompt]
-            if (live_direct or self._is_live_mode_active()) and detect_execution_mode(prompt) == "cli":
-                parts.append(
-                    "[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
-                    "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
-                )
+            if live_direct or self._is_live_mode_active():
+                exec_mode = detect_execution_mode(prompt)
+                if exec_mode == "cli":
+                    parts.append(
+                        "[LIVE MODE EXECUTION DIRECTIVE]: The user explicitly requested command-line execution. "
+                        "Use shell/CLI commands only (e.g. bash); do NOT use visual mouse/cursor control."
+                    )
+                elif exec_mode == "mouse" and should_use_virtual_red_cursor(self.config.data):
+                    parts.append(
+                        "[LIVE DESKTOP POINTER]: Tchiko drives a red second cursor overlay (VirtualRedCursor). "
+                        "Do NOT run xdotool, ydotool, wmctrl mouse moves, pyautogui, or other CLI pointer tools — "
+                        "those steal the user's system cursor. Always use `<desktop goal=\"...\" />` so Tchiko's "
+                        "red companion cursor moves and clicks while the user's normal pointer stays put."
+                    )
             if self._should_append_live_response_tag():
                 parts.append(LIVE_RESPONSE_TAG_INSTRUCTION)
             return "\n\n".join(parts)
@@ -2165,7 +2204,7 @@ class TchikoAgentEngine:
         Returns (status, text, error, episode) with status ok | partial | failed.
         `partial` means the agent already streamed text or ran tools before failing.
         """
-        spec = self._build_agy_launch_spec(resume_conv_id=conv_id)
+        spec = self._build_agy_launch_spec(resume_conv_id=conv_id, live_direct=live_direct)
         if spec is None:
             return "failed", "", "`agy` binary not found", {"prompt": prompt, "steps": []}
 
@@ -2184,9 +2223,14 @@ class TchikoAgentEngine:
         def _record_conv_id(new_id: str) -> None:
             if not new_id:
                 return
-            if self.memory.get("agy_conversation_id") != new_id:
+            mode_key = self._agy_mode_key(live_direct=live_direct)
+            if (
+                self.memory.get("agy_conversation_id") != new_id
+                or self.memory.get("agy_conversation_mode") != mode_key
+            ):
                 self.memory["agy_conversation_id"] = new_id
                 self.memory["agy_conversation_ts"] = int(time.time())
+                self.memory["agy_conversation_mode"] = mode_key
                 self._save_memory()
 
         def _handle_event(ev: Dict[str, Any]) -> None:
@@ -2298,6 +2342,13 @@ class TchikoAgentEngine:
                 if combined or tools_ran:
                     return "partial", combined, error or "it returned no final answer", episode
                 return "failed", "", error or "it returned an empty response", episode
+            if conv_id and outcome == "failed":
+                return (
+                    "failed",
+                    "",
+                    warm_err or "could not resume previous conversation",
+                    {"prompt": prompt, "steps": captured_steps},
+                )
             # Warm session was busy (concurrent turn) or failed before emitting anything: fall back to one-shot.
             if outcome == "busy":
                 on_thought("Warm agent busy; running parallel Antigravity turn...")

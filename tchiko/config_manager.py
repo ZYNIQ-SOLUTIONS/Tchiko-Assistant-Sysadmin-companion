@@ -284,6 +284,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "llm_acks": False,
         "prefer_tchiko_response_tag": True,
         "speech_path": "local",
+        "gemini_live_duplex_model": "",
+        "gemini_live_model": "",
+        "gemini_tts_model": "",
     },
     "desktop_control": {
         "enabled": True,

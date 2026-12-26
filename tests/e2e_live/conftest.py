@@ -21,24 +21,22 @@ import secrets
 import socket
 import socketserver
 import struct
-import subprocess
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-import config as app_config
 import tchiko.agent_engine as agent_engine_mod
 import tchiko.brain as brain_mod
 import tchiko.chat_sessions as chat_sessions_mod
 import tchiko.config_manager as config_manager_mod
 import tchiko.desktop_agent as desktop_agent_mod
 import tchiko.env_store as env_store_mod
+import tchiko.experiences as experiences_mod
 import tchiko.live_reflection as live_reflection_mod
 import tchiko.live_telemetry as live_telemetry_mod
 import tchiko.noca_live as noca_live_mod
@@ -49,6 +47,7 @@ from tchiko.antigravity_runtime import WarmAgySession
 from tchiko.chat_sessions import PerSessionMem0Store
 from tchiko.config_manager import PROJECT_ROOT, ConfigManager
 from tchiko.desktop_agent import DesktopActionRecorder
+from tchiko.experiences import ExperienceRegistry
 from tchiko.gemini_speech import reset_gemini_speech_backoff
 from tchiko.live_mode import LiveModeController
 from tchiko.live_reflection import maybe_export_jsonl, run_reflection
@@ -121,66 +120,110 @@ def isolated_tchiko_env(
     antigravity_yaml_integrity_guard: Dict[str, Any],
 ) -> Any:
     """Isolate all config, yaml, memory, macros, SQLite DB, env_store, and probe caches per test."""
+    from tchiko.brain import AdaptiveBrain
+
     cfg_path = tmp_path / "settings.json"
     yaml_path = tmp_path / "antigravity.yaml"
     mem_path = tmp_path / "agent_memory.json"
     macros_path = tmp_path / "desktop_macros.json"
     db_path = tmp_path / "chat_sessions.db"
+    audit_path = tmp_path / "audit_log.jsonl"
+    telemetry_path = tmp_path / "live_telemetry.sqlite"
+    semantic_path = tmp_path / "live_semantic.sqlite"
+    brain_knowledge_path = tmp_path / "brain_knowledge.json"
+    brain_history_path = tmp_path / "brain_history.jsonl"
+    reflect_rules_path = tmp_path / "live_reflection_rules.json"
+    reflect_export_path = tmp_path / "live_lora_export.jsonl"
+    screencast_token_path = tmp_path / "screencast_token.txt"
+    experiences_dir = tmp_path / "experiences"
+    rc_pair_path = tmp_path / "rc_pair.json"
+    rc_cert_dir = tmp_path / "rc_cert"
 
     prev_store_dir = env_store_mod.active_store_dir()
-    env_store_mod.bind_store_dir(tmp_path)
-
-    monkeypatch.setattr(config_manager_mod, "CONFIG_PATH", cfg_path)
-    monkeypatch.setattr(config_manager_mod, "ANTIGRAVITY_YAML_PATH", yaml_path)
-    monkeypatch.setattr(agent_engine_mod, "MEMORY_FILE", mem_path)
-    monkeypatch.setattr(desktop_agent_mod, "MACROS_PATH", macros_path)
-    monkeypatch.setattr(chat_sessions_mod, "CHAT_DB_PATH", db_path)
-
-    # Also patch default-argument bindings so zero-arg instantiations stay isolated.
-    from tchiko.brain import AdaptiveBrain
-
     orig_cfg_defaults = ConfigManager.__init__.__defaults__
     orig_rec_defaults = DesktopActionRecorder.__init__.__defaults__
     orig_mem0_defaults = PerSessionMem0Store.__init__.__defaults__
     orig_brain_defaults = AdaptiveBrain.__init__.__defaults__
-    ConfigManager.__init__.__defaults__ = (cfg_path,)
-    DesktopActionRecorder.__init__.__defaults__ = (macros_path,)
-    PerSessionMem0Store.__init__.__defaults__ = (db_path, True)
-    AdaptiveBrain.__init__.__defaults__ = (
-        None,
-        None,
-        None,
-        tmp_path / "brain_knowledge.json",
-        tmp_path / "brain_history.jsonl",
-        db_path,
-        tmp_path / "audit_log.jsonl",
-        mem_path,
-        macros_path,
-    )
-
-    monkeypatch.setenv("TCHIKO_LIVE_GEMINI_SPEECH", "0")
-    for var in (
-        "TCHIKO_LIVE_NOCA",
-        "TCHIKO_NOCA_BIN",
-        "TCHIKO_NOCA_SANDBOX",
-        "TCHIKO_STT_URL",
-        "TCHIKO_SPEACHES_URL",
-        "TCHIKO_TTS_URL",
-        "VLLM_BASE_URL",
-        "OPENAI_BASE_URL",
-        "OLLAMA_HOST",
-        "GEMINI_API_KEY",
-        "TCHIKO_SILERO_ONNX",
-        "TCHIKO_SHERPA_MODEL_DIR",
-        "TCHIKO_VOICE_SAMPLE",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    invalidate_model_probe_cache()
-    invalidate_noca_probe_cache()
-    reset_gemini_speech_backoff()
+    orig_tel_defaults = LiveTelemetryStore.__init__.__defaults__
+    orig_sem_defaults = SemanticMemory.__init__.__defaults__
+    orig_screen_defaults = LiveScreenStream.__init__.__defaults__
+    orig_exp_defaults = ExperienceRegistry.__init__.__defaults__
+    orig_export_defaults = maybe_export_jsonl.__defaults__
+    orig_refl_kwdefaults = dict(run_reflection.__kwdefaults__ or {})
 
     try:
+        env_store_mod.bind_store_dir(tmp_path)
+        env_store_mod.reset_store_cache()
+
+        monkeypatch.setattr(config_manager_mod, "CONFIG_PATH", cfg_path)
+        monkeypatch.setattr(config_manager_mod, "ANTIGRAVITY_YAML_PATH", yaml_path)
+        monkeypatch.setattr(agent_engine_mod, "MEMORY_FILE", mem_path)
+        monkeypatch.setattr(agent_engine_mod, "CHAT_DB_PATH", db_path)
+        monkeypatch.setattr(agent_engine_mod, "EXPERIENCES_DIR", experiences_dir)
+        monkeypatch.setattr(experiences_mod, "EXPERIENCES_DIR", experiences_dir)
+        monkeypatch.setattr(RemoteControlService, "DEFAULT_PAIR_STORE_PATH", rc_pair_path)
+        monkeypatch.setattr(RemoteControlService, "DEFAULT_CERT_DIR", rc_cert_dir)
+        monkeypatch.setattr(desktop_agent_mod, "MACROS_PATH", macros_path)
+        monkeypatch.setattr(chat_sessions_mod, "CHAT_DB_PATH", db_path)
+        monkeypatch.setattr(system_tools_mod, "AUDIT_LOG_PATH", audit_path)
+        monkeypatch.setattr(live_telemetry_mod, "DEFAULT_DB_PATH", telemetry_path)
+        monkeypatch.setattr(semantic_memory_mod, "DEFAULT_MEM_PATH", semantic_path)
+        monkeypatch.setattr(live_reflection_mod, "DEFAULT_RULES", reflect_rules_path)
+        monkeypatch.setattr(live_reflection_mod, "DEFAULT_EXPORT", reflect_export_path)
+        monkeypatch.setattr(screen_stream_mod, "RESTORE_TOKEN_PATH", screencast_token_path)
+        monkeypatch.setattr(brain_mod, "BRAIN_KNOWLEDGE_PATH", brain_knowledge_path)
+        monkeypatch.setattr(brain_mod, "BRAIN_HISTORY_PATH", brain_history_path)
+        monkeypatch.setattr(brain_mod, "DEFAULT_AUDIT_LOG_PATH", audit_path)
+        monkeypatch.setattr(brain_mod, "DEFAULT_MEMORY_PATH", mem_path)
+        monkeypatch.setattr(brain_mod, "DEFAULT_CHAT_DB_PATH", db_path)
+        monkeypatch.setattr(brain_mod, "DEFAULT_MACROS_PATH", macros_path)
+
+        # Also patch default-argument bindings so zero-arg instantiations stay isolated.
+        ConfigManager.__init__.__defaults__ = (cfg_path,)
+        DesktopActionRecorder.__init__.__defaults__ = (macros_path,)
+        PerSessionMem0Store.__init__.__defaults__ = (db_path, True)
+        AdaptiveBrain.__init__.__defaults__ = (
+            None,
+            None,
+            None,
+            brain_knowledge_path,
+            brain_history_path,
+            db_path,
+            audit_path,
+            mem_path,
+            macros_path,
+        )
+        LiveTelemetryStore.__init__.__defaults__ = (telemetry_path,)
+        SemanticMemory.__init__.__defaults__ = (semantic_path,)
+        LiveScreenStream.__init__.__defaults__ = (960, 72, screencast_token_path, None)
+        ExperienceRegistry.__init__.__defaults__ = (experiences_dir, None, True)
+        maybe_export_jsonl.__defaults__ = (reflect_export_path,)
+        if run_reflection.__kwdefaults__ is not None:
+            run_reflection.__kwdefaults__["rules_path"] = reflect_rules_path
+            run_reflection.__kwdefaults__["export_path"] = reflect_export_path
+
+        monkeypatch.setenv("TCHIKO_LIVE_GEMINI_SPEECH", "0")
+        for var in (
+            "TCHIKO_LIVE_NOCA",
+            "TCHIKO_NOCA_BIN",
+            "TCHIKO_NOCA_SANDBOX",
+            "TCHIKO_STT_URL",
+            "TCHIKO_SPEACHES_URL",
+            "TCHIKO_TTS_URL",
+            "VLLM_BASE_URL",
+            "OPENAI_BASE_URL",
+            "OLLAMA_HOST",
+            "GEMINI_API_KEY",
+            "TCHIKO_SILERO_ONNX",
+            "TCHIKO_SHERPA_MODEL_DIR",
+            "TCHIKO_VOICE_SAMPLE",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        invalidate_model_probe_cache()
+        invalidate_noca_probe_cache()
+        reset_gemini_speech_backoff()
+
         yield {
             "tmp_path": tmp_path,
             "config_path": cfg_path,
@@ -188,13 +231,27 @@ def isolated_tchiko_env(
             "memory_path": mem_path,
             "macros_path": macros_path,
             "db_path": db_path,
+            "audit_log_path": audit_path,
+            "telemetry_path": telemetry_path,
+            "semantic_path": semantic_path,
+            "experiences_dir": experiences_dir,
+            "rc_pair_path": rc_pair_path,
         }
     finally:
-        ConfigManager.__init__.__defaults__ = orig_cfg_defaults
-        DesktopActionRecorder.__init__.__defaults__ = orig_rec_defaults
-        PerSessionMem0Store.__init__.__defaults__ = orig_mem0_defaults
+        if run_reflection.__kwdefaults__ is not None:
+            run_reflection.__kwdefaults__.clear()
+            run_reflection.__kwdefaults__.update(orig_refl_kwdefaults)
+        maybe_export_jsonl.__defaults__ = orig_export_defaults
+        ExperienceRegistry.__init__.__defaults__ = orig_exp_defaults
+        LiveScreenStream.__init__.__defaults__ = orig_screen_defaults
+        SemanticMemory.__init__.__defaults__ = orig_sem_defaults
+        LiveTelemetryStore.__init__.__defaults__ = orig_tel_defaults
         AdaptiveBrain.__init__.__defaults__ = orig_brain_defaults
+        PerSessionMem0Store.__init__.__defaults__ = orig_mem0_defaults
+        DesktopActionRecorder.__init__.__defaults__ = orig_rec_defaults
+        ConfigManager.__init__.__defaults__ = orig_cfg_defaults
         env_store_mod.bind_store_dir(prev_store_dir)
+        env_store_mod.reset_store_cache()
         invalidate_model_probe_cache()
         invalidate_noca_probe_cache()
         reset_gemini_speech_backoff()
@@ -944,7 +1001,7 @@ def desktop_live_harness(isolated_tchiko_env: Dict[str, Any], fake_agy_factory: 
     cfg.data.setdefault("learning", {})["brain_auto_consolidate"] = False
     cfg.save(notify=False)
 
-    toolkit = LinuxSystemToolkit(cfg)
+    toolkit = LinuxSystemToolkit(cfg, audit_log_path=isolated_tchiko_env["audit_log_path"])
     engine = TchikoAgentEngine(cfg, toolkit, experiences_dir=tmp_path / "experiences")
     engine.agy_bin = str(fake_agy_bin)
     engine._warm_agy = WarmAgySession(popen_factory=fake_agy_factory, event_idle_timeout_sec=30.0)
@@ -1047,10 +1104,11 @@ def desktop_live_harness(isolated_tchiko_env: Dict[str, Any], fake_agy_factory: 
 
         live_mode.upgrade = LiveUpgradeRuntime(
             cfg,
-            telemetry_path=tmp_path / "telemetry.jsonl",
-            memory_path=tmp_path / "semantic_mem",
+            telemetry_path=isolated_tchiko_env["telemetry_path"],
+            memory_path=isolated_tchiko_env["semantic_path"],
         )
         live_mode.upgrade.desktop_agent = engine.desktop_agent
+        engine.desktop_agent.live_upgrade = live_mode.upgrade
         voice_engine.live_upgrade = live_mode.upgrade
         voice_engine.speech_timer = live_mode.upgrade.speech_timer
 

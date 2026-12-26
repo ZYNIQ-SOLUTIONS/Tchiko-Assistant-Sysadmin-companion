@@ -282,7 +282,7 @@ ensure_local_services() {
     elif [ "$start_servers" -ne 1 ]; then
         echo "[check] stt weights cached for ibm-granite/granite-speech-5.0-470m-turboctc; server is not running on :8002."
     elif command -v granite-stt-server >/dev/null 2>&1; then
-        if check_gpu_budget stt 12; then
+        if check_gpu_budget stt 8; then
             start_logged live-stt env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
                 granite-stt-server --model "ibm-granite/granite-speech-5.0-470m-turboctc" --host 127.0.0.1 --port 8002
         fi
@@ -315,7 +315,7 @@ ensure_local_services() {
     # Right-sized VRAM budgets + --enforce-eager --max-model-len 2048 so
     # LFM2.5-VL-3B (5.83 GiB weights) and SmolVLM2 (0.49 GiB) fit alongside TTS.
     start_vllm_if_cached vlm 8004 "LiquidAI/LFM2.5-VL-3B" 45 --max-model-len 2048 --enforce-eager --enable-prefix-caching
-    start_vllm_if_cached verify 8005 "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" 15 --max-model-len 2048 --enforce-eager
+    start_vllm_if_cached verify 8005 "HuggingFaceTB/SmolVLM2-256M-Video-Instruct" 10 --max-model-len 2048 --enforce-eager
 }
 
 CHECK_ONLY=0

@@ -143,6 +143,9 @@ class ActiveClient:
 class RemoteControlService:
     """Thread-safe controller owning the HTTPS/WSS server, pairing state, and engine bridge."""
 
+    DEFAULT_PAIR_STORE_PATH = PROJECT_ROOT / "config" / "rc_pair.json"
+    DEFAULT_CERT_DIR = Path.home() / ".config" / "tchiko"
+
     def __init__(
         self,
         config: ConfigManager,
@@ -181,8 +184,8 @@ class RemoteControlService:
         else:
             self.tunnel_local_port = None
         self.static_dir = static_dir or (PROJECT_ROOT / "rc")
-        self.pair_store_path = pair_store_path or (PROJECT_ROOT / "config" / "rc_pair.json")
-        self.cert_dir = cert_dir or (Path.home() / ".config" / "tchiko")
+        self.pair_store_path = pair_store_path or self.DEFAULT_PAIR_STORE_PATH
+        self.cert_dir = cert_dir or self.DEFAULT_CERT_DIR
 
         self._on_status_change = on_status_change
         self._on_remote_mood = on_remote_mood
@@ -1694,7 +1697,7 @@ class RemoteControlService:
                 utterance_id=uid,
                 tts_epoch=my_epoch,
                 speak_on_host=speak_on_host,
-                live_direct=use_direct,
+                live_direct=(True if is_matched else use_direct),
                 wants_brief=wants_brief,
                 confirmed_destructive=confirmed_destructive,
             )
@@ -1987,6 +1990,7 @@ class RemoteControlService:
             return
 
         if mtype == "live_mode_toggle":
+            self._last_rc_utterance_gen = 0
             _ve, lm = self._ensure_voice_and_live()
             if "enabled" in msg:
                 want = bool(msg.get("enabled"))
@@ -2082,7 +2086,11 @@ class RemoteControlService:
 
         if mtype == "live_screen_input":
             act_payload = msg.get("input") if isinstance(msg.get("input"), dict) else msg
-            ok_in, detail_in = await asyncio.to_thread(self.engine.desktop_agent.execute_remote_input, act_payload)
+            _c_gate, kill_sw, _up = self._live_guardrails()
+            if getattr(kill_sw, "tripped", False):
+                ok_in, detail_in = False, "Live mode kill-switch is active."
+            else:
+                ok_in, detail_in = await asyncio.to_thread(self.engine.desktop_agent.execute_remote_input, act_payload)
             if ok_in:
                 ts = _now_hms()
                 self._activity.append({"ts": ts, "kind": "tool", "text": f"rc_live_input  {detail_in}"})
@@ -2151,7 +2159,11 @@ class RemoteControlService:
             return
 
         eff_live_direct = (
-            (should_use_direct_live_fast_path(self.config.data, prompt) if from_live_voice else False)
+            (
+                (matched_live_desktop_command(prompt) or should_use_direct_live_fast_path(self.config.data, prompt))
+                if from_live_voice
+                else False
+            )
             if live_direct is None
             else bool(live_direct)
         )
@@ -2484,6 +2496,9 @@ class RemoteControlService:
                 vc["backend"] = vp["backend"]
             if vp.get("speech_path") in ("local", "gemini"):
                 vc["speech_path"] = str(vp["speech_path"])
+            for gkey in ("gemini_live_duplex_model", "gemini_live_model", "gemini_tts_model"):
+                if gkey in vp and isinstance(vp[gkey], str):
+                    vc[gkey] = vp[gkey].strip()[:120]
             if vp.get("model") in VOICE_MODELS:
                 vc["model"] = vp["model"]
             valid_voices = {k for k, _lbl in VOICE_CHOICES}
@@ -2528,6 +2543,8 @@ class RemoteControlService:
         # Start/stop the attached controller even when Tchiko Desktop owns it.
         # Desktop also reacts to the config notify; LiveModeController.start/stop
         # are idempotent if the other path already applied the same flag.
+        if live_enabled_patch is not None:
+            self._last_rc_utterance_gen = 0
         if live_enabled_patch is not None and self._live_mode is not None:
             if live_enabled_patch and not self._live_mode.is_active:
                 threading.Thread(target=self._live_mode.start, daemon=True).start()
@@ -2616,6 +2633,9 @@ class RemoteControlService:
                 "enabled": live_on,
                 "backend": str(vc.get("backend") or "auto"),
                 "speech_path": str(vc.get("speech_path") or "local"),
+                "gemini_live_duplex_model": str(vc.get("gemini_live_duplex_model") or ""),
+                "gemini_live_model": str(vc.get("gemini_live_model") or ""),
+                "gemini_tts_model": str(vc.get("gemini_tts_model") or ""),
                 "model": str(vc.get("model") or "ibm-granite/granite-speech-5.0-470m-turboctc"),
                 "voice": str(vc.get("voice") or "female-american-english"),
                 "vllm_tts_url": configured_vllm_tts_url(vc),

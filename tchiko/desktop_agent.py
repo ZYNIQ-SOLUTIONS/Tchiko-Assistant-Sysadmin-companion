@@ -1815,6 +1815,8 @@ class DesktopVisionAgent:
 
     def execute_remote_input(self, act: Dict[str, Any]) -> Tuple[bool, str]:
         """Execute a direct pointer/keyboard action from Tchiko RC Live Mode (respects RBAC)."""
+        if self._kill_tripped():
+            return False, "Live mode kill-switch is active."
         if not self.config.can_execute_capability("desktop_automation"):
             return (
                 False,

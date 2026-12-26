@@ -89,6 +89,7 @@ class TchikoSettingsWindow(Gtk.Window):
         self._updating_ui = False
         self._installing_cf = False
         self._cf_probe_pending = False
+        self._live_probe_pending = False
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
         self._nav_buttons: Dict[str, Gtk.RadioButton] = {}
@@ -515,9 +516,24 @@ class TchikoSettingsWindow(Gtk.Window):
         self._row(
             voice,
             "Speech path",
-            "Gemini speech uses gemini-transcribe-1 and gemini-3.8-flash-lite-tts when GEMINI_API_KEY is already in the environment",
+            "Gemini speech uses the configured Gemini models below when GEMINI_API_KEY is stored or in .env",
             self.speech_path_combo,
         )
+        self.gemini_live_duplex_entry = Gtk.Entry()
+        self.gemini_live_duplex_entry.set_placeholder_text("gemini-live-duplex-1 (MODEL_GEMINI_LIVE_DUPLEX)")
+        self.gemini_live_duplex_entry.set_width_chars(28)
+        self.gemini_live_duplex_entry.connect("changed", self._on_field_changed)
+        self._row(voice, "Gemini Live Duplex model", "Full-duplex Live model (`MODEL_GEMINI_LIVE_DUPLEX`)", self.gemini_live_duplex_entry)
+        self.gemini_live_entry = Gtk.Entry()
+        self.gemini_live_entry.set_placeholder_text("gemini-live-1 (MODEL_GEMINI_LIVE)")
+        self.gemini_live_entry.set_width_chars(28)
+        self.gemini_live_entry.connect("changed", self._on_field_changed)
+        self._row(voice, "Gemini Live model", "Realtime Live model (`MODEL_GEMINI_LIVE`)", self.gemini_live_entry)
+        self.gemini_tts_entry = Gtk.Entry()
+        self.gemini_tts_entry.set_placeholder_text("gemini-2.5-flash-preview-tts (MODEL_GEMINI_TTS)")
+        self.gemini_tts_entry.set_width_chars(28)
+        self.gemini_tts_entry.connect("changed", self._on_field_changed)
+        self._row(voice, "Gemini TTS model", "Speech synthesis model (`MODEL_GEMINI_TTS`)", self.gemini_tts_entry)
         self.vllm_tts_url_entry = Gtk.Entry()
         self.vllm_tts_url_entry.set_placeholder_text("http://127.0.0.1:8003 (CosyVoice3 /v1/audio/speech)")
         self.vllm_tts_url_entry.set_width_chars(28)
@@ -608,6 +624,8 @@ class TchikoSettingsWindow(Gtk.Window):
             child.show_all()
         if page_id == "remote":
             self._refresh_cf_binary_status()
+        elif page_id == "live":
+            self._refresh_live_service_choices()
         self.stack.set_visible_child_name(page_id)
 
     def _build_remote_page(self) -> Gtk.Widget:
@@ -733,6 +751,155 @@ class TchikoSettingsWindow(Gtk.Window):
             "utilities-terminal-symbolic",
         )
         return page
+
+    def _replace_combo_choices(
+        self,
+        combo: Gtk.ComboBoxText,
+        choices: List[Tuple[str, str]],
+        preferred_id: Optional[str] = None,
+    ) -> None:
+        current = preferred_id or combo.get_active_id() or ""
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            combo.remove_all()
+            ids = []
+            for cid, text in choices:
+                combo.append(cid, text)
+                ids.append(cid)
+            if current in ids:
+                combo.set_active_id(current)
+            elif ids:
+                combo.set_active_id(ids[0])
+        finally:
+            self._updating_ui = prev_updating
+
+    def _refresh_live_service_choices(self) -> None:
+        """Probe running local services and optional APIs off the GTK thread."""
+        if self._live_probe_pending:
+            return
+        self._live_probe_pending = True
+        data = dict(self.config.data or {})
+        voice_cfg = dict(data.get("voice") or {})
+        dc_cfg = dict(data.get("desktop_control") or {})
+        stt_url = str(voice_cfg.get("stt_base_url") or "http://127.0.0.1:8002").rstrip("/")
+        tts_url = str(voice_cfg.get("tts_base_url") or "http://127.0.0.1:8003").rstrip("/")
+        vlm_url = str(dc_cfg.get("vlm_base_url") or "http://127.0.0.1:8004").rstrip("/")
+
+        def _fetch_model_ids(base_url: str, path: str = "/v1/models") -> List[str]:
+            import json
+            import urllib.request
+
+            try:
+                req = urllib.request.Request(f"{base_url}{path}", method="GET")
+                with urllib.request.urlopen(req, timeout=0.5) as resp:
+                    if resp.status != 200:
+                        return []
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception:
+                return []
+            if path == "/api/tags":
+                items = payload.get("models") if isinstance(payload, dict) else []
+                return [str(m.get("name") or "").strip() for m in (items or []) if isinstance(m, dict) and m.get("name")]
+            items = payload.get("data") if isinstance(payload, dict) else []
+            return [str(m.get("id") or "").strip() for m in (items or []) if isinstance(m, dict) and m.get("id")]
+
+        def _worker() -> None:
+            from .gemini_speech import gemini_api_key
+            from .noca_live import probe_noca_runtime
+
+            stt_models = _fetch_model_ids(stt_url)
+            tts_models = _fetch_model_ids(tts_url)
+            vlm_models = _fetch_model_ids(vlm_url)
+            ollama_models = _fetch_model_ids("http://127.0.0.1:11434", "/api/tags")
+            try:
+                gemini_ready = bool(gemini_api_key())
+            except Exception:
+                gemini_ready = False
+            try:
+                noca_info = probe_noca_runtime(use_cache=True)
+                noca_ready = bool(noca_info.get("ready"))
+            except Exception:
+                noca_ready = False
+
+            result = {
+                "stt_models": stt_models,
+                "tts_models": tts_models,
+                "vlm_models": vlm_models,
+                "ollama_up": bool(ollama_models),
+                "gemini_ready": gemini_ready,
+                "noca_ready": noca_ready,
+            }
+            GLib.idle_add(self._apply_live_service_choices, result)
+
+        threading.Thread(target=_worker, daemon=True, name="tchiko-live-choices-probe").start()
+
+    def _apply_live_service_choices(self, state: Dict[str, Any]) -> bool:
+        self._live_probe_pending = False
+        if self.voice_backend_combo.get_parent() is None:
+            return False
+
+        voice_cfg = self.config.data.get("voice") or {}
+        live_cfg = self.config.data.get("live_mode") or {}
+        dc_cfg = self.config.data.get("desktop_control") or {}
+
+        stt_models: List[str] = list(state.get("stt_models") or [])
+        tts_models: List[str] = list(state.get("tts_models") or [])
+        vlm_models: List[str] = list(state.get("vlm_models") or [])
+        ollama_up = bool(state.get("ollama_up"))
+        gemini_ready = bool(state.get("gemini_ready"))
+        noca_ready = bool(state.get("noca_ready"))
+        local_live_up = bool(stt_models or tts_models)
+
+        backend_choices: List[Tuple[str, str]] = [("auto", "Auto (Follow Local AI Backend)")]
+        if local_live_up:
+            backend_choices.append(("vllm", "vLLM (OpenAI API + local TTS)"))
+        if ollama_up:
+            backend_choices.append(("ollama", "Legacy Ollama (lfm3-audio:2b)"))
+        self._replace_combo_choices(
+            self.voice_backend_combo,
+            backend_choices,
+            str(voice_cfg.get("backend") or "auto"),
+        )
+
+        cmd_choices: List[Tuple[str, str]] = [("current", "Current matcher and agent")]
+        if noca_ready:
+            cmd_choices.append(("noca", "NVIDIA NOCA (unmatched tasks)"))
+        self._replace_combo_choices(
+            self.live_command_path_combo,
+            cmd_choices,
+            str(live_cfg.get("command_path") or "current"),
+        )
+
+        speech_choices: List[Tuple[str, str]] = []
+        if local_live_up or not gemini_ready:
+            speech_choices.append(("local", "Local STT and TTS"))
+        if gemini_ready:
+            speech_choices.append(("gemini", "Gemini STT and TTS"))
+        self._replace_combo_choices(
+            self.speech_path_combo,
+            speech_choices,
+            str(voice_cfg.get("speech_path") or "local"),
+        )
+
+        stt_choices: List[Tuple[str, str]] = [(m, m) for m in stt_models]
+        if not stt_choices:
+            stt_choices = [("", "No healthy STT server running")]
+        self._replace_combo_choices(
+            self.voice_model_combo,
+            stt_choices,
+            str(voice_cfg.get("stt_model") or voice_cfg.get("model") or ""),
+        )
+
+        vlm_choices: List[Tuple[str, str]] = [(m, m) for m in vlm_models]
+        if not vlm_choices:
+            vlm_choices = [("", "No healthy VLM server running")]
+        self._replace_combo_choices(
+            self.vision_model_combo,
+            vlm_choices,
+            str(dc_cfg.get("vllm_vision_model") or dc_cfg.get("vision_model") or ""),
+        )
+        return False
 
     def _refresh_cf_binary_status(self) -> None:
         if self._cf_probe_pending:
@@ -956,6 +1123,14 @@ class TchikoSettingsWindow(Gtk.Window):
             if speech_path not in ("local", "gemini"):
                 speech_path = "local"
             self.speech_path_combo.set_active_id(speech_path)
+            for entry, key in (
+                (self.gemini_live_duplex_entry, "gemini_live_duplex_model"),
+                (self.gemini_live_entry, "gemini_live_model"),
+                (self.gemini_tts_entry, "gemini_tts_model"),
+            ):
+                val = str(voice_cfg.get(key) or "")
+                if entry.get_text() != val:
+                    entry.set_text(val)
             saved_vtts = str(voice_cfg.get("vllm_tts_base_url", ""))
             if self.vllm_tts_url_entry.get_text() != saved_vtts:
                 self.vllm_tts_url_entry.set_text(saved_vtts)
@@ -1158,6 +1333,9 @@ class TchikoSettingsWindow(Gtk.Window):
         self.voice_done_switch.set_sensitive(not silent_actions)
         speech_path = self.speech_path_combo.get_active_id() or "local"
         voice_cfg["speech_path"] = speech_path if speech_path in ("local", "gemini") else "local"
+        voice_cfg["gemini_live_duplex_model"] = self.gemini_live_duplex_entry.get_text().strip()
+        voice_cfg["gemini_live_model"] = self.gemini_live_entry.get_text().strip()
+        voice_cfg["gemini_tts_model"] = self.gemini_tts_entry.get_text().strip()
         voice_cfg["vllm_tts_base_url"] = self.vllm_tts_url_entry.get_text().strip()
         voice_cfg["vllm_tts_url"] = voice_cfg["vllm_tts_base_url"]
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"

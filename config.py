@@ -17,6 +17,9 @@ DISPLAY = os.environ.get("DISPLAY", ":0")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 TCHIKO_LIVE_GEMINI_SPEECH = os.environ.get("TCHIKO_LIVE_GEMINI_SPEECH", "0")
+MODEL_GEMINI_LIVE_DUPLEX = os.environ.get("MODEL_GEMINI_LIVE_DUPLEX", "")
+MODEL_GEMINI_LIVE = os.environ.get("MODEL_GEMINI_LIVE", "")
+MODEL_GEMINI_TTS = os.environ.get("MODEL_GEMINI_TTS", "")
 
 
 def set_defaults() -> None:

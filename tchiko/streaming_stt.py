@@ -371,6 +371,7 @@ class _MiniWebSocket:
         self._sock: Optional[socket.socket] = None
         self._closed = False
         self.session_initialized = False
+        self._rx_buf = bytearray()
 
     def connect(self) -> None:
         parsed = urlparse(self.url)
@@ -402,16 +403,18 @@ class _MiniWebSocket:
                 raw.close()
                 raise ConnectionError("websocket handshake closed")
             buf += chunk
-        status = buf.split(b"\r\n", 1)[0]
+        head, _sep, rest = buf.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0]
         if b"101" not in status:
             raw.close()
             raise ConnectionError(f"websocket upgrade failed: {status!r}")
+        self._rx_buf = bytearray(rest)
         self._sock = raw
         self._closed = False
 
     def is_alive(self) -> bool:
         sock = self._sock
-        if sock is None or self._closed:
+        if sock is None or self._closed or self._rx_buf:
             return False
         try:
             if sock.fileno() == -1:
@@ -425,6 +428,7 @@ class _MiniWebSocket:
             return False
 
     def _close_socket_quietly(self) -> None:
+        self._rx_buf.clear()
         sock = self._sock
         self._sock = None
         if sock is not None:
@@ -524,16 +528,19 @@ class _MiniWebSocket:
         sock.sendall(bytes(header) + masked)
 
     def _recv_exact(self, n: int) -> bytes:
+        if n <= 0:
+            return b""
         sock = self._sock
         if sock is None:
             raise ConnectionError("websocket closed")
-        buf = b""
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
+        while len(self._rx_buf) < n:
+            chunk = sock.recv(max(4096, n - len(self._rx_buf)))
             if not chunk:
                 raise ConnectionError("websocket closed")
-            buf += chunk
-        return buf
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
 
     def _recv_frame(self) -> Tuple[int, bytes]:
         hdr = self._recv_exact(2)
@@ -729,13 +736,19 @@ def _transcribe_realtime_with_status(
                 if raw_text:
                     delta_accum += raw_text
                 if text and on_partial is not None:
-                    on_partial(text)
+                    try:
+                        on_partial(text)
+                    except Exception:
+                        _log.debug("realtime on_partial callback failed", exc_info=True)
                 continue
             if "partial" in kind:
                 if text:
                     last_partial = text
                     if on_partial is not None:
-                        on_partial(text)
+                        try:
+                            on_partial(text)
+                        except Exception:
+                            _log.debug("realtime on_partial callback failed", exc_info=True)
                 continue
             if not text:
                 continue
@@ -781,27 +794,27 @@ def transcribe_realtime(
 _ORIG_TRANSCRIBE_REALTIME = transcribe_realtime
 
 
-def transcribe_live(
+def transcribe_live_with_status(
     wav_bytes: bytes,
     config_data: Optional[Dict[str, Any]] = None,
     *,
     timeout: int = 30,
     on_partial: Optional[Callable[[str], None]] = None,
-) -> Optional[str]:
-    """Transcribe with the live STT runtime, preferring realtime when selected."""
+) -> Tuple[Optional[str], bool]:
+    """Transcribe with the live STT runtime, returning ``(text, healthy_empty)``."""
     sherpa_text = transcribe_sherpa_onnx(wav_bytes, config_data)
     if sherpa_text:
-        return sherpa_text
+        return sherpa_text, False
 
     tried_bases: set[str] = set()
     max_attempts = max(1, len(stt_base_urls(config_data)))
     for _ in range(max_attempts):
         target = pick_stt_target(config_data)
         if target is None:
-            return None
+            return None, False
         base, model, mode = target
         if base in tried_bases:
-            return None
+            return None, False
         tried_bases.add(base)
 
         realtime_failed = False
@@ -826,7 +839,7 @@ def transcribe_live(
                 )
                 realtime_failed = rt_text is None
             if rt_text:
-                return rt_text
+                return rt_text, False
 
         if transcribe_wav_vllm is _ORIG_TRANSCRIBE_WAV_VLLM:
             text, vllm_failed = _transcribe_wav_vllm_with_status(
@@ -849,13 +862,33 @@ def transcribe_live(
             vllm_failed = text is None
 
         if text:
-            return text
+            return text, False
         if not vllm_failed or (mode == "realtime" and not realtime_failed):
             # Healthy server returned empty text (silence / non-speech).
-            return None
+            return None, True
         store_probe_failure("stt", base, cooldown_sec=8.0)
         close_realtime_ws_pool(base)
-    return None
+    return None, False
+
+
+def transcribe_live(
+    wav_bytes: bytes,
+    config_data: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: int = 30,
+    on_partial: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """Transcribe with the live STT runtime, preferring realtime when selected."""
+    text, _healthy_empty = transcribe_live_with_status(
+        wav_bytes,
+        config_data,
+        timeout=timeout,
+        on_partial=on_partial,
+    )
+    return text
+
+
+_ORIG_TRANSCRIBE_LIVE = transcribe_live
 
 
 def iter_partial_windows(pcm: bytes, sample_rate: int = 16000, window_ms: int = 480) -> Iterator[bytes]:

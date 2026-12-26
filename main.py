@@ -1405,7 +1405,7 @@ class TchikoApplication:
                                 ):
                                     self._release_unowned_early_start(upgrade_rt, turn_id)
                                     return
-                            self._release_unowned_early_start(upgrade_rt, turn_id)
+                            self._release_unowned_early_start(upgrade_rt, turn_id, cancel=True)
                         except Exception:
                             _log.debug("speech-to-action planner mark failed", exc_info=True)
                             self._release_unowned_early_start(upgrade_rt, turn_id)
@@ -1770,7 +1770,9 @@ class TchikoApplication:
         self._early_owner_seq = int(getattr(early, "fired_seq", 0) or 0)
         self._early_owner_gen = int(turn_gen or 0)
 
-    def _release_unowned_early_start(self, upgrade: object, turn_id: Optional[int]) -> None:
+    def _release_unowned_early_start(
+        self, upgrade: object, turn_id: Optional[int], *, cancel: bool = False
+    ) -> None:
         """Clear a leftover fired plan unless a newer desktop turn already owns it.
 
         Casual talk does not claim the plan. A superseded desktop run can therefore
@@ -1789,6 +1791,17 @@ class TchikoApplication:
         owned_gen = int(getattr(self, "_early_owner_gen", 0) or 0)
         if current_gen > owned_gen:
             return
+        if cancel:
+            wait_fn = getattr(upgrade.early, "wait_for_runner", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn()
+                except Exception:
+                    _log.debug("early-start wait_for_runner failed", exc_info=True)
+            try:
+                upgrade.early.cancel_fired()
+            except Exception:
+                _log.debug("early-start cancel_fired failed", exc_info=True)
         try:
             upgrade.early.reset()
         except Exception:
@@ -1876,7 +1889,7 @@ class TchikoApplication:
         except Exception:
             _log.debug("covered early-start completion failed", exc_info=True)
         finally:
-            self._release_unowned_early_start(upgrade, turn_id)
+            self._release_unowned_early_start(upgrade, turn_id, cancel=False)
 
     def _run_matched_live_desktop(
         self,
@@ -1920,6 +1933,9 @@ class TchikoApplication:
                         return
                 fired_gen = int(getattr(upgrade.early, "fired_gen", 0) or 0)
                 if fired_gen <= int(turn_gen or 0):
+                    wait_fn = getattr(upgrade.early, "wait_for_runner", None)
+                    if callable(wait_fn):
+                        wait_fn()
                     upgrade.early.cancel_fired()
             except Exception:
                 _log.debug("early-start cancel before matched run_goal failed", exc_info=True)

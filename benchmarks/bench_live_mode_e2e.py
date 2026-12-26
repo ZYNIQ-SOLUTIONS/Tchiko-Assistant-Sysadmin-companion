@@ -176,7 +176,10 @@ def _build_wav_tone(duration_ms: int = 120, sample_rate: int = 16000) -> bytes:
 @contextmanager
 def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
     """Isolate all mutable configs, YAML, DBs, env_store, env vars, and probe caches."""
+    from tchiko import experiences as experiences_mod
     from tchiko.brain import AdaptiveBrain
+    from tchiko.experiences import ExperienceRegistry
+    from tchiko.remote.service import RemoteControlService
 
     agy_before = _sha256_file(_ANTIGRAVITY_YAML_FILE)
     settings_before = _sha256_file(_SETTINGS_JSON_FILE)
@@ -186,31 +189,15 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
         "TCHIKO_TTS_URL": os.environ.get("TCHIKO_TTS_URL", ""),
     }
 
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="tchiko_bench_e2e_")
-    tmp_path = Path(tmp_ctx.name)
-
-    cfg_path = tmp_path / "settings.json"
-    yaml_path = tmp_path / "antigravity.yaml"
-    mem_path = tmp_path / "agent_memory.json"
-    macros_path = tmp_path / "desktop_macros.json"
-    db_path = tmp_path / "chat_sessions.db"
-    audit_path = tmp_path / "audit_log.jsonl"
-    telemetry_path = tmp_path / "live_telemetry.sqlite"
-    semantic_path = tmp_path / "live_semantic.sqlite"
-    brain_knowledge_path = tmp_path / "brain_knowledge.json"
-    brain_history_path = tmp_path / "brain_history.jsonl"
-    reflect_rules_path = tmp_path / "live_reflection_rules.json"
-    reflect_export_path = tmp_path / "live_lora_export.jsonl"
-    screencast_token_path = tmp_path / "screencast_token.txt"
-
     prev_store_dir = env_store_mod.active_store_dir()
-    env_store_mod.bind_store_dir(tmp_path)
-    env_store_mod.reset_store_cache()
-
     orig_cfg_path = config_manager_mod.CONFIG_PATH
     orig_yaml_path = config_manager_mod.ANTIGRAVITY_YAML_PATH
     orig_mem_file = agent_engine_mod.MEMORY_FILE
     orig_engine_db_path = agent_engine_mod.CHAT_DB_PATH
+    orig_engine_exp_dir = agent_engine_mod.EXPERIENCES_DIR
+    orig_exp_dir = experiences_mod.EXPERIENCES_DIR
+    orig_rc_pair_path = RemoteControlService.DEFAULT_PAIR_STORE_PATH
+    orig_rc_cert_dir = RemoteControlService.DEFAULT_CERT_DIR
     orig_macros_path = desktop_agent_mod.MACROS_PATH
     orig_db_path = chat_sessions_mod.CHAT_DB_PATH
     orig_audit_path = system_tools_mod.AUDIT_LOG_PATH
@@ -228,25 +215,6 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
         brain_mod.DEFAULT_MACROS_PATH,
     )
 
-    config_manager_mod.CONFIG_PATH = cfg_path
-    config_manager_mod.ANTIGRAVITY_YAML_PATH = yaml_path
-    agent_engine_mod.MEMORY_FILE = mem_path
-    agent_engine_mod.CHAT_DB_PATH = db_path
-    desktop_agent_mod.MACROS_PATH = macros_path
-    chat_sessions_mod.CHAT_DB_PATH = db_path
-    system_tools_mod.AUDIT_LOG_PATH = audit_path
-    live_telemetry_mod.DEFAULT_DB_PATH = telemetry_path
-    semantic_memory_mod.DEFAULT_MEM_PATH = semantic_path
-    live_reflection_mod.DEFAULT_RULES = reflect_rules_path
-    live_reflection_mod.DEFAULT_EXPORT = reflect_export_path
-    screen_stream_mod.RESTORE_TOKEN_PATH = screencast_token_path
-    brain_mod.BRAIN_KNOWLEDGE_PATH = brain_knowledge_path
-    brain_mod.BRAIN_HISTORY_PATH = brain_history_path
-    brain_mod.DEFAULT_AUDIT_LOG_PATH = audit_path
-    brain_mod.DEFAULT_MEMORY_PATH = mem_path
-    brain_mod.DEFAULT_CHAT_DB_PATH = db_path
-    brain_mod.DEFAULT_MACROS_PATH = macros_path
-
     orig_cfg_defaults = ConfigManager.__init__.__defaults__
     orig_rec_defaults = DesktopActionRecorder.__init__.__defaults__
     orig_mem0_defaults = PerSessionMem0Store.__init__.__defaults__
@@ -254,46 +222,95 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
     orig_tel_defaults = LiveTelemetryStore.__init__.__defaults__
     orig_sem_defaults = SemanticMemory.__init__.__defaults__
     orig_screen_defaults = LiveScreenStream.__init__.__defaults__
+    orig_exp_defaults = ExperienceRegistry.__init__.__defaults__
     orig_export_defaults = maybe_export_jsonl.__defaults__
     orig_refl_kwdefaults = dict(run_reflection.__kwdefaults__ or {})
-
-    ConfigManager.__init__.__defaults__ = (cfg_path,)
-    DesktopActionRecorder.__init__.__defaults__ = (macros_path,)
-    PerSessionMem0Store.__init__.__defaults__ = (db_path, True)
-    AdaptiveBrain.__init__.__defaults__ = (
-        None,
-        None,
-        None,
-        brain_knowledge_path,
-        brain_history_path,
-        db_path,
-        audit_path,
-        mem_path,
-        macros_path,
-    )
-    LiveTelemetryStore.__init__.__defaults__ = (telemetry_path,)
-    SemanticMemory.__init__.__defaults__ = (semantic_path,)
-    LiveScreenStream.__init__.__defaults__ = (960, 72, screencast_token_path, None)
-    maybe_export_jsonl.__defaults__ = (reflect_export_path,)
-    if run_reflection.__kwdefaults__ is not None:
-        run_reflection.__kwdefaults__["rules_path"] = reflect_rules_path
-        run_reflection.__kwdefaults__["export_path"] = reflect_export_path
 
     saved_env: Dict[str, Optional[str]] = {}
     for k in (*_ENV_SCRUB_KEYS, "TCHIKO_LIVE_GEMINI_SPEECH", "OPENBLAS_NUM_THREADS"):
         saved_env[k] = os.environ.get(k)
 
-    for k in _ENV_SCRUB_KEYS:
-        os.environ.pop(k, None)
-    os.environ["TCHIKO_LIVE_GEMINI_SPEECH"] = "0"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-
-    invalidate_model_probe_cache()
-    invalidate_noca_probe_cache()
-    invalidate_noca_settings_cache()
-    reset_gemini_speech_backoff()
-
+    tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
     try:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="tchiko_bench_e2e_")
+        tmp_path = Path(tmp_ctx.name)
+
+        cfg_path = tmp_path / "settings.json"
+        yaml_path = tmp_path / "antigravity.yaml"
+        mem_path = tmp_path / "agent_memory.json"
+        macros_path = tmp_path / "desktop_macros.json"
+        db_path = tmp_path / "chat_sessions.db"
+        audit_path = tmp_path / "audit_log.jsonl"
+        telemetry_path = tmp_path / "live_telemetry.sqlite"
+        semantic_path = tmp_path / "live_semantic.sqlite"
+        brain_knowledge_path = tmp_path / "brain_knowledge.json"
+        brain_history_path = tmp_path / "brain_history.jsonl"
+        reflect_rules_path = tmp_path / "live_reflection_rules.json"
+        reflect_export_path = tmp_path / "live_lora_export.jsonl"
+        screencast_token_path = tmp_path / "screencast_token.txt"
+        experiences_dir = tmp_path / "experiences"
+        rc_pair_path = tmp_path / "rc_pair.json"
+        rc_cert_dir = tmp_path / "rc_cert"
+
+        env_store_mod.bind_store_dir(tmp_path)
+        env_store_mod.reset_store_cache()
+
+        config_manager_mod.CONFIG_PATH = cfg_path
+        config_manager_mod.ANTIGRAVITY_YAML_PATH = yaml_path
+        agent_engine_mod.MEMORY_FILE = mem_path
+        agent_engine_mod.CHAT_DB_PATH = db_path
+        agent_engine_mod.EXPERIENCES_DIR = experiences_dir
+        experiences_mod.EXPERIENCES_DIR = experiences_dir
+        RemoteControlService.DEFAULT_PAIR_STORE_PATH = rc_pair_path
+        RemoteControlService.DEFAULT_CERT_DIR = rc_cert_dir
+        desktop_agent_mod.MACROS_PATH = macros_path
+        chat_sessions_mod.CHAT_DB_PATH = db_path
+        system_tools_mod.AUDIT_LOG_PATH = audit_path
+        live_telemetry_mod.DEFAULT_DB_PATH = telemetry_path
+        semantic_memory_mod.DEFAULT_MEM_PATH = semantic_path
+        live_reflection_mod.DEFAULT_RULES = reflect_rules_path
+        live_reflection_mod.DEFAULT_EXPORT = reflect_export_path
+        screen_stream_mod.RESTORE_TOKEN_PATH = screencast_token_path
+        brain_mod.BRAIN_KNOWLEDGE_PATH = brain_knowledge_path
+        brain_mod.BRAIN_HISTORY_PATH = brain_history_path
+        brain_mod.DEFAULT_AUDIT_LOG_PATH = audit_path
+        brain_mod.DEFAULT_MEMORY_PATH = mem_path
+        brain_mod.DEFAULT_CHAT_DB_PATH = db_path
+        brain_mod.DEFAULT_MACROS_PATH = macros_path
+
+        ConfigManager.__init__.__defaults__ = (cfg_path,)
+        DesktopActionRecorder.__init__.__defaults__ = (macros_path,)
+        PerSessionMem0Store.__init__.__defaults__ = (db_path, True)
+        AdaptiveBrain.__init__.__defaults__ = (
+            None,
+            None,
+            None,
+            brain_knowledge_path,
+            brain_history_path,
+            db_path,
+            audit_path,
+            mem_path,
+            macros_path,
+        )
+        LiveTelemetryStore.__init__.__defaults__ = (telemetry_path,)
+        SemanticMemory.__init__.__defaults__ = (semantic_path,)
+        LiveScreenStream.__init__.__defaults__ = (960, 72, screencast_token_path, None)
+        ExperienceRegistry.__init__.__defaults__ = (experiences_dir, None, True)
+        maybe_export_jsonl.__defaults__ = (reflect_export_path,)
+        if run_reflection.__kwdefaults__ is not None:
+            run_reflection.__kwdefaults__["rules_path"] = reflect_rules_path
+            run_reflection.__kwdefaults__["export_path"] = reflect_export_path
+
+        for k in _ENV_SCRUB_KEYS:
+            os.environ.pop(k, None)
+        os.environ["TCHIKO_LIVE_GEMINI_SPEECH"] = "0"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
+        invalidate_model_probe_cache()
+        invalidate_noca_probe_cache()
+        invalidate_noca_settings_cache()
+        reset_gemini_speech_backoff()
+
         yield {
             "tmp_path": tmp_path,
             "config_path": cfg_path,
@@ -304,6 +321,8 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
             "audit_log_path": audit_path,
             "telemetry_path": telemetry_path,
             "semantic_path": semantic_path,
+            "experiences_dir": experiences_dir,
+            "rc_pair_path": rc_pair_path,
             "orig_external_urls": orig_external_urls,
             "agy_before": agy_before,
             "settings_before": settings_before,
@@ -319,6 +338,7 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
             run_reflection.__kwdefaults__.clear()
             run_reflection.__kwdefaults__.update(orig_refl_kwdefaults)
         maybe_export_jsonl.__defaults__ = orig_export_defaults
+        ExperienceRegistry.__init__.__defaults__ = orig_exp_defaults
         LiveScreenStream.__init__.__defaults__ = orig_screen_defaults
         SemanticMemory.__init__.__defaults__ = orig_sem_defaults
         LiveTelemetryStore.__init__.__defaults__ = orig_tel_defaults
@@ -343,6 +363,10 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
         system_tools_mod.AUDIT_LOG_PATH = orig_audit_path
         chat_sessions_mod.CHAT_DB_PATH = orig_db_path
         desktop_agent_mod.MACROS_PATH = orig_macros_path
+        RemoteControlService.DEFAULT_CERT_DIR = orig_rc_cert_dir
+        RemoteControlService.DEFAULT_PAIR_STORE_PATH = orig_rc_pair_path
+        experiences_mod.EXPERIENCES_DIR = orig_exp_dir
+        agent_engine_mod.EXPERIENCES_DIR = orig_engine_exp_dir
         agent_engine_mod.CHAT_DB_PATH = orig_engine_db_path
         agent_engine_mod.MEMORY_FILE = orig_mem_file
         config_manager_mod.ANTIGRAVITY_YAML_PATH = orig_yaml_path
@@ -364,7 +388,8 @@ def _isolated_bench_env() -> Iterator[Dict[str, Any]]:
         invalidate_noca_settings_cache()
         reset_gemini_speech_backoff()
 
-        tmp_ctx.cleanup()
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
         agy_after = _sha256_file(_ANTIGRAVITY_YAML_FILE)
         settings_after = _sha256_file(_SETTINGS_JSON_FILE)

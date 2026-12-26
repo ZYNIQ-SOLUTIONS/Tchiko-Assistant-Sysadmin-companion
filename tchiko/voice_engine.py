@@ -1475,6 +1475,7 @@ class TchikoVoiceEngine:
         if shutil.which("pw-record"):
             argv = [
                 "pw-record",
+                "--raw",
                 "--format", "s16",
                 "--rate", str(self.SAMPLE_RATE),
                 "--channels", "1",
@@ -1798,6 +1799,18 @@ class TchikoVoiceEngine:
             try:
                 wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self.SAMPLE_RATE, channels=1)
                 text = ""
+                delivered_text = ""
+
+                def _on_probe_partial(
+                    partial: str, gen: int = bound_gen, sess: int = bound_session
+                ) -> None:
+                    nonlocal delivered_text
+                    clean_partial = (partial or "").strip()
+                    if not clean_partial or clean_partial == delivered_text:
+                        return
+                    delivered_text = clean_partial
+                    self._deliver_partial(clean_partial, gen, sess)
+
                 try:
                     from .streaming_stt import transcribe_live
 
@@ -1805,14 +1818,12 @@ class TchikoVoiceEngine:
                         wav_bytes,
                         self.config.data,
                         timeout=4,
-                        on_partial=lambda partial, gen=bound_gen, sess=bound_session: self._deliver_partial(
-                            partial, gen, sess
-                        ),
+                        on_partial=_on_probe_partial,
                     ) or ""
                 except Exception:
                     _log.debug("partial STT failed", exc_info=True)
                 text = (text or "").strip()
-                if text:
+                if text and text != delivered_text:
                     try:
                         self._deliver_partial(text, bound_gen, bound_session)
                     except Exception:
@@ -2269,16 +2280,28 @@ class TchikoVoiceEngine:
             _log.debug("optional Gemini STT failed; using the current Live Mode STT path", exc_info=True)
         if not self._legacy_ollama_voice():
             try:
-                from .streaming_stt import transcribe_live
+                from . import streaming_stt as _sst_mod
 
-                live = transcribe_live(
-                    wav_bytes,
-                    self.config.data,
-                    timeout=timeout,
-                    on_partial=self.on_partial_transcript if on_partial is None else on_partial,
-                )
+                partial_cb = self.on_partial_transcript if on_partial is None else on_partial
+                if _sst_mod.transcribe_live is _sst_mod._ORIG_TRANSCRIBE_LIVE:
+                    live, healthy_empty = _sst_mod.transcribe_live_with_status(
+                        wav_bytes,
+                        self.config.data,
+                        timeout=timeout,
+                        on_partial=partial_cb,
+                    )
+                else:
+                    live = _sst_mod.transcribe_live(
+                        wav_bytes,
+                        self.config.data,
+                        timeout=timeout,
+                        on_partial=partial_cb,
+                    )
+                    healthy_empty = False
                 if live:
                     return live
+                if healthy_empty:
+                    return None
             except Exception:
                 _log.debug("live STT transcription failed; falling back", exc_info=True)
         vllm_stt = self._pick_vllm_stt_target()
@@ -2616,17 +2639,19 @@ class TchikoVoiceEngine:
                     if self._active_player is player:
                         self._active_player = None
                 self._playback_rms = 0.0
-                self._is_speaking = False
+                if my_epoch == self._speak_epoch:
+                    self._is_speaking = False
                 now = time.monotonic()
                 self._last_speak_end = now
                 if spoken_count > 0:
                     self._awake_until = max(self._awake_until, now + 20.0)
                     if session.spoken_text:
                         self._last_spoken_text = session.spoken_text
-                if self._active:
-                    self._emit_state("listening", "Listening…")
-                else:
-                    self._emit_state("off", "Voice off")
+                if my_epoch == self._speak_epoch:
+                    if self._active:
+                        self._emit_state("listening", "Listening…")
+                    else:
+                        self._emit_state("off", "Voice off")
 
     def start_stream_session(
         self,
@@ -2662,7 +2687,7 @@ class TchikoVoiceEngine:
         sentences = split_speech_sentences(clean)
 
         def _worker() -> None:
-            from concurrent.futures import ThreadPoolExecutor
+            from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 
             with self._speak_queue_lock:
                 if my_epoch != self._speak_epoch:
@@ -2670,36 +2695,45 @@ class TchikoVoiceEngine:
                 self._is_speaking = True
                 self._emit_state("speaking", "Speaking…")
                 spoke_ok = False
+                pool: Optional[ThreadPoolExecutor] = None
                 try:
                     if self._use_streaming_pcm():
                         spoke_ok = self._speak_sentences_streaming_pcm(sentences, my_epoch)
                     if not spoke_ok and my_epoch == self._speak_epoch:
-                        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tchiko-tts-synth") as pool:
-                            futures = [pool.submit(self.synthesize_wav, s) for s in sentences]
-                            for idx, fut in enumerate(futures):
+                        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tchiko-tts-synth")
+                        futures = [pool.submit(self.synthesize_wav, s) for s in sentences]
+                        for idx, fut in enumerate(futures):
+                            while not fut.done():
                                 if my_epoch != self._speak_epoch:
                                     break
-                                wav = fut.result()
-                                if my_epoch != self._speak_epoch:
-                                    break
-                                if wav:
-                                    self.play_wav_bytes(wav)
-                                    spoke_ok = True
-                                elif shutil.which("spd-say"):
-                                    subprocess.run(["spd-say", "-w", sentences[idx]], timeout=20, check=False)
-                                    spoke_ok = True
+                                futures_wait([fut], timeout=0.05)
+                            if my_epoch != self._speak_epoch:
+                                break
+                            wav = fut.result()
+                            if my_epoch != self._speak_epoch:
+                                break
+                            if wav:
+                                self.play_wav_bytes(wav)
+                                spoke_ok = True
+                            elif shutil.which("spd-say"):
+                                subprocess.run(["spd-say", "-w", sentences[idx]], timeout=20, check=False)
+                                spoke_ok = True
                 finally:
+                    if pool is not None:
+                        pool.shutdown(wait=False, cancel_futures=True)
                     self._playback_rms = 0.0
-                    self._is_speaking = False
+                    if my_epoch == self._speak_epoch:
+                        self._is_speaking = False
                     now = time.monotonic()
                     self._last_speak_end = now
                     if spoke_ok:
                         self._last_spoken_text = clean
                         self._awake_until = max(self._awake_until, now + 20.0)
-                    if self._active:
-                        self._emit_state("listening", "Listening…")
-                    else:
-                        self._emit_state("off", "Voice off")
+                    if my_epoch == self._speak_epoch:
+                        if self._active:
+                            self._emit_state("listening", "Listening…")
+                        else:
+                            self._emit_state("off", "Voice off")
 
         if blocking:
             _worker()

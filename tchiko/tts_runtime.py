@@ -138,6 +138,8 @@ def probe_tts_models(base_url: str, timeout: float = 0.8, *, use_cache: bool = T
             ids = [str(m.get("id", "")).strip() for m in (data.get("data") or []) if m.get("id")]
             if ids:
                 store_cached_models("tts", base_url, ids)
+            elif use_cache:
+                store_probe_failure("tts", base_url, cooldown_sec=10.0)
             return ids
     except urllib.error.HTTPError as exc:
         # CosyVoice servers often omit /v1/models (404) and only expose /health.
@@ -182,6 +184,8 @@ def pick_tts_target(
             continue
         if is_probe_in_backoff("tts", base):
             continue
+        if get_cached_models("tts", base) is not None:
+            continue
         if get_cached_models("tts_health", base) is not None:
             return base, override or (DEFAULT_ACK_TTS_MODEL if ack else DEFAULT_TTS_MODEL)
         # CosyVoice often has no /v1/models; probe a cheap health path.
@@ -193,7 +197,7 @@ def pick_tts_target(
                 urlopen_fn=urllib.request.urlopen,
                 orig_urlopen=_ORIG_URLOPEN,
             ) as resp:
-                if 200 <= resp.status < 500:
+                if 200 <= resp.status < 400:
                     store_cached_models("tts_health", base, ["ok"])
                     return base, override or (DEFAULT_ACK_TTS_MODEL if ack else DEFAULT_TTS_MODEL)
         except Exception:
