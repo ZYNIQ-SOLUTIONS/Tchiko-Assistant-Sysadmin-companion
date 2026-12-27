@@ -29,6 +29,7 @@ _log = logging.getLogger("tchiko.env_store")
 KIND_TOKEN = "token"
 KIND_URL = "url"
 KIND_API_KEY = "api_key"
+KIND_MODEL = "model"
 SECRET_KINDS = frozenset({KIND_TOKEN, KIND_API_KEY})
 
 DB_NAME = "environment.sqlite"
@@ -170,6 +171,37 @@ ENV_FIELDS: Tuple[EnvField, ...] = (
         description="Optional Bearer token for the local vLLM server.",
         env_vars=("VLLM_API_KEY",),
         config_path=("agent", "vllm_api_key"),
+    ),
+    EnvField(
+        name="vllm_model",
+        kind=KIND_MODEL,
+        label="vLLM model override",
+        description="Leave empty to automatically use the active model served by vLLM.",
+        config_path=("agent", "vllm_model"),
+    ),
+    EnvField(
+        name="gemini_live_duplex_model",
+        kind=KIND_MODEL,
+        label="Gemini Live Duplex model",
+        description="Full-duplex Gemini Live model override.",
+        env_vars=("MODEL_GEMINI_LIVE_DUPLEX",),
+        config_path=("voice", "gemini_live_duplex_model"),
+    ),
+    EnvField(
+        name="gemini_live_model",
+        kind=KIND_MODEL,
+        label="Gemini Live model",
+        description="Realtime Gemini Live model override.",
+        env_vars=("MODEL_GEMINI_LIVE",),
+        config_path=("voice", "gemini_live_model"),
+    ),
+    EnvField(
+        name="gemini_tts_model",
+        kind=KIND_MODEL,
+        label="Gemini TTS model",
+        description="Speech synthesis model override for Gemini TTS.",
+        env_vars=("MODEL_GEMINI_TTS",),
+        config_path=("voice", "gemini_tts_model"),
     ),
 )
 

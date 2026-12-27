@@ -239,5 +239,201 @@ class TestRcPwaSkydiveContracts(unittest.TestCase):
         self.assertIn("skydive-shimmer", app_js)
 
 
+class TestEnvironmentVaultUI(unittest.TestCase):
+    def test_vault_shows_saved_counts_badges_mask_and_filters(self) -> None:
+        import tempfile
+
+        from tchiko.config_manager import ConfigManager
+        from tchiko.env_store import KIND_API_KEY, KIND_TOKEN, KIND_URL
+        from tchiko.env_window import TchikoEnvironmentWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            cfg.env_store.set("gemini_api_key", "super-secret-vault-value")
+            cfg.env_store.set("vllm_base_url", "http://127.0.0.1:8000")
+            win = TchikoEnvironmentWindow(cfg)
+            try:
+                # Tab pill counts show saved items immediately
+                self.assertEqual(win._tab_pill_counts[KIND_API_KEY].get_text(), "1/2 saved")
+                self.assertIn("/16 saved", win._tab_pill_counts[KIND_URL].get_text())
+                self.assertEqual(win._tab_pill_counts[KIND_TOKEN].get_text(), "0/1 saved")
+
+                # Secret card shows saved class + masked bar, NEVER plaintext secret
+                secret_card = win._cards["gemini_api_key"]
+                self.assertTrue(secret_card.get_style_context().has_class("saved"))
+                self.assertTrue(win._mask_bars["gemini_api_key"].get_visible())
+                self.assertEqual(win._secret_entries["gemini_api_key"].get_text(), "")
+                self.assertEqual(win._secret_status["gemini_api_key"].get_text(), "Set")
+                self.assertNotIn("super-secret-vault-value", win._mask_labels["gemini_api_key"].get_text())
+
+                # URL card shows saved badge, copy button sensitive, and clears cleanly
+                self.assertTrue(win._cards["vllm_base_url"].get_style_context().has_class("saved"))
+                self.assertEqual(win._url_status["vllm_base_url"].get_text(), "Saved")
+                self.assertTrue(win._copy_buttons["vllm_base_url"].get_sensitive())
+
+                # Eye toggle only affects the replacement entry, and refresh resets visibility
+                entry = win._secret_entries["gemini_api_key"]
+                win._toggle_entry_visibility(win._eye_buttons["gemini_api_key"], entry)
+                self.assertTrue(entry.get_visibility())
+                win.refresh()
+                self.assertFalse(entry.get_visibility())
+
+                # Search & saved-only filter hide non-matching cards cleanly
+                win.search_entry.set_text("gemini_api")
+                self.assertTrue(win._cards["gemini_api_key"].get_visible())
+                self.assertFalse(win._cards["vllm_api_key"].get_visible())
+                win.search_entry.set_text("")
+                win.saved_only_btn.set_active(True)
+                self.assertTrue(win._cards["gemini_api_key"].get_visible())
+                self.assertFalse(win._cards["vllm_api_key"].get_visible())
+            finally:
+                win.destroy()
+
+
+class TestApprovedRoadmapUpgrades(unittest.TestCase):
+    def test_syntax_highlighter_valid_pango_and_tokens(self) -> None:
+        from gi.repository import Pango
+
+        from tchiko import ui_theme as ui
+
+        py_markup = ui.highlight_code_pango("def hello(x):\n    return 'world' + 42\n# note", "python")
+        ok, _attrs, _txt, _ac = Pango.parse_markup(py_markup, -1, "\x00")
+        self.assertTrue(ok)
+        self.assertIn(ui.VIOLET_TEXT, py_markup)
+        self.assertIn(ui.SUCCESS, py_markup)
+
+        diff_markup = ui.highlight_code_pango("@@ -1,2 +1,2 @@\n-old\n+new", "diff")
+        ok2, *_ = Pango.parse_markup(diff_markup, -1, "\x00")
+        self.assertTrue(ok2)
+        self.assertIn(ui.ACCENT_TEXT, diff_markup)
+        self.assertIn(ui.SUCCESS, diff_markup)
+
+        # Ensure brain_view.py no longer hardcodes raw hex colors
+        import re
+
+        brain_src = (ROOT / "tchiko/brain_view.py").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"#[0-9a-fA-F]{6}", brain_src), [])
+
+    def test_accessible_name_on_icon_button(self) -> None:
+        from tchiko import ui_theme as ui
+
+        btn = ui.icon_button("edit-find-symbolic", "Command palette (Ctrl+K)")
+        atk = btn.get_accessible()
+        self.assertIsNotNone(atk)
+        self.assertEqual(atk.get_name(), "Command palette (Ctrl+K)")
+
+    def test_command_palette_filter_and_steps_card_toggle(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+
+        from tchiko.assistant_window import TchikoAssistantWindow
+        from tchiko.command_palette import PaletteAction, TchikoCommandPalette
+
+        called: list[str] = []
+        pal = TchikoCommandPalette(
+            None,
+            [
+                PaletteAction("a", "Open Settings", "Preferences", "SYS", lambda: called.append("a")),
+                PaletteAction("b", "Go to Brain", "Learning curve", "NAV", lambda: called.append("b")),
+            ],
+        )
+        try:
+            pal._refilter("brain")
+            self.assertEqual(len(pal._filtered), 1)
+            self.assertEqual(pal._filtered[0].id, "b")
+            pal._execute_index(0)
+            self.assertEqual(called, ["b"])
+        finally:
+            pal.destroy()
+
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        TchikoAssistantWindow._render_steps_card(
+            container,
+            [("think", "Inspect unit"), ("tool", "systemctl status nginx")],
+            "1.2s",
+            1,
+        )
+        card = container.get_children()[0]
+        toggle, body = card.get_children()
+        self.assertFalse(body.get_visible())
+        self.assertIn("2 steps", toggle.get_label())
+        toggle.clicked()
+        self.assertTrue(body.get_visible())
+        self.assertTrue(toggle.get_label().startswith("▾"))
+        toggle.clicked()
+        self.assertFalse(body.get_visible())
+
+
+class TestResponsiveAndResizableUI(unittest.TestCase):
+    def test_all_windows_resizable_and_paned_handles_active(self) -> None:
+        import tempfile
+        from unittest.mock import MagicMock
+
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+
+        from tchiko.assistant_window import TchikoAssistantWindow
+        from tchiko.command_palette import TchikoCommandPalette
+        from tchiko.config_manager import ConfigManager
+        from tchiko.env_window import TchikoEnvironmentWindow
+        from tchiko.remote.pair_window import TchikoPairWindow
+        from tchiko.settings_window import TchikoSettingsWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(config_path=Path(tmp) / "settings.json")
+            engine = MagicMock()
+            engine.brain.get_metrics.return_value = {}
+            engine.brain.list_knowledge.return_value = []
+            engine.experiences.list_all.return_value = []
+            engine.sessions.backend_name = "sqlite"
+            engine.sessions.list_sessions.return_value = []
+            toolkit = MagicMock()
+            rc_svc = MagicMock()
+            rc_svc.snapshot.return_value = {"connected": False, "paired": False, "tunnel": {"state": "stopped", "installed": False}}
+
+            assistant = TchikoAssistantWindow(
+                config=cfg,
+                toolkit=toolkit,
+                engine=engine,
+                on_open_settings=lambda *_: None,
+                on_ghost_state=lambda *_: None,
+            )
+            settings = TchikoSettingsWindow(cfg)
+            env_win = TchikoEnvironmentWindow(cfg)
+            pair_win = TchikoPairWindow(rc_svc)
+            palette = TchikoCommandPalette(assistant, [])
+
+            try:
+                for win in (assistant, settings, env_win, pair_win, palette):
+                    self.assertTrue(win.get_resizable(), f"{type(win).__name__} must be resizable")
+
+                # Verify user-resizable Gtk.Paned containers with wide handles
+                self.assertIsInstance(assistant.chat_left_paned, Gtk.Paned)
+                self.assertIsInstance(assistant.chat_right_paned, Gtk.Paned)
+                self.assertTrue(assistant.chat_left_paned.get_wide_handle())
+                self.assertTrue(assistant.chat_right_paned.get_wide_handle())
+                self.assertIsInstance(settings.main_paned, Gtk.Paned)
+                self.assertTrue(settings.main_paned.get_wide_handle())
+
+                # Verify smooth resize from compact to widescreen across all windows
+                for win in (assistant, settings, env_win, pair_win, palette):
+                    for w, h in ((480, 460), (960, 720), (1440, 900)):
+                        win.resize(w, h)
+                # Ensure all Gtk.Paned dividers are styled in CSS
+                from tchiko import ui_theme as ui
+
+                self.assertIn("paned > separator", ui._CSS)
+                rc_css = (ROOT / "rc/css/rc.css").read_text(encoding="utf-8")
+                self.assertIn("repeat(auto-fit, minmax(145px, 1fr))", rc_css)
+                self.assertIn("resize: vertical;", rc_css)
+            finally:
+                for win in (palette, pair_win, env_win, settings, assistant):
+                    win.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

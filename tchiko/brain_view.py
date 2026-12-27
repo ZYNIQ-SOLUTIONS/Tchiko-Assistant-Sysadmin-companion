@@ -84,13 +84,13 @@ class BrainCurveChart(Gtk.Image):
         self._render()
 
     def _on_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
-        w = max(260, alloc.width)
+        w = max(140, alloc.width)
         if abs(w - self._last_width) >= 8:
             self._last_width = w
             GLib.idle_add(self._render)
 
     def _render(self) -> bool:
-        w = max(260, self._last_width or self.get_allocation().width or 720)
+        w = max(140, self._last_width or self.get_allocation().width or 720)
         h = self._chart_h
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surface)
@@ -100,7 +100,7 @@ class BrainCurveChart(Gtk.Image):
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(*_hex_to_rgb("#0c0e15"), 0.94)
+        cr.set_source_rgba(*_hex_to_rgb(ui.CANVAS_DEEP), 0.94)
         cr.rectangle(0, 0, w, h)
         cr.fill()
         cr.set_operator(cairo.OPERATOR_OVER)
@@ -283,12 +283,12 @@ class BrainPillarChart(Gtk.Image):
     """PyCairo 6-Pillar Intelligence Breakdown horizontal bar chart."""
 
     PILLARS = (
-        ("user_habits", "User Habits & Style", "#38bdf8"),
-        ("command_fluency", "Command & Log Fluency", "#34d399"),
-        ("memory_depth", "Memory & Recall Depth", "#a78bfa"),
-        ("system_mastery", "System & Host Mastery", "#60a5fa"),
-        ("experiences", "Learned Experiences", "#f59e0b"),
-        ("skills_coverage", "Skills & Runbooks", "#f472b6"),
+        ("user_habits", "User Habits & Style", ui.SKY),
+        ("command_fluency", "Command & Log Fluency", ui.SUCCESS),
+        ("memory_depth", "Memory & Recall Depth", ui.VIOLET),
+        ("system_mastery", "System & Host Mastery", ui.BLUE),
+        ("experiences", "Learned Experiences", ui.WARNING),
+        ("skills_coverage", "Skills & Runbooks", ui.PINK),
     )
 
     def __init__(self) -> None:
@@ -304,13 +304,13 @@ class BrainPillarChart(Gtk.Image):
         self._render()
 
     def _on_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
-        w = max(240, alloc.width)
+        w = max(140, alloc.width)
         if abs(w - self._last_width) >= 8:
             self._last_width = w
             GLib.idle_add(self._render)
 
     def _render(self) -> bool:
-        w = max(240, self._last_width or self.get_allocation().width or 360)
+        w = max(140, self._last_width or self.get_allocation().width or 360)
         h = self._chart_h
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surface)
@@ -320,7 +320,7 @@ class BrainPillarChart(Gtk.Image):
 
     def _draw(self, cr: cairo.Context, w: int, h: int) -> None:
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(*_hex_to_rgb("#0c0e15"), 0.94)
+        cr.set_source_rgba(*_hex_to_rgb(ui.CANVAS_DEEP), 0.94)
         cr.rectangle(0, 0, w, h)
         cr.fill()
         cr.set_operator(cairo.OPERATOR_OVER)
@@ -516,9 +516,14 @@ class BrainView(Gtk.Box):
         body.set_margin_top(4)
         body.set_margin_bottom(18)
 
-        # KPI Row
-        kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        kpi_row.set_homogeneous(False)
+        # KPI Row (reflows smoothly across narrow widths)
+        kpi_row = Gtk.FlowBox()
+        kpi_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        kpi_row.set_homogeneous(True)
+        kpi_row.set_column_spacing(10)
+        kpi_row.set_row_spacing(10)
+        kpi_row.set_min_children_per_line(1)
+        kpi_row.set_max_children_per_line(4)
 
         # Adaptation Ring Gauge Card
         gauge_card = _card(spacing=4)
@@ -530,20 +535,21 @@ class BrainView(Gtk.Box):
         self.lvl_title_lbl = ui.label("Lv.1 Spark", "title")
         self.lvl_xp_lbl = ui.label("0 / 60 XP", "dim")
         self.lvl_bar = Gtk.ProgressBar()
-        self.lvl_bar.set_size_request(150, 6)
+        self.lvl_bar.set_size_request(80, 6)
+        self.lvl_bar.set_hexpand(True)
         lvl_col.pack_start(self.lvl_title_lbl, False, False, 0)
         lvl_col.pack_start(self.lvl_xp_lbl, False, False, 0)
         lvl_col.pack_start(self.lvl_bar, False, False, 0)
         gauge_box.pack_start(lvl_col, True, True, 0)
         gauge_card.pack_start(gauge_box, True, True, 0)
-        kpi_row.pack_start(gauge_card, False, False, 0)
+        kpi_row.add(gauge_card)
 
         self.kpi_nodes_val, c1 = self._make_kpi_card("KNOWLEDGE NODES", "0", "0 pinned")
         self.kpi_signals_val, c2 = self._make_kpi_card("SIGNALS ANALYZED", "0", "chats + commands")
         self.kpi_sources_val, c3 = self._make_kpi_card("ACTIVE SOURCES", "0 / 6", "all feeds unified")
         self.kpi_applied_val, c4 = self._make_kpi_card("BRAIN RECALLS", "0", "applied in prompts")
         for c in (c1, c2, c3, c4):
-            kpi_row.pack_start(c, True, True, 0)
+            kpi_row.add(c)
         body.pack_start(kpi_row, False, False, 0)
 
         # Unified Brain Learning Curve Card
@@ -552,17 +558,18 @@ class BrainView(Gtk.Box):
         curve_card.pack_start(self.brain_curve, True, True, 0)
         body.pack_start(curve_card, False, False, 0)
 
-        # Two-column lower section: 6-Pillar Breakdown + Active Adaptation Directives
-        lower = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        lower.set_homogeneous(True)
+        # Resizable two-column lower section: 6-Pillar Breakdown | Active Adaptation Directives
+        lower = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        lower.set_wide_handle(True)
 
         pillar_card = _card(spacing=6)
         pillar_card.pack_start(ui.label("6-PILLAR INTELLIGENCE BREAKDOWN", "caption"), False, False, 4)
         self.pillar_chart = BrainPillarChart()
         pillar_card.pack_start(self.pillar_chart, True, True, 0)
-        lower.pack_start(pillar_card, True, True, 0)
+        lower.pack1(pillar_card, resize=True, shrink=True)
 
         rules_card = _card(spacing=6)
+        rules_card.set_margin_start(6)
         rules_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         rules_hdr.pack_start(ui.label("ACTIVE ADAPTATION DIRECTIVES", "caption"), True, True, 0)
         open_exp_btn = Gtk.Button.new_with_label("Open Experiences →")
@@ -572,7 +579,7 @@ class BrainView(Gtk.Box):
         rules_card.pack_start(rules_hdr, False, False, 4)
         self.rules_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         rules_card.pack_start(self.rules_box, True, True, 0)
-        lower.pack_start(rules_card, True, True, 0)
+        lower.pack2(rules_card, resize=True, shrink=True)
 
         body.pack_start(lower, False, False, 0)
 
@@ -596,27 +603,33 @@ class BrainView(Gtk.Box):
         root.set_margin_top(4)
         root.set_margin_bottom(14)
 
-        # Filter & Search Toolbar
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Filter & Search Toolbar (category pills wrap cleanly when narrow)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.k_search = Gtk.SearchEntry()
         self.k_search.set_placeholder_text("Search learned knowledge, habits, commands, memories…")
         self.k_search.connect("search-changed", self._on_k_search_changed)
-        toolbar.pack_start(self.k_search, True, True, 0)
+        toolbar.pack_start(self.k_search, False, False, 0)
 
         self._cat_buttons: Dict[str, Gtk.ToggleButton] = {}
-        pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        pills_box = Gtk.FlowBox()
+        pills_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        pills_box.set_column_spacing(5)
+        pills_box.set_row_spacing(5)
+        pills_box.set_min_children_per_line(2)
+        pills_box.set_max_children_per_line(7)
         for key in ("all", "user_habit", "preference", "workflow", "memory", "system_fact", "error_recovery"):
             btn = Gtk.ToggleButton(label=_CAT_LABELS[key])
             btn.get_style_context().add_class("tchiko-btn")
             btn.set_active(key == "all")
             btn.connect("toggled", self._on_cat_toggled, key)
             self._cat_buttons[key] = btn
-            pills_box.pack_start(btn, False, False, 0)
+            pills_box.add(btn)
         toolbar.pack_start(pills_box, False, False, 0)
         root.pack_start(toolbar, False, False, 0)
 
         # Master-detail Paned
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_wide_handle(True)
         paned.set_position(390)
 
         left_scroll = Gtk.ScrolledWindow()
@@ -626,7 +639,7 @@ class BrainView(Gtk.Box):
         self.k_listbox.get_style_context().add_class("tchiko-exp-list")
         self.k_listbox.connect("row-selected", self._on_k_row_selected)
         left_scroll.add(self.k_listbox)
-        paned.pack1(left_scroll, resize=True, shrink=False)
+        paned.pack1(left_scroll, resize=True, shrink=True)
 
         right_scroll = Gtk.ScrolledWindow()
         right_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -708,6 +721,7 @@ class BrainView(Gtk.Box):
         root.pack_start(self.skill_search, False, False, 0)
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_wide_handle(True)
         paned.set_position(320)
 
         left_scroll = Gtk.ScrolledWindow()
@@ -717,7 +731,7 @@ class BrainView(Gtk.Box):
         self.skill_listbox.get_style_context().add_class("tchiko-exp-list")
         self.skill_listbox.connect("row-selected", self._on_skill_row_selected)
         left_scroll.add(self.skill_listbox)
-        paned.pack1(left_scroll, resize=True, shrink=False)
+        paned.pack1(left_scroll, resize=True, shrink=True)
 
         right_scroll = Gtk.ScrolledWindow()
         right_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)

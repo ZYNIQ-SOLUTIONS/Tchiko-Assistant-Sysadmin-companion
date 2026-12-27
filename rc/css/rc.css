@@ -4953,3 +4953,63 @@ label.pref-row:hover {
     animation: none !important;
   }
 }
+
+/* ── Full Fluid Responsiveness & User-Resizable Panels ──────────────────── */
+.app-shell,
+.view,
+.chat-feed,
+.card,
+.gauge-card,
+.code-block,
+.msg-assistant,
+.msg-user,
+.composer-box,
+.exp-shell,
+.exp-detail,
+.brain-shell,
+.live-shell {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.gauges-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
+}
+
+.live-topbar,
+.live-chip-row,
+.live-screen-toolbar,
+.filter-row {
+  flex-wrap: wrap;
+}
+
+.code-block pre,
+pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (pointer: fine) {
+  .live-screen-viewport {
+    resize: vertical;
+    min-height: 180px;
+    max-height: 75vh;
+    overflow: hidden;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .gauges-grid {
+    grid-template-columns: 1fr;
+  }
+  .card,
+  .gauge-card {
+    padding: 12px;
+  }
+}

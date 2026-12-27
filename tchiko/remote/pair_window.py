@@ -45,8 +45,9 @@ class TchikoPairWindow(Gtk.Window):
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
         ui.enable_frosted_window(self)
-        self.set_default_size(470, 740)
-        self.set_resizable(False)
+        self.set_default_size(490, 740)
+        self.set_size_request(360, 480)
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
         self.connect("delete-event", self._on_delete_event)
@@ -73,6 +74,22 @@ class TchikoPairWindow(Gtk.Window):
         root.set_margin_end(22)
         root.set_margin_top(18)
         root.set_margin_bottom(20)
+
+        # ── 3-Step Visual Progress Stepper (wraps smoothly when narrow) ──────
+        stepper = Gtk.FlowBox()
+        stepper.set_selection_mode(Gtk.SelectionMode.NONE)
+        stepper.set_halign(Gtk.Align.CENTER)
+        stepper.set_row_spacing(6)
+        stepper.set_column_spacing(6)
+        stepper.set_max_children_per_line(5)
+        self._step_pills: Dict[str, Gtk.Label] = {}
+        for idx, (key, txt) in enumerate((("tunnel", "1. Tunnel"), ("sigil", "2. Scan Sigil"), ("connected", "3. Connected"))):
+            pill = ui.label(txt, "tchiko-stepper-pill")
+            self._step_pills[key] = pill
+            stepper.add(pill)
+            if idx < 2:
+                stepper.add(ui.label("›", "muted"))
+        root.pack_start(stepper, False, False, 0)
 
         # ── Connection status card ───────────────────────────────────────────
         self.status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -275,7 +292,7 @@ class TchikoPairWindow(Gtk.Window):
 
     def _render_sigil(self, session: PairingSession) -> None:
         logical = 250
-        scale = max(1, self.get_scale_factor())
+        scale = ui.safe_scale_factor(self)
         svg_bytes = session.svg(size=logical * scale).encode("utf-8")
         try:
             loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
@@ -301,7 +318,7 @@ class TchikoPairWindow(Gtk.Window):
         modules = len(matrix) + 2 * 4  # symbol + quiet zone
         module_px = max(2, QR_TARGET_PX // modules)
         logical = modules * module_px
-        scale = max(1, self.get_scale_factor())
+        scale = ui.safe_scale_factor(self)
         svg_bytes = qr.render_svg(matrix, module_px=module_px * scale).encode("utf-8")
         try:
             loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
@@ -383,7 +400,28 @@ class TchikoPairWindow(Gtk.Window):
 
         if self._current_session is not None and self._current_session.used and self.get_visible():
             self.regenerate_sigil()
+        tunnel_state = str((snapshot.get("tunnel") or {}).get("state") or "stopped")
+        self._sync_stepper(tunnel_running=tunnel_state == "running", paired=paired, connected=connected)
         return False
+
+    def _sync_stepper(self, *, tunnel_running: bool, paired: bool, connected: bool) -> None:
+        pills = getattr(self, "_step_pills", None)
+        if not pills:
+            return
+        states = {
+            "tunnel": "done" if tunnel_running else "active",
+            "sigil": "done" if (paired or connected) else ("active" if tunnel_running else ""),
+            "connected": "done" if connected else ("active" if paired else ""),
+        }
+        for key, cls_name in states.items():
+            pill = pills.get(key)
+            if pill is None:
+                continue
+            ctx = pill.get_style_context()
+            ctx.remove_class("active")
+            ctx.remove_class("done")
+            if cls_name:
+                ctx.add_class(cls_name)
 
     def _apply_tunnel_status(self, tunnel: Dict[str, Any], primary_url: str) -> None:
         state = str(tunnel.get("state") or "stopped")

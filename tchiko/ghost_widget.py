@@ -245,7 +245,7 @@ class FloatingGhostWidget(Gtk.Window):
 
         self.bubble_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.bubble_card.get_style_context().add_class("tchiko-bubble")
-        self.bubble_card.set_size_request(336, -1)
+        self.bubble_card.set_size_request(240, -1)
 
         # Header: morphing semantic StateOrb (+ hidden status-dot compat), name + state badge, then compact icon actions.
         b_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -418,7 +418,8 @@ class FloatingGhostWidget(Gtk.Window):
         self.quick_entry = Gtk.Entry()
         self.quick_entry.set_has_frame(False)
         self.quick_entry.get_style_context().add_class("tchiko-entry")
-        self.quick_entry.set_width_chars(26)
+        self.quick_entry.set_width_chars(14)
+        self.quick_entry.set_hexpand(True)
         self.quick_entry.set_placeholder_text("Ask Tchiko…")
         self.quick_entry.connect("activate", self._on_quick_entry_activate)
         self.quick_entry.connect("key-press-event", self._on_quick_entry_key_press)
@@ -627,6 +628,12 @@ class FloatingGhostWidget(Gtk.Window):
     def set_voice_state(self, state: str, detail: str = "") -> None:
         """Update floating companion live-voice indicator, hover dock highlight, and renderer glow."""
         GLib.idle_add(self._apply_voice_state, state, detail)
+
+    def set_voice_level(self, level: float) -> None:
+        """Feed live mic/TTS RMS amplitude (0.0–1.0) into the pill's reactive BargeInWaveform."""
+        clamped = max(0.0, min(1.0, float(level)))
+        if hasattr(self, "voice_waveform"):
+            GLib.idle_add(lambda v=clamped: (self.voice_waveform.set_level(v), False)[1])
 
     def _apply_voice_state(self, state: str, detail: str) -> bool:
         active = state not in ("off", "")
@@ -843,8 +850,15 @@ class FloatingGhostWidget(Gtk.Window):
         self._sync_bubble_state_ui()
 
         # Keep the newest text in view while a reply streams in.
-        adj = self.bubble_scroll.get_vadjustment()
-        GLib.idle_add(lambda: (adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size())), False)[1])
+        def _scroll_bubble_to_end() -> bool:
+            if getattr(self, "_destroyed", False):
+                return False
+            adj = self.bubble_scroll.get_vadjustment()
+            if adj is not None:
+                adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+            return False
+
+        GLib.idle_add(_scroll_bubble_to_end)
 
         self.bubble_eb.set_no_show_all(False)
         self.bubble_eb.show_all()

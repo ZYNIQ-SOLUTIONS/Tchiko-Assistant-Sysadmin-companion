@@ -5,8 +5,9 @@ Three views behind a segmented switcher in the header bar:
 - **Chat** — a centred conversation column. Your messages sit right in soft bubbles; Tchiko's
   replies are unboxed, with a live activity chip while it works, rendered Markdown, code cards
   with one-click copy, and a footer showing how many tools ran and how long it took.
-  A Live Mode monitor under the feed shows whether speech, voice, vision and the other
-  Live Mode services are actually up, plus the step-by-step Live Mode log.
+  A collapsible right-hand Live Mode monitor sidebar shows whether speech, voice, vision and
+  the other Live Mode services are actually up, lets you launch down services directly, and
+  displays the step-by-step Live Mode log.
 - **System** — host summary, live CPU / memory / disk ring gauges, the full-access switch and
   one-click sysadmin actions.
 - **Activity** — a timeline of every thought and tool call the agent made.
@@ -45,6 +46,7 @@ from .live_monitor import (
     runtime_view_from_controller,
     status_display_text,
 )
+from .live_monitor_sidebar import LiveMonitorSidebar
 from .svg_ghost_renderer import SvgGhostRenderer
 from .system_tools import LinuxSystemToolkit
 
@@ -106,6 +108,7 @@ class _ReplyTask:
     tokens: List[str] = field(default_factory=list)
     flush_id: Optional[int] = None
     tools: int = 0
+    steps: List[Tuple[str, str]] = field(default_factory=list)
     pending_clarification: Optional[Dict[str, Any]] = None
     pending_exp_events: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -182,7 +185,9 @@ class TchikoAssistantWindow(Gtk.Window):
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
         ui.enable_frosted_window(self)
-        self.set_default_size(960, 720)
+        self.set_default_size(1180, 740)
+        self.set_size_request(480, 420)
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
         self.connect("delete-event", self._on_delete_event)
@@ -244,6 +249,18 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _on_window_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        if ctrl and shift and event.keyval in (Gdk.KEY_L, Gdk.KEY_l):
+            self._toggle_live_monitor()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_k, Gdk.KEY_K):
+            self._open_command_palette()
+            return True
+        if ctrl and event.keyval == Gdk.KEY_slash:
+            from .command_palette import show_shortcuts_dialog
+
+            show_shortcuts_dialog(self)
+            return True
         if ctrl and event.keyval == Gdk.KEY_b:
             self._toggle_history_sidebar()
             return True
@@ -275,8 +292,7 @@ class TchikoAssistantWindow(Gtk.Window):
         name_lbl.set_markup(f"<span weight='bold' foreground='{ui.TEXT}'>Tchiko</span>")
         self.status_lbl = Gtk.Label(xalign=0.0)
         self.status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self.status_lbl.set_width_chars(18)
-        self.status_lbl.set_max_width_chars(18)
+        self.status_lbl.set_max_width_chars(24)
         name_box.pack_start(name_lbl, False, False, 0)
         name_box.pack_start(self.status_lbl, False, False, 0)
         brand.pack_start(name_box, False, False, 0)
@@ -288,6 +304,14 @@ class TchikoAssistantWindow(Gtk.Window):
         switcher.get_style_context().add_class("tchiko-segmented")
         hbar.set_custom_title(switcher)
 
+        self.live_monitor_header_btn = ui.icon_button(
+            "utilities-system-monitor-symbolic",
+            "Toggle Live Monitor sidebar (Ctrl+Shift+L)",
+            pixel_size=15,
+        )
+        self.live_monitor_header_btn.connect("clicked", lambda *_: self._toggle_live_monitor())
+        hbar.pack_end(self.live_monitor_header_btn)
+
         settings_btn = ui.icon_button("emblem-system-symbolic", "Settings")
         settings_btn.connect("clicked", lambda *_: self.on_open_settings())
         hbar.pack_end(settings_btn)
@@ -295,6 +319,10 @@ class TchikoAssistantWindow(Gtk.Window):
         new_btn = ui.icon_button("document-new-symbolic", "New chat")
         new_btn.connect("clicked", self._on_new_chat)
         hbar.pack_end(new_btn)
+
+        palette_btn = ui.icon_button("edit-find-symbolic", "Command palette (Ctrl+K)", pixel_size=14)
+        palette_btn.connect("clicked", lambda *_: self._open_command_palette())
+        hbar.pack_end(palette_btn)
 
         self.rc_pill: Optional[Gtk.Button] = None
         if self.on_open_remote is not None:
@@ -365,7 +393,7 @@ class TchikoAssistantWindow(Gtk.Window):
 
         sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sidebar.get_style_context().add_class("tchiko-chat-sidebar")
-        sidebar.set_size_request(224, -1)
+        sidebar.set_size_request(156, -1)
 
         sb_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sb_head.set_margin_start(4)
@@ -398,7 +426,11 @@ class TchikoAssistantWindow(Gtk.Window):
         sidebar.pack_end(mem_badge, False, False, 0)
 
         self.history_revealer.add(sidebar)
-        outer.pack_start(self.history_revealer, False, False, 0)
+        self.chat_left_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.chat_left_paned.set_wide_handle(True)
+        self.chat_left_paned.set_position(224)
+        self.chat_left_paned.pack1(self.history_revealer, resize=False, shrink=True)
+        outer.pack_start(self.chat_left_paned, True, True, 0)
 
         page = _ChatColumn()
 
@@ -411,8 +443,6 @@ class TchikoAssistantWindow(Gtk.Window):
         self.chat_scroll.add(self.feed_box)
         page.pack_start(self.chat_scroll, True, True, 0)
         self._show_welcome()
-
-        page.pack_start(self._build_live_monitor(), False, False, 0)
 
         # Approval banner (review mode only).
         self.approval_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -499,72 +529,64 @@ class TchikoAssistantWindow(Gtk.Window):
 
         self._sync_send_state()
         self._refresh_cwd()
-        outer.pack_start(page, True, True, 0)
+
+        # Collapsible, user-resizable right sidebar for Live Mode monitoring
+        self.live_monitor_revealer = Gtk.Revealer()
+        self.live_monitor_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        self.live_monitor_revealer.set_transition_duration(170)
+        self.live_monitor_revealer.set_reveal_child(self._live_monitor_expanded)
+        self.live_monitor_revealer.add(self._build_live_monitor())
+
+        self.chat_right_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.chat_right_paned.set_wide_handle(True)
+        self.chat_right_paned.pack1(page, resize=True, shrink=True)
+        self.chat_right_paned.pack2(self.live_monitor_revealer, resize=False, shrink=True)
+        self.chat_left_paned.pack2(self.chat_right_paned, resize=True, shrink=True)
+
         self._refresh_sessions_sidebar()
         return outer
 
+    def _is_live_screen_active(self) -> bool:
+        lm = getattr(self, "_live_mode", None)
+        agent = getattr(lm, "desktop_agent", None) if lm is not None else None
+        if agent is None:
+            return False
+        try:
+            return bool(agent.is_live_vision_running())
+        except Exception:
+            return False
+
+    def _share_live_screen(self) -> Tuple[bool, str]:
+        lm = getattr(self, "_live_mode", None)
+        agent = getattr(lm, "desktop_agent", None) if lm is not None else None
+        if agent is None:
+            return False, "Live Mode desktop agent is not attached yet."
+        return agent.arm_live_vision()
+
     def _build_live_monitor(self) -> Gtk.Widget:
-        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        wrap.set_margin_bottom(8)
-        self.live_monitor_wrap = wrap
-
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        card.get_style_context().add_class("tchiko-live-monitor")
-        card.get_style_context().add_class("tchiko-card-pad")
-
-        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        titles.pack_start(ui.label("LIVE MODE", "caption"), False, False, 0)
-        self.live_monitor_summary = ui.label("Checking Live Mode services…", "dim")
-        self.live_monitor_summary.set_ellipsize(Pango.EllipsizeMode.END)
-        titles.pack_start(self.live_monitor_summary, False, False, 0)
-        head.pack_start(titles, True, True, 0)
-        self.live_monitor_toggle = Gtk.Button(label="Hide")
-        self.live_monitor_toggle.set_valign(Gtk.Align.CENTER)
-        self.live_monitor_toggle.get_style_context().add_class("tchiko-btn")
-        self.live_monitor_toggle.connect("clicked", lambda *_: self._toggle_live_monitor())
-        head.pack_end(self.live_monitor_toggle, False, False, 0)
-        card.pack_start(head, False, False, 0)
-
-        self.live_monitor_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.live_monitor_body.set_no_show_all(True)
-        self.live_status_box = Gtk.FlowBox()
-        self.live_status_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.live_status_box.set_max_children_per_line(6)
-        self.live_status_box.set_min_children_per_line(2)
-        self.live_status_box.set_column_spacing(6)
-        self.live_status_box.set_row_spacing(6)
-        self.live_monitor_body.pack_start(self.live_status_box, False, False, 0)
-
-        log_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        log_head.pack_start(ui.label("LIVE MODE LOG", "caption"), True, True, 0)
-        clear_btn = Gtk.Button(label="Clear")
-        clear_btn.get_style_context().add_class("tchiko-btn")
-        clear_btn.connect("clicked", lambda *_: self._clear_live_log())
-        log_head.pack_end(clear_btn, False, False, 0)
-        self.live_monitor_body.pack_start(log_head, False, False, 0)
-
-        self.live_log_scroll = Gtk.ScrolledWindow()
-        self.live_log_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.live_log_scroll.get_style_context().add_class("tchiko-scroll")
-        self.live_log_scroll.set_min_content_height(84)
-        self.live_log_scroll.set_max_content_height(112)
-        self.live_log_scroll.set_propagate_natural_height(True)
-        self.live_log_list = Gtk.ListBox()
-        self.live_log_list.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.live_log_list.get_style_context().add_class("tchiko-timeline")
-        empty = ui.label("Live Mode steps will show here as they happen.", "muted", xalign=0.5)
-        empty.set_margin_top(18)
-        empty.set_margin_bottom(18)
-        empty.show()
-        self.live_log_list.set_placeholder(empty)
-        self.live_log_scroll.add(self.live_log_list)
-        self.live_monitor_body.pack_start(self.live_log_scroll, True, True, 0)
-        card.pack_start(self.live_monitor_body, False, False, 0)
-        wrap.pack_start(card, False, False, 0)
+        sidebar = LiveMonitorSidebar(
+            get_config=lambda: self.config.data,
+            on_toggle=self._toggle_live_monitor,
+            on_refresh=self._refresh_live_monitor,
+            on_clear_log=self._clear_live_log,
+            is_destroyed=lambda: bool(getattr(self, "_destroyed", False)),
+            on_share_screen=self._share_live_screen,
+            is_screen_active=self._is_live_screen_active,
+        )
+        self.live_monitor_sidebar = sidebar
+        self.live_monitor_wrap = sidebar
+        self.live_monitor_summary = sidebar.summary_label
+        self.live_monitor_toggle = sidebar.toggle_btn
+        self.live_monitor_body = sidebar.body
+        self.live_status_box = sidebar.status_box
+        self.live_actions_section = sidebar.actions_section
+        self.live_actions_box = sidebar.actions_box
+        self.live_start_all_btn = sidebar.start_all_btn
+        self.live_log_scroll = sidebar.log_scroll
+        self.live_log_list = sidebar.log_list
         self._sync_live_monitor_visibility()
         self._rebuild_live_log()
-        return wrap
+        return sidebar
 
     def attach_live_mode(self, live_mode: Any) -> None:
         """Bind the Live Mode controller so the monitor can read real runtime state."""
@@ -592,18 +614,21 @@ class TchikoAssistantWindow(Gtk.Window):
         return texts
 
     def _sync_live_monitor_visibility(self) -> None:
-        if not hasattr(self, "live_monitor_body"):
-            return
-        # no_show_all makes Gtk.Widget.show_all() a no-op, so lift it while applying state.
-        self.live_monitor_body.set_no_show_all(False)
-        if self._live_monitor_expanded:
-            self.live_monitor_body.show_all()
-            self.live_monitor_body.set_visible(True)
-        else:
-            self.live_monitor_body.hide()
-            self.live_monitor_body.set_visible(False)
-        self.live_monitor_body.set_no_show_all(True)
-        self.live_monitor_toggle.set_label("Hide" if self._live_monitor_expanded else "Show")
+        if hasattr(self, "live_monitor_sidebar"):
+            self.live_monitor_sidebar.sync_visibility(self._live_monitor_expanded)
+        elif hasattr(self, "live_monitor_body"):
+            # no_show_all makes Gtk.Widget.show_all() a no-op, so lift it while applying state.
+            self.live_monitor_body.set_no_show_all(False)
+            if self._live_monitor_expanded:
+                self.live_monitor_body.show_all()
+                self.live_monitor_body.set_visible(True)
+            else:
+                self.live_monitor_body.hide()
+                self.live_monitor_body.set_visible(False)
+            self.live_monitor_body.set_no_show_all(True)
+            self.live_monitor_toggle.set_label("Hide" if self._live_monitor_expanded else "Show")
+        if hasattr(self, "live_monitor_revealer"):
+            self.live_monitor_revealer.set_reveal_child(self._live_monitor_expanded)
 
     def _toggle_live_monitor(self) -> None:
         self._live_monitor_expanded = not self._live_monitor_expanded
@@ -627,6 +652,8 @@ class TchikoAssistantWindow(Gtk.Window):
 
     def _on_live_monitor_destroy(self, *_args: Any) -> None:
         self._destroyed = True
+        if hasattr(self, "live_monitor_sidebar"):
+            self.live_monitor_sidebar.stop_background_tasks()
         for attr in ("_telemetry_timer_id", "_live_monitor_timer_id"):
             tid = getattr(self, attr, None)
             if tid is not None:
@@ -723,31 +750,18 @@ class TchikoAssistantWindow(Gtk.Window):
             return False
         previous = {(row.key, row.state, row.detail) for row in self._live_status_rows}
         self._live_status_rows = list(rows)
-        for child in list(self.live_status_box.get_children()):
-            self.live_status_box.remove(child)
-        down = 0
         for row in rows:
-            chip = Gtk.Label(label=status_display_text(row))
-            chip.set_tooltip_text(row.detail)
-            chip.get_style_context().add_class("tchiko-live-chip")
-            chip.get_style_context().add_class(row.state)
-            self.live_status_box.add(chip)
-            if row.state == "down":
-                down += 1
             key = (row.key, row.state, row.detail)
             if previous and key not in previous:
                 LIVE_LOG.append("STATUS", f"{status_display_text(row)} — {row.detail}")
-        self.live_status_box.show_all()
         live_on = bool(self._live_mode is not None and getattr(self._live_mode, "is_active", False))
-        if live_on:
-            summary = "Live Mode on"
-        else:
-            summary = "Live Mode off"
-        if down:
-            summary += f" · {down} service{'s' if down != 1 else ''} down"
-        else:
-            summary += " · required services reachable"
-        self.live_monitor_summary.set_text(summary)
+        down = self.live_monitor_sidebar.render_status(rows, live_on=live_on)
+        header_btn = getattr(self, "live_monitor_header_btn", None)
+        if header_btn is not None:
+            tip = "Toggle Live Monitor sidebar (Ctrl+Shift+L)"
+            if down:
+                tip += f" · {down} service{'s' if down != 1 else ''} down"
+            header_btn.set_tooltip_text(tip)
         self._live_probe_pending = False
         return False
 
@@ -814,26 +828,7 @@ class TchikoAssistantWindow(Gtk.Window):
         return False
 
     def _append_live_log_row(self, entry: LiveLogEntry) -> bool:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        row._live_text = f"{entry.kind}  {entry.text}"
-        row._live_seq = entry.seq
-        ts = Gtk.Label(xalign=0.0)
-        ts.set_valign(Gtk.Align.START)
-        ts.set_markup(
-            f"<span font_family='{ui.PANGO_MONO}' size='small' foreground='{ui.TEXT_MUTED}'>"
-            f"{html.escape(entry.ts)}</span>"
-        )
-        badge = Gtk.Label(label=entry.kind)
-        badge.set_valign(Gtk.Align.START)
-        badge.set_size_request(64, -1)
-        badge.get_style_context().add_class("tchiko-badge")
-        badge.get_style_context().add_class(entry.kind.lower())
-        body = ui.label(entry.text, "dim", wrap=True, selectable=True)
-        row.pack_start(ts, False, False, 0)
-        row.pack_start(badge, False, False, 0)
-        row.pack_start(body, True, True, 0)
-        self.live_log_list.add(row)
-        row.show_all()
+        self.live_monitor_sidebar.append_log_row(entry)
         return False
 
     def _scroll_live_log(self) -> None:
@@ -1077,7 +1072,13 @@ class TchikoAssistantWindow(Gtk.Window):
         box.pack_start(self.host_title_lbl, False, False, 0)
         box.pack_start(self.host_sub_lbl, False, False, 0)
 
-        gauges = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, homogeneous=True)
+        gauges = Gtk.FlowBox()
+        gauges.set_selection_mode(Gtk.SelectionMode.NONE)
+        gauges.set_homogeneous(True)
+        gauges.set_column_spacing(12)
+        gauges.set_row_spacing(12)
+        gauges.set_min_children_per_line(1)
+        gauges.set_max_children_per_line(3)
         gauges.set_margin_top(8)
         self._gauges: Dict[str, Tuple[ui.RingGauge, Gtk.Label, Gtk.Label]] = {}
         for key, caption in (("cpu", "CPU LOAD"), ("ram", "MEMORY"), ("disk", "DISK  ·  HOME")):
@@ -1094,7 +1095,7 @@ class TchikoAssistantWindow(Gtk.Window):
             text.pack_start(value_lbl, False, False, 0)
             text.pack_start(detail_lbl, False, False, 0)
             card.pack_start(text, True, True, 0)
-            gauges.pack_start(card, True, True, 0)
+            gauges.add(card)
             self._gauges[key] = (ring, value_lbl, detail_lbl)
         box.pack_start(gauges, False, False, 0)
 
@@ -1122,9 +1123,15 @@ class TchikoAssistantWindow(Gtk.Window):
         qa_caption = ui.label("QUICK ACTIONS", "caption")
         qa_caption.set_margin_top(10)
         box.pack_start(qa_caption, False, False, 0)
-        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
-        for idx, (icon_name, a_title, a_desc, a_prompt) in enumerate(QUICK_ACTIONS):
-            grid.attach(self._tile(icon_name, a_title, a_desc, a_prompt), idx % 3, idx // 3, 1, 1)
+        grid = Gtk.FlowBox()
+        grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        grid.set_homogeneous(True)
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(10)
+        grid.set_min_children_per_line(1)
+        grid.set_max_children_per_line(3)
+        for icon_name, a_title, a_desc, a_prompt in QUICK_ACTIONS:
+            grid.add(self._tile(icon_name, a_title, a_desc, a_prompt))
         box.pack_start(grid, False, False, 0)
 
         scroll.add(box)
@@ -1662,9 +1669,8 @@ class TchikoAssistantWindow(Gtk.Window):
         chip_inner.pack_start(chip, False, False, 0)
         chip_row.pack_start(chip_inner, False, False, 0)
         shimmer = ui.ShimmerLoader(height=2, color_hex=ui.VIOLET)
-        shimmer.set_size_request(180, 2)
-        shimmer.set_halign(Gtk.Align.START)
-        chip_row.pack_start(shimmer, False, False, 0)
+        shimmer.set_hexpand(True)
+        chip_row.pack_start(shimmer, True, True, 0)
         reply.pack_start(chip_row, False, False, 0)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1713,10 +1719,44 @@ class TchikoAssistantWindow(Gtk.Window):
             if mode in ("listening", "executing", "verify", "recover"):
                 ctx.add_class(mode)
 
+    def _open_command_palette(self) -> None:
+        from .command_palette import PaletteAction, TchikoCommandPalette, show_shortcuts_dialog
+
+        actions = [
+            PaletteAction("chat", "Go to Chat", "Switch to the conversation feed", "NAV", lambda: self.stack.set_visible_child_name("chat"), badge_class="verified"),
+            PaletteAction("system", "Go to System Telemetry", "CPU, memory, disk ring gauges", "NAV", lambda: self.stack.set_visible_child_name("system"), badge_class="verified"),
+            PaletteAction("brain", "Go to Adaptive Brain", "Learning curve, knowledge & experiences", "NAV", lambda: self.stack.set_visible_child_name("brain"), badge_class="learn"),
+            PaletteAction("activity", "Go to Activity Timeline", "Full log of thoughts, tools, and verifications", "NAV", lambda: self.stack.set_visible_child_name("activity"), badge_class="thinking"),
+            PaletteAction("new", "New Chat", "Start a fresh conversation", "CMD", lambda: self._on_new_chat(), shortcut="Ctrl+N", badge_class="tool"),
+            PaletteAction("sidebar", "Toggle Chat History Sidebar", "Show or hide saved sessions", "CMD", self._toggle_history_sidebar, shortcut="Ctrl+B", badge_class="draft"),
+            PaletteAction("monitor", "Toggle Live Monitor", "Inspect Live Mode service probes & logs", "SYS", self._toggle_live_monitor, shortcut="Ctrl+Shift+L", badge_class="live"),
+            PaletteAction("doctor", "Run System Doctor", "Quick health check via /doctor", "TOOL", lambda: self.submit_external_command("/doctor"), badge_class="verify"),
+            PaletteAction("settings", "Open Settings", "Configure access, agent, live mode & remote", "SYS", self.on_open_settings, shortcut="Ctrl+,", badge_class="draft"),
+            PaletteAction("shortcuts", "Keyboard Shortcuts", "View all shortcuts", "HELP", lambda: show_shortcuts_dialog(self), shortcut="Ctrl+/", badge_class="ask"),
+        ]
+        if self.on_open_remote is not None:
+            actions.append(
+                PaletteAction("remote", "Open Tchiko RC Pairing", "Pair encrypted remote control device", "SYS", self.on_open_remote, badge_class="voice")
+            )
+        if self.on_toggle_voice is not None:
+            actions.append(
+                PaletteAction("voice", "Toggle Live Voice Mode", "Start or stop live voice & listening", "SYS", self.on_toggle_voice, badge_class="voice")
+            )
+        pal = getattr(self, "_command_palette", None)
+        if pal is not None:
+            try:
+                pal.destroy()
+            except Exception:
+                pass
+        self._command_palette = TchikoCommandPalette(self, actions)
+        self._command_palette.open_palette()
+
     def _on_thought_update(self, tid: int, thought_text: str) -> bool:
         if getattr(self, "_destroyed", False):
             return False
         task = self._active_tasks.get(tid)
+        if task is not None:
+            task.steps.append(("think", thought_text))
         self._append_activity("think", thought_text)
         self._set_task_chip(task, thought_text, mode="thinking")
         if task is not None and not task.tokens:
@@ -1728,6 +1768,8 @@ class TchikoAssistantWindow(Gtk.Window):
             return False
         task = self._active_tasks.get(tid)
         pl = phase.lower()
+        if task is not None:
+            task.steps.append((pl, text))
         self._append_activity(pl, text)
         mode = "verify" if "verif" in pl else ("recover" if ("recover" in pl or "repair" in pl or "roll" in pl) else ("executing" if "tool" in pl or "exec" in pl else "thinking"))
         self._set_task_chip(task, f"[{phase}] {text}", mode=mode)
@@ -1867,6 +1909,7 @@ class TchikoAssistantWindow(Gtk.Window):
         task = active_tasks.get(tid) if active_tasks is not None else None
         if task is not None:
             task.tools += 1
+            task.steps.append(("tool", f"{name}  {args}".strip()))
         self._append_activity("tool", f"{name}  {args}")
         self._set_task_chip(task, f"Running {name}…", mode="executing")
         self._refresh_multi_status("executing", f"Running {name}…")
@@ -1961,12 +2004,14 @@ class TchikoAssistantWindow(Gtk.Window):
                 self._render_experience_banner(task.content, ev)
         if task.pending_clarification is not None:
             self._render_clarification_card(task.content, task.pending_clarification)
-        task.content.show_all()
-        task.chip_row.destroy()
-
         elapsed = time.monotonic() - task.started
         took = f"{elapsed:.1f}s" if elapsed < 60 else f"{int(elapsed // 60)}m {int(elapsed % 60)}s"
         tools = task.tools
+        if task.steps:
+            self._render_steps_card(task.content, task.steps, took, tools)
+        task.content.show_all()
+        task.chip_row.destroy()
+
         parts = ([f"{tools} tool call{'s' if tools != 1 else ''}"] if tools else []) + [took]
         task.meta.set_markup(f"<span size='small'>{'  ·  '.join(parts)}</span>")
         task.footer.set_no_show_all(False)
@@ -2017,7 +2062,11 @@ class TchikoAssistantWindow(Gtk.Window):
 
                 body = Gtk.Box()
                 body.get_style_context().add_class("tchiko-code-body")
-                code_lbl = ui.label(content, "tchiko-code-text", wrap=True, selectable=True)
+                code_lbl = ui.label("", "tchiko-code-text", wrap=True, selectable=True)
+                try:
+                    code_lbl.set_markup(ui.highlight_code_pango(content, lang))
+                except Exception:
+                    code_lbl.set_text(content)
                 body.pack_start(code_lbl, True, True, 0)
                 card.pack_start(body, False, False, 0)
                 container.pack_start(card, False, False, 0)
@@ -2026,6 +2075,60 @@ class TchikoAssistantWindow(Gtk.Window):
                 lbl.set_markup(ui.markdown_to_pango(content))
                 container.pack_start(lbl, False, False, 0)
         container.show_all()
+
+    @staticmethod
+    def _render_steps_card(container: Gtk.Box, steps: List[Tuple[str, str]], took: str, tools: int) -> None:
+        """Render a collapsible inline reasoning & tool-call step card at the top of a turn."""
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.get_style_context().add_class("tchiko-steps-card")
+
+        summary_parts = [f"{len(steps)} step{'s' if len(steps) != 1 else ''}"]
+        if tools:
+            summary_parts.append(f"{tools} tool{'s' if tools != 1 else ''}")
+        summary_parts.append(took)
+        summary_txt = "  ·  ".join(summary_parts)
+
+        toggle = Gtk.Button(label=f"▸  {summary_txt}")
+        toggle.set_relief(Gtk.ReliefStyle.NONE)
+        toggle.set_halign(Gtk.Align.START)
+        toggle.get_style_context().add_class("tchiko-steps-toggle")
+        ui.set_accessible_name(toggle, f"Toggle reasoning steps ({summary_txt})")
+        card.pack_start(toggle, False, False, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        body.get_style_context().add_class("tchiko-steps-body")
+        for kind, text in steps[-20:]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            kl = kind.lower()
+            badge_cls = (
+                "tool" if kl == "tool"
+                else "verify" if "verif" in kl
+                else "recover" if ("recover" in kl or "repair" in kl or "roll" in kl)
+                else "thinking"
+            )
+            badge = ui.label(kl.upper()[:8], "tchiko-badge", badge_cls)
+            badge.set_valign(Gtk.Align.START)
+            row.pack_start(badge, False, False, 0)
+            row.pack_start(ui.label(" ".join(text.split())[:220], "dim", wrap=True, selectable=True), True, True, 0)
+            body.pack_start(row, False, False, 0)
+        body.set_no_show_all(True)
+        body.hide()
+        card.pack_start(body, False, False, 0)
+
+        def _toggle_steps(_btn: Gtk.Button) -> None:
+            showing = not body.get_visible()
+            if showing:
+                body.set_no_show_all(False)
+                body.show_all()
+                body.set_no_show_all(True)
+                toggle.set_label(f"▾  {summary_txt}")
+            else:
+                body.hide()
+                toggle.set_label(f"▸  {summary_txt}")
+
+        toggle.connect("clicked", _toggle_steps)
+        container.pack_start(card, False, False, 0)
+        container.reorder_child(card, 0)
 
     @staticmethod
     def _copy_to_clipboard(text: str, btn: Gtk.Button) -> None:

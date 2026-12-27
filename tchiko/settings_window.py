@@ -93,13 +93,16 @@ class TchikoSettingsWindow(Gtk.Window):
         self._cap_switches: Dict[str, Gtk.Switch] = {}
         self._coat_buttons: Dict[str, Gtk.RadioButton] = {}
         self._nav_buttons: Dict[str, Gtk.RadioButton] = {}
+        self._env_link_pills: Dict[str, Gtk.Label] = {}
         self._save_timer_id: int = 0
         self._save_debounce_ms: int = 380
 
         ui.apply_theme()
         self.get_style_context().add_class("tchiko-window")
         ui.enable_frosted_window(self)
-        self.set_default_size(820, 640)
+        self.set_default_size(860, 660)
+        self.set_size_request(480, 420)
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(False)
         self.connect("delete-event", self._on_delete_event)
@@ -161,9 +164,25 @@ class TchikoSettingsWindow(Gtk.Window):
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(140)
 
-        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         sidebar.get_style_context().add_class("tchiko-sidebar")
-        sidebar.set_size_request(190, -1)
+        sidebar.set_size_request(206, -1)
+
+        # Instant sidebar search filter (matches section title & keywords)
+        self.nav_search_entry = Gtk.Entry()
+        self.nav_search_entry.get_style_context().add_class("tchiko-search")
+        self.nav_search_entry.set_placeholder_text("Filter settings…")
+        self.nav_search_entry.set_margin_bottom(6)
+        ui.set_accessible_name(self.nav_search_entry, "Filter settings sections")
+        sidebar.pack_start(self.nav_search_entry, False, False, 0)
+
+        nav_keywords = {
+            "access": "access permissions sandbox review full allow approve security",
+            "agent": "agent model gemini vllm ollama thinking instructions workspace",
+            "live": "live mode voice stt tts vlm screen audio mic silero cosyvoice",
+            "companion": "companion ghost boopface theme coat size opacity edge peek",
+            "remote": "remote rc pair cloudflare tunnel mobile qr sigil",
+        }
         group: Optional[Gtk.RadioButton] = None
         for page_id, icon_name, title, builder in (
             ("access", "security-high-symbolic", "Access", self._build_access_page),
@@ -184,6 +203,19 @@ class TchikoSettingsWindow(Gtk.Window):
             self._nav_buttons[page_id] = btn
             sidebar.pack_start(btn, False, False, 0)
 
+        def _filter_nav(entry: Gtk.Entry) -> None:
+            q = entry.get_text().strip().lower()
+            first_match: Optional[str] = None
+            for pid, btn in self._nav_buttons.items():
+                match = not q or q in nav_keywords.get(pid, pid)
+                btn.set_visible(match)
+                if match and first_match is None:
+                    first_match = pid
+            if q and first_match is not None and not self._nav_buttons[self.stack.get_visible_child_name() or first_match].get_visible():
+                self.open_page(first_match)
+
+        self.nav_search_entry.connect("changed", _filter_nav)
+
         self.status_lbl = Gtk.Label(xalign=0.0)
         self.status_lbl.set_line_wrap(True)
         self.status_lbl.set_margin_start(12)
@@ -193,8 +225,14 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         sidebar.pack_end(self.status_lbl, False, False, 0)
 
-        root.pack_start(sidebar, False, False, 0)
-        root.pack_start(self.stack, True, True, 0)
+        # User-resizable horizontal Paned split between sidebar and content
+        self.main_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.main_paned.set_wide_handle(True)
+        self.main_paned.set_position(216)
+        sidebar.set_size_request(140, -1)
+        self.main_paned.pack1(sidebar, resize=False, shrink=True)
+        self.main_paned.pack2(self.stack, resize=True, shrink=True)
+        root.pack_start(self.main_paned, True, True, 0)
         self.add(root)
 
     @staticmethod
@@ -256,6 +294,47 @@ class TchikoSettingsWindow(Gtk.Window):
         row.pack_end(control, False, False, 0)
         card.pack_start(row, False, False, 0)
         return row
+
+    def _env_link_row(
+        self, card: Gtk.Box, field_name: str, title: str, description: str, icon_name: str = ""
+    ) -> Gtk.Box:
+        """Compact read-only status row linking directly to the Environment Vault."""
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pill = ui.label("Not set", "tchiko-vault-status-pill")
+        pill.set_valign(Gtk.Align.CENTER)
+        self._env_link_pills[field_name] = pill
+        controls.pack_start(pill, False, False, 0)
+
+        open_btn = Gtk.Button(label="Environment →")
+        open_btn.get_style_context().add_class("tchiko-btn")
+        open_btn.set_valign(Gtk.Align.CENTER)
+        open_btn.set_sensitive(self.on_open_environment is not None)
+        open_btn.connect("clicked", lambda *_: self.on_open_environment and self.on_open_environment())
+        controls.pack_start(open_btn, False, False, 0)
+        return self._row(card, title, description, controls, icon_name)
+
+    def _sync_env_link_pills(self, data: Dict[str, Any]) -> None:
+        from .env_store import FIELDS_BY_NAME
+
+        for name, pill in self._env_link_pills.items():
+            field = FIELDS_BY_NAME.get(name)
+            val = ""
+            if field is not None and field.config_path:
+                cur: Any = data
+                for part in field.config_path:
+                    if not isinstance(cur, dict):
+                        cur = ""
+                        break
+                    cur = cur.get(part)
+                val = str(cur or "").strip()
+            ctx = pill.get_style_context()
+            ctx.remove_class("saved")
+            ctx.remove_class("env")
+            if val:
+                pill.set_text("Set")
+                ctx.add_class("saved")
+            else:
+                pill.set_text("Not set")
 
     def _combo(self, choices: List[Tuple[str, str]]) -> Gtk.ComboBoxText:
         combo = Gtk.ComboBoxText()
@@ -325,23 +404,21 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         self.vllm_url_entry = Gtk.Entry()
         self.vllm_url_entry.set_placeholder_text("http://127.0.0.1:8001")
-        self.vllm_url_entry.set_width_chars(28)
         self.vllm_url_entry.connect("changed", self._on_field_changed)
-        self._row(
+        self._env_link_row(
             card,
+            "vllm_base_url",
             "vLLM server URL",
-            "OpenAI-compatible base URL for `vllm serve` (e.g. http://127.0.0.1:8001)",
-            self.vllm_url_entry,
+            "Managed in Environment Vault (URLs tab)",
         )
         self.vllm_model_entry = Gtk.Entry()
         self.vllm_model_entry.set_placeholder_text("auto-detect from /v1/models")
-        self.vllm_model_entry.set_width_chars(28)
         self.vllm_model_entry.connect("changed", self._on_field_changed)
-        self._row(
+        self._env_link_row(
             card,
+            "vllm_model",
             "vLLM model override",
-            "Leave empty to automatically use the active model served by vLLM",
-            self.vllm_model_entry,
+            "Managed in Environment Vault (URLs → Model overrides)",
         )
 
         learn = self._group(page, "Learning & Conversation")
@@ -421,7 +498,7 @@ class TchikoSettingsWindow(Gtk.Window):
             btn.get_style_context().add_class("tchiko-coat")
             inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             thumb = Gtk.Image()
-            px = 84 * max(1, self.get_scale_factor())
+            px = 84 * ui.safe_scale_factor(self)
             ui.set_hidpi_pixbuf(thumb, preview.render_to_pixbuf(px, px, theme_name=theme_key, opacity=1.0), 84)
             inner.pack_start(thumb, False, False, 0)
             inner.pack_start(Gtk.Label(label=coat_name), False, False, 0)
@@ -434,21 +511,24 @@ class TchikoSettingsWindow(Gtk.Window):
         look = self._group(page, "Appearance")
         self.size_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 90, 220, 5)
         self.size_scale.set_draw_value(False)
-        self.size_scale.set_size_request(220, -1)
+        self.size_scale.set_size_request(110, -1)
+        self.size_scale.set_hexpand(True)
         self.size_scale.connect("value-changed", self._on_field_changed)
         self.size_value_lbl = ui.label("", "dim", xalign=1.0)
         self.size_value_lbl.set_width_chars(6)
         self._row(look, "Size", "", self._with_value(self.size_scale, self.size_value_lbl))
         self.opacity_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.40, 1.0, 0.02)
         self.opacity_scale.set_draw_value(False)
-        self.opacity_scale.set_size_request(220, -1)
+        self.opacity_scale.set_size_request(110, -1)
+        self.opacity_scale.set_hexpand(True)
         self.opacity_scale.connect("value-changed", self._on_field_changed)
         self.opacity_value_lbl = ui.label("", "dim", xalign=1.0)
         self.opacity_value_lbl.set_width_chars(6)
         self._row(look, "Opacity", "", self._with_value(self.opacity_scale, self.opacity_value_lbl))
         self.speed_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.4, 2.0, 0.1)
         self.speed_scale.set_draw_value(False)
-        self.speed_scale.set_size_request(220, -1)
+        self.speed_scale.set_size_request(110, -1)
+        self.speed_scale.set_hexpand(True)
         self.speed_scale.connect("value-changed", self._on_field_changed)
         self.speed_value_lbl = ui.label("", "dim", xalign=1.0)
         self.speed_value_lbl.set_width_chars(6)
@@ -468,7 +548,8 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         self.auto_hide_delay_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 120, 5)
         self.auto_hide_delay_scale.set_draw_value(False)
-        self.auto_hide_delay_scale.set_size_request(220, -1)
+        self.auto_hide_delay_scale.set_size_request(110, -1)
+        self.auto_hide_delay_scale.set_hexpand(True)
         self.auto_hide_delay_scale.connect("value-changed", self._on_field_changed)
         self.auto_hide_delay_lbl = ui.label("", "dim", xalign=1.0)
         self.auto_hide_delay_lbl.set_width_chars(6)
@@ -521,24 +602,20 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         self.gemini_live_duplex_entry = Gtk.Entry()
         self.gemini_live_duplex_entry.set_placeholder_text("gemini-live-duplex-1 (MODEL_GEMINI_LIVE_DUPLEX)")
-        self.gemini_live_duplex_entry.set_width_chars(28)
         self.gemini_live_duplex_entry.connect("changed", self._on_field_changed)
-        self._row(voice, "Gemini Live Duplex model", "Full-duplex Live model (`MODEL_GEMINI_LIVE_DUPLEX`)", self.gemini_live_duplex_entry)
+        self._env_link_row(voice, "gemini_live_duplex_model", "Gemini Live Duplex model", "Managed in Environment Vault (`MODEL_GEMINI_LIVE_DUPLEX`)")
         self.gemini_live_entry = Gtk.Entry()
         self.gemini_live_entry.set_placeholder_text("gemini-live-1 (MODEL_GEMINI_LIVE)")
-        self.gemini_live_entry.set_width_chars(28)
         self.gemini_live_entry.connect("changed", self._on_field_changed)
-        self._row(voice, "Gemini Live model", "Realtime Live model (`MODEL_GEMINI_LIVE`)", self.gemini_live_entry)
+        self._env_link_row(voice, "gemini_live_model", "Gemini Live model", "Managed in Environment Vault (`MODEL_GEMINI_LIVE`)")
         self.gemini_tts_entry = Gtk.Entry()
         self.gemini_tts_entry.set_placeholder_text("gemini-2.5-flash-preview-tts (MODEL_GEMINI_TTS)")
-        self.gemini_tts_entry.set_width_chars(28)
         self.gemini_tts_entry.connect("changed", self._on_field_changed)
-        self._row(voice, "Gemini TTS model", "Speech synthesis model (`MODEL_GEMINI_TTS`)", self.gemini_tts_entry)
+        self._env_link_row(voice, "gemini_tts_model", "Gemini TTS model", "Managed in Environment Vault (`MODEL_GEMINI_TTS`)")
         self.vllm_tts_url_entry = Gtk.Entry()
         self.vllm_tts_url_entry.set_placeholder_text("http://127.0.0.1:8003 (CosyVoice3 /v1/audio/speech)")
-        self.vllm_tts_url_entry.set_width_chars(28)
         self.vllm_tts_url_entry.connect("changed", self._on_field_changed)
-        self._row(voice, "TTS URL", "CosyVoice3 / Kokoro speech server (`/v1/audio/speech`)", self.vllm_tts_url_entry)
+        self._env_link_row(voice, "vllm_tts_base_url", "TTS URL", "Managed in Environment Vault (CosyVoice3 / Kokoro server)")
         self.voice_model_combo = self._combo([(m, m) for m in VOICE_MODELS])
         self._row(voice, "STT / voice model", "Default: granite-speech; parakeet, Qwen3-ASR, and Voxtral are listed alternatives", self.voice_model_combo)
         self.voice_preset_combo = self._combo(list(VOICE_CHOICES))
@@ -550,6 +627,13 @@ class TchikoSettingsWindow(Gtk.Window):
             test_v_btn.connect("clicked", lambda *_: self.on_test_voice())
             voice_box.pack_start(test_v_btn, False, False, 0)
         self._row(voice, "Voice", "Choose from 40 voices across 20 languages", voice_box)
+        self.voice_input_device_combo = self._combo([("", "System default microphone")])
+        self._row(
+            voice,
+            "Input microphone",
+            "PipeWire source for Live Mode (avoid clipped or railed onboard inputs)",
+            self.voice_input_device_combo,
+        )
         self.live_silent_actions_switch = self._switch()
         self._row(
             voice,
@@ -571,6 +655,17 @@ class TchikoSettingsWindow(Gtk.Window):
         vision = self._group(page, "Visual Desktop Control (Computer Use)")
         self.vision_model_combo = self._combo([(m, m) for m in VISION_MODELS])
         self._row(vision, "Vision model", "Default: LFM2.5-VL-3B + DSpark; Qwen2.5-VL is the slow-brain fallback", self.vision_model_combo)
+        self.gemini_fallback_combo = self._combo([
+            ("gemini-flash-lite-latest", "gemini-flash-lite-latest (fastest, ~0.9s)"),
+            ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite (~1.5s)"),
+            ("gemini-2.5-flash", "gemini-2.5-flash (~1.9s)"),
+        ])
+        self._row(
+            vision,
+            "Gemini Live REST fallback",
+            "Fallback REST model used when Gemini Live WebSocket fails or returns no tool call",
+            self.gemini_fallback_combo,
+        )
         self.desktop_backend_combo = self._combo(list(DESKTOP_BACKENDS))
         self._row(
             vision,
@@ -580,13 +675,12 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         self.desktop_mcp_url_entry = Gtk.Entry()
         self.desktop_mcp_url_entry.set_placeholder_text("http://127.0.0.1:7860/mcp")
-        self.desktop_mcp_url_entry.set_width_chars(28)
         self.desktop_mcp_url_entry.connect("changed", self._on_field_changed)
-        self._row(
+        self._env_link_row(
             vision,
+            "mcp_server_url",
             "MCP server URL",
-            "Streamable HTTP endpoint for screenenv Docker sandbox or tchiko-desktop-mcp",
-            self.desktop_mcp_url_entry,
+            "Managed in Environment Vault (screenenv / tchiko-desktop-mcp endpoint)",
         )
         self.desktop_atspi_invoke_switch = self._switch()
         self._row(
@@ -604,7 +698,8 @@ class TchikoSettingsWindow(Gtk.Window):
         )
         self.vision_steps_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 25, 1)
         self.vision_steps_scale.set_draw_value(False)
-        self.vision_steps_scale.set_size_request(220, -1)
+        self.vision_steps_scale.set_size_request(110, -1)
+        self.vision_steps_scale.set_hexpand(True)
         self.vision_steps_scale.connect("value-changed", self._on_field_changed)
         self.vision_steps_lbl = ui.label("", "dim", xalign=1.0)
         self.vision_steps_lbl.set_width_chars(6)
@@ -660,61 +755,37 @@ class TchikoSettingsWindow(Gtk.Window):
 
         cf_card = self._group(page, "Cloudflare Tunnel Token")
 
-        # Token entry + show/hide toggle
-        tok_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Hidden backing controls preserved for programmatic callers & tests;
+        # users manage tunnel token & public URL directly in the Environment Vault.
         self.cf_token_entry = Gtk.Entry()
         self.cf_token_entry.set_visibility(False)
         self.cf_token_entry.set_invisible_char("•")
         self.cf_token_entry.set_placeholder_text("Paste tunnel token (eyJ…) or cloudflared command")
-        self.cf_token_entry.set_width_chars(30)
         self.cf_token_entry.connect("activate", self._on_save_cf_tunnel)
-        tok_box.pack_start(self.cf_token_entry, True, True, 0)
-
         self.cf_token_vis_btn = Gtk.ToggleButton(label="Show")
-        self.cf_token_vis_btn.get_style_context().add_class("tchiko-btn")
         self.cf_token_vis_btn.connect("toggled", self._on_toggle_cf_token_vis)
-        tok_box.pack_start(self.cf_token_vis_btn, False, False, 0)
-
-        self._row(
-            cf_card,
-            "Tunnel token",
-            "Paste the token from Cloudflare Zero Trust (or the full `cloudflared service install ...` command).",
-            tok_box,
-            "dialog-password-symbolic",
-        )
-
         self.cf_public_url_entry = Gtk.Entry()
         self.cf_public_url_entry.set_placeholder_text("https://rc.yourdomain.com")
-        self.cf_public_url_entry.set_width_chars(30)
         self.cf_public_url_entry.connect("activate", self._on_save_cf_tunnel)
-        self._row(
-            cf_card,
-            "Public URL (optional)",
-            "Custom hostname configured in Cloudflare Zero Trust, used for the QR code and One-Step Link.",
-            self.cf_public_url_entry,
-            "web-browser-symbolic",
-        )
-
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.cf_clear_btn = Gtk.Button(label="Clear Token")
-        self.cf_clear_btn.get_style_context().add_class("tchiko-btn")
         self.cf_clear_btn.connect("clicked", self._on_clear_cf_tunnel)
-        btn_row.pack_start(self.cf_clear_btn, False, False, 0)
-
         self.cf_save_btn = Gtk.Button(label="Save Tunnel Settings")
-        self.cf_save_btn.get_style_context().add_class("tchiko-primary")
         self.cf_save_btn.connect("clicked", self._on_save_cf_tunnel)
-        btn_row.pack_start(self.cf_save_btn, False, False, 0)
-        btn_box.pack_start(btn_row, False, False, 0)
-
         self.cf_feedback_lbl = ui.label("", "dim", wrap=True)
-        btn_box.pack_start(self.cf_feedback_lbl, False, False, 0)
-        self._row(
+
+        self._env_link_row(
             cf_card,
-            "Apply changes",
-            "Saving a token automatically activates the Cloudflare Tunnel; clearing it switches back to LAN.",
-            btn_box,
+            "cloudflare_tunnel_token",
+            "Tunnel token",
+            "Stored encrypted in Environment Vault (Tokens tab)",
+            "dialog-password-symbolic",
+        )
+        self._env_link_row(
+            cf_card,
+            "rc_public_url",
+            "Public URL (optional)",
+            "Managed in Environment Vault (URLs tab)",
+            "web-browser-symbolic",
         )
 
         # cloudflared binary status row
@@ -804,14 +875,42 @@ class TchikoSettingsWindow(Gtk.Window):
             items = payload.get("data") if isinstance(payload, dict) else []
             return [str(m.get("id") or "").strip() for m in (items or []) if isinstance(m, dict) and m.get("id")]
 
+        def _fetch_ollama_vision_ids(base_url: str) -> List[str]:
+            import json
+            import urllib.request
+
+            try:
+                req = urllib.request.Request(f"{base_url}/api/tags", method="GET")
+                with urllib.request.urlopen(req, timeout=0.8) as resp:
+                    if resp.status != 200:
+                        return []
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception:
+                return []
+            items = payload.get("models") if isinstance(payload, dict) else []
+            out: List[str] = []
+            for m in items or []:
+                if not isinstance(m, dict) or not m.get("name"):
+                    continue
+                caps = m.get("capabilities") or []
+                if "vision" in caps:
+                    out.append(str(m["name"]).strip())
+            return out
+
         def _worker() -> None:
             from .gemini_speech import gemini_api_key
             from .noca_live import probe_noca_runtime
+            from .voice_engine import list_pipewire_input_sources
 
             stt_models = _fetch_model_ids(stt_url)
             tts_models = _fetch_model_ids(tts_url)
             vlm_models = _fetch_model_ids(vlm_url)
             ollama_models = _fetch_model_ids("http://127.0.0.1:11434", "/api/tags")
+            ollama_vision_models = _fetch_ollama_vision_ids("http://127.0.0.1:11434")
+            try:
+                input_sources = list_pipewire_input_sources()
+            except Exception:
+                input_sources = []
             try:
                 gemini_ready = bool(gemini_api_key())
             except Exception:
@@ -827,6 +926,8 @@ class TchikoSettingsWindow(Gtk.Window):
                 "tts_models": tts_models,
                 "vlm_models": vlm_models,
                 "ollama_up": bool(ollama_models),
+                "ollama_vision_models": ollama_vision_models,
+                "input_sources": input_sources,
                 "gemini_ready": gemini_ready,
                 "noca_ready": noca_ready,
             }
@@ -891,14 +992,66 @@ class TchikoSettingsWindow(Gtk.Window):
             str(voice_cfg.get("stt_model") or voice_cfg.get("model") or ""),
         )
 
-        vlm_choices: List[Tuple[str, str]] = [(m, m) for m in vlm_models]
+        ollama_vision_models: List[str] = list(state.get("ollama_vision_models") or [])
+        self._last_vlm_server_models = set(vlm_models)
+        vlm_choices: List[Tuple[str, str]] = []
+        seen_vlm: set[str] = set()
+        for m in vlm_models:
+            if m and m not in seen_vlm:
+                seen_vlm.add(m)
+                vlm_choices.append((m, f"{m} (vLLM)"))
+        if gemini_ready:
+            live_gem = str(voice_cfg.get("gemini_live_model") or "gemini-live-1").strip() or "gemini-live-1"
+            for gid, glabel in (
+                (f"gemini-live:{live_gem}", f"gemini-live:{live_gem} (Gemini Live WS)"),
+                ("gemini:gemini-3.5-flash-lite", "gemini:gemini-3.5-flash-lite (Gemini REST)"),
+                ("gemini:gemini-2.5-flash", "gemini:gemini-2.5-flash (Gemini REST)"),
+            ):
+                if gid not in seen_vlm:
+                    seen_vlm.add(gid)
+                    vlm_choices.append((gid, glabel))
+        for m in ollama_vision_models:
+            if m and m not in seen_vlm:
+                seen_vlm.add(m)
+                vlm_choices.append((m, f"{m} (Ollama)"))
         if not vlm_choices:
             vlm_choices = [("", "No healthy VLM server running")]
+        cur_vision = str(dc_cfg.get("vision_model") or "").strip()
+        cur_vllm = str(dc_cfg.get("vllm_vision_model") or "").strip()
+        if cur_vision in seen_vlm:
+            preferred_vlm = cur_vision
+        elif cur_vllm in seen_vlm:
+            preferred_vlm = cur_vllm
+        else:
+            preferred_vlm = cur_vision or cur_vllm
         self._replace_combo_choices(
             self.vision_model_combo,
             vlm_choices,
-            str(dc_cfg.get("vllm_vision_model") or dc_cfg.get("vision_model") or ""),
+            preferred_vlm,
         )
+
+        input_sources: List[Tuple[str, str]] = list(state.get("input_sources") or [])
+        saved_input_dev = str(voice_cfg.get("input_device") or "").strip()
+        input_choices: List[Tuple[str, str]] = [("", "System default microphone")]
+        seen_inputs: set[str] = {""}
+        for name, label in input_sources:
+            if name and name not in seen_inputs:
+                seen_inputs.add(name)
+                input_choices.append((name, label))
+        if saved_input_dev and saved_input_dev not in seen_inputs:
+            input_choices.append((saved_input_dev, f"{saved_input_dev} (disconnected)"))
+        self._replace_combo_choices(
+            self.voice_input_device_combo,
+            input_choices,
+            saved_input_dev,
+        )
+        if not saved_input_dev:
+            prev_updating = self._updating_ui
+            self._updating_ui = True
+            try:
+                self.voice_input_device_combo.set_active_id("")
+            finally:
+                self._updating_ui = prev_updating
         return False
 
     def _refresh_cf_binary_status(self) -> None:
@@ -1136,6 +1289,10 @@ class TchikoSettingsWindow(Gtk.Window):
                 self.vllm_tts_url_entry.set_text(saved_vtts)
             self.voice_model_combo.set_active_id(str(voice_cfg.get("model", "ibm-granite/granite-speech-5.0-470m-turboctc")))
             self.voice_preset_combo.set_active_id(str(voice_cfg.get("voice", "female-american-english")))
+            saved_input_dev = str(voice_cfg.get("input_device") or "").strip()
+            if saved_input_dev and self.voice_input_device_combo.set_active_id(saved_input_dev) is False:
+                self.voice_input_device_combo.append(saved_input_dev, saved_input_dev)
+            self.voice_input_device_combo.set_active_id(saved_input_dev)
             silent_actions = bool(live_cfg.get("silent_actions", True))
             self.live_silent_actions_switch.set_active(silent_actions)
             self.voice_ack_switch.set_active(bool(voice_cfg.get("speak_acknowledgements", False)))
@@ -1148,6 +1305,9 @@ class TchikoSettingsWindow(Gtk.Window):
             self.voice_done_switch.set_sensitive(not silent_actions)
             dc_cfg = data.get("desktop_control", {})
             self.vision_model_combo.set_active_id(str(dc_cfg.get("vision_model", "LiquidAI/LFM2.5-VL-3B")))
+            self.gemini_fallback_combo.set_active_id(
+                str(dc_cfg.get("gemini_vision_fallback") or "gemini-flash-lite-latest")
+            )
             self.desktop_backend_combo.set_active_id(str(dc_cfg.get("backend", "auto")))
             self.desktop_mcp_url_entry.set_text(str(dc_cfg.get("mcp_server_url", "")))
             self.desktop_atspi_invoke_switch.set_active(bool(dc_cfg.get("use_atspi_invoke", False)))
@@ -1166,6 +1326,7 @@ class TchikoSettingsWindow(Gtk.Window):
                 )
             if self.cf_public_url_entry.get_text() != saved_pub:
                 self.cf_public_url_entry.set_text(saved_pub)
+            self._sync_env_link_pills(data)
             cf_ctx = self.cf_hero.get_style_context()
             cf_ctx.remove_class("tchiko-hero-ok")
             cf_ctx.remove_class("tchiko-hero-review")
@@ -1341,6 +1502,7 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg["model"] = self.voice_model_combo.get_active_id() or "ibm-granite/granite-speech-5.0-470m-turboctc"
         voice_cfg["stt_model"] = voice_cfg["model"]
         voice_cfg["voice"] = self.voice_preset_combo.get_active_id() or "female-american-english"
+        voice_cfg["input_device"] = self.voice_input_device_combo.get_active_id() or ""
         voice_cfg["speak_acknowledgements"] = self.voice_ack_switch.get_active()
         voice_cfg["wake_word_only"] = self.voice_wake_switch.get_active()
         voice_cfg["barge_in"] = self.voice_barge_switch.get_active()
@@ -1348,7 +1510,16 @@ class TchikoSettingsWindow(Gtk.Window):
         voice_cfg["speak_completions"] = self.voice_done_switch.get_active()
 
         dc_cfg = self.config.data.setdefault("desktop_control", {})
-        dc_cfg["vision_model"] = self.vision_model_combo.get_active_id() or "gemma4:e4b"
+        picked_vlm = self.vision_model_combo.get_active_id() or ""
+        if picked_vlm:
+            dc_cfg["vision_model"] = picked_vlm
+            if picked_vlm in getattr(self, "_last_vlm_server_models", set()):
+                dc_cfg["vllm_vision_model"] = picked_vlm
+        elif not dc_cfg.get("vision_model"):
+            dc_cfg["vision_model"] = "gemma4:e4b"
+        dc_cfg["gemini_vision_fallback"] = (
+            self.gemini_fallback_combo.get_active_id() or "gemini-flash-lite-latest"
+        )
         dc_cfg["backend"] = self.desktop_backend_combo.get_active_id() or "auto"
         dc_cfg["mcp_server_url"] = self.desktop_mcp_url_entry.get_text().strip()
         dc_cfg["use_atspi_invoke"] = self.desktop_atspi_invoke_switch.get_active()

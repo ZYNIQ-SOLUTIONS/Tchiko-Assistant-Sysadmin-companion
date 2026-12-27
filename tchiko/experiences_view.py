@@ -66,13 +66,13 @@ class LearningCurveChart(Gtk.Image):
         self._render()
 
     def _on_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
-        w = max(240, alloc.width)
+        w = max(140, alloc.width)
         if abs(w - self._last_width) >= 8:
             self._last_width = w
             GLib.idle_add(self._render)
 
     def _render(self) -> bool:
-        w = max(240, self._last_width or self.get_allocation().width or 680)
+        w = max(140, self._last_width or self.get_allocation().width or 680)
         h = self._chart_h
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surface)
@@ -294,15 +294,21 @@ class ExperiencesView(Gtk.Box):
         head.pack_end(btn_box, False, False, 0)
         self.pack_start(head, False, False, 0)
 
-        # KPI strip
-        kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+        # KPI strip (reflows smoothly from 3 columns down to 1 on narrow panes)
+        kpi_row = Gtk.FlowBox()
+        kpi_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        kpi_row.set_homogeneous(True)
+        kpi_row.set_column_spacing(10)
+        kpi_row.set_row_spacing(10)
+        kpi_row.set_min_children_per_line(1)
+        kpi_row.set_max_children_per_line(3)
         self.kpi_total_val = ui.label("0", "title")
         self.kpi_total_sub = ui.label("0 hardened · 0 verified", "dim")
-        kpi_row.pack_start(self._kpi_card("EXPERIENCES", self.kpi_total_val, self.kpi_total_sub), True, True, 0)
+        kpi_row.add(self._kpi_card("EXPERIENCES", self.kpi_total_val, self.kpi_total_sub))
 
         self.kpi_runs_val = ui.label("0", "title")
         self.kpi_runs_sub = ui.label("0 self-recoveries", "dim")
-        kpi_row.pack_start(self._kpi_card("TOOL RUNS", self.kpi_runs_val, self.kpi_runs_sub), True, True, 0)
+        kpi_row.add(self._kpi_card("TOOL RUNS", self.kpi_runs_val, self.kpi_runs_sub))
 
         # Success rate card with RingGauge
         rate_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -318,7 +324,7 @@ class ExperiencesView(Gtk.Box):
         rate_text.pack_start(self.kpi_rate_val, False, False, 0)
         rate_text.pack_start(self.kpi_rate_sub, False, False, 0)
         rate_card.pack_start(rate_text, True, True, 0)
-        kpi_row.pack_start(rate_card, True, True, 0)
+        kpi_row.add(rate_card)
         self.pack_start(kpi_row, False, False, 0)
 
         # Learning curve card
@@ -328,14 +334,20 @@ class ExperiencesView(Gtk.Box):
         chart_card.pack_start(self.curve_chart, True, True, 0)
         self.pack_start(chart_card, False, False, 0)
 
-        # Filter + search bar
-        filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Filter + search bar (pills wrap cleanly when narrow)
+        filter_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.search_entry = Gtk.Entry()
         self.search_entry.set_placeholder_text("Filter experiences by name, trigger, or category…")
         self.search_entry.get_style_context().add_class("tchiko-search")
         self.search_entry.connect("changed", self._on_search_changed)
-        filter_row.pack_start(self.search_entry, True, True, 0)
+        filter_row.pack_start(self.search_entry, False, False, 0)
 
+        pills_flow = Gtk.FlowBox()
+        pills_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        pills_flow.set_column_spacing(6)
+        pills_flow.set_row_spacing(6)
+        pills_flow.set_min_children_per_line(2)
+        pills_flow.set_max_children_per_line(5)
         group: Optional[Gtk.RadioButton] = None
         for f_key, f_lbl in (
             ("ALL", "All"),
@@ -350,13 +362,14 @@ class ExperiencesView(Gtk.Box):
             btn.get_style_context().add_class("tchiko-filter-btn")
             btn.connect("toggled", self._on_filter_toggled, f_key)
             self._filter_buttons[f_key] = btn
-            filter_row.pack_start(btn, False, False, 0)
+            pills_flow.add(btn)
+        filter_row.pack_start(pills_flow, False, False, 0)
         self.pack_start(filter_row, False, False, 0)
 
         # Master-detail split
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         paned.set_position(315)
-        paned.set_wide_handle(False)
+        paned.set_wide_handle(True)
 
         # Left: Experience list
         list_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -465,7 +478,7 @@ class ExperiencesView(Gtk.Box):
 
         code_scroll = Gtk.ScrolledWindow()
         code_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        code_scroll.set_min_content_height(210)
+        code_scroll.set_min_content_height(120)
         code_scroll.get_style_context().add_class("tchiko-scroll")
         self.code_view = Gtk.TextView()
         self.code_view.set_editable(False)

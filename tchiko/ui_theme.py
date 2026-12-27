@@ -45,15 +45,20 @@ TEXT_SECONDARY = "#a3abbd"
 TEXT_MUTED = "#6d768c"
 
 # Semantic state palette (Crimson stays primary/executing; Cyan=listening, Violet=thinking, Emerald=ready, Amber=confirm)
+CANVAS_DEEP = "#0c0e15"
 ACCENT = "#e5484d"
 ACCENT_HOVER = "#f2555a"
 ACCENT_TEXT = "#ff8a8e"
 CYAN = "#22d3ee"
 CYAN_TEXT = "#67e8f9"
+SKY = "#38bdf8"
+BLUE = "#60a5fa"
+PINK = "#f472b6"
 VIOLET = "#a78bfa"
 VIOLET_TEXT = "#c4b5fd"
 SUCCESS = "#34d399"
 WARNING = "#f5a524"
+DANGER = ACCENT
 CODE_TEXT = "#dce1ec"
 
 FONT_UI = '"Ubuntu Sans", "Inter", "Cantarell", "Noto Sans", sans-serif'
@@ -596,19 +601,25 @@ list.tchiko-timeline row:hover {{
 .tchiko-badge.live {{ background-color: alpha(@t_success, 0.14); border-color: alpha(@t_success, 0.34); color: @t_success; }}
 .tchiko-badge.screen, .tchiko-badge.desktop {{ background-color: alpha(@t_violet, 0.14); border-color: alpha(@t_violet, 0.34); color: {VIOLET_TEXT}; }}
 .tchiko-badge.tts {{ background-color: alpha(@t_accent, 0.14); border-color: alpha(@t_accent, 0.34); color: {ACCENT_TEXT}; }}
+.tchiko-badge.service {{ background-color: alpha(@t_warning, 0.14); border-color: alpha(@t_warning, 0.34); color: @t_warning; }}
 
-/* ── Live Mode monitor ────────────────────────────────────────────────── */
+/* ── Live Mode monitor (right sidebar) ────────────────────────────────── */
+.tchiko-live-sidebar {{
+    background-color: rgba(12, 14, 21, 0.86);
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 10px 10px;
+}}
 .tchiko-live-monitor {{
     background-color: @t_glass_surface;
     border: 1px solid @t_glass_border;
     border-radius: 14px;
-    padding: 11px 14px;
+    padding: 10px 12px;
     box-shadow: {GLASS_SPECULAR}, 0 6px 20px rgba(0, 0, 0, 0.28);
 }}
 .tchiko-live-chip {{
     border-radius: 999px;
     padding: 2px 9px;
-    font-size: 8pt;
+    font-size: 7.8pt;
     font-weight: 600;
     font-family: {FONT_MONO};
     border: 1px solid @t_glass_border;
@@ -619,6 +630,46 @@ list.tchiko-timeline row:hover {{
 .tchiko-live-chip.down {{ background-color: alpha(@t_accent, 0.14); border-color: alpha(@t_accent, 0.36); color: {ACCENT_TEXT}; }}
 .tchiko-live-chip.fallback {{ background-color: alpha(@t_warning, 0.14); border-color: alpha(@t_warning, 0.36); color: @t_warning; }}
 .tchiko-live-chip.idle {{ background-color: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.08); color: @t_muted; }}
+.tchiko-service-row {{
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 6px 8px;
+}}
+.tchiko-service-title {{
+    font-size: 8.6pt;
+    font-weight: 600;
+    color: @t_text;
+}}
+.tchiko-service-detail {{
+    font-size: 7.6pt;
+    color: @t_muted;
+    font-family: {FONT_MONO};
+}}
+.tchiko-service-detail.error {{ color: {ACCENT_TEXT}; }}
+.tchiko-service-detail.starting {{ color: {CYAN_TEXT}; }}
+button.tchiko-service-run-btn {{
+    background-image: none;
+    box-shadow: none;
+    background-color: alpha(@t_cyan, 0.16);
+    color: {CYAN_TEXT};
+    border: 1px solid alpha(@t_cyan, 0.42);
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 7.8pt;
+    font-weight: 600;
+    font-family: {FONT_MONO};
+}}
+button.tchiko-service-run-btn:hover {{
+    background-color: alpha(@t_cyan, 0.26);
+    border-color: @t_cyan;
+    color: #ffffff;
+}}
+button.tchiko-service-run-btn:disabled {{
+    background-color: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.08);
+    color: @t_muted;
+}}
 
 /* ── Experiences & Learning ───────────────────────────────────────────── */
 list.tchiko-exp-list {{ background-color: transparent; }}
@@ -987,6 +1038,321 @@ button.tchiko-desktop-stop-pill:hover {{
 .tchiko-quick-pill button.tchiko-icon-btn:hover {{ color: {TEXT}; background-color: rgba(255, 255, 255, 0.10); }}
 .tchiko-quick-pill button.tchiko-send {{ min-width: 26px; min-height: 26px; border-radius: 999px; }}
 .tchiko-quick-pill entry.tchiko-entry {{ font-size: 9.8pt; padding: 3px 4px; min-height: 22px; }}
+
+/* ── Environment Vault & Passwords Locker ─────────────────────────────── */
+.tchiko-vault-kpi {{
+    background-color: rgba(16, 19, 28, 0.86);
+    border: 1px solid @t_glass_border;
+    border-radius: 16px;
+    padding: 12px 16px;
+    box-shadow: {GLASS_SPECULAR}, 0 8px 24px rgba(0, 0, 0, 0.28);
+}}
+.tchiko-vault-tab-btn {{
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1px solid @t_glass_border;
+    border-radius: 12px;
+    padding: 7px 12px;
+    box-shadow: {GLASS_SPECULAR};
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}}
+.tchiko-vault-tab-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: @t_glass_border_strong;
+}}
+.tchiko-vault-tab-btn.active {{
+    background-color: alpha(@t_violet, 0.14);
+    border-color: alpha(@t_violet, 0.48);
+    box-shadow: {GLASS_SPECULAR}, 0 0 14px alpha(@t_violet, 0.16);
+}}
+.tchiko-vault-tab-btn.has-saved {{
+    border-bottom: 2px solid alpha(@t_success, 0.72);
+}}
+.tchiko-vault-notebook {{
+    background-color: transparent;
+}}
+.tchiko-vault-notebook > header {{
+    background-color: rgba(12, 14, 21, 0.72);
+    border-bottom: 1px solid @t_glass_border;
+    padding: 6px 20px;
+}}
+.tchiko-vault-notebook > header tabs tab {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 5px 16px;
+    margin: 2px 4px;
+    color: @t_text2;
+    font-family: {FONT_MONO};
+    font-size: 8.8pt;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    box-shadow: none;
+}}
+.tchiko-vault-notebook > header tabs tab:hover {{
+    background-color: rgba(255, 255, 255, 0.06);
+    color: @t_text;
+}}
+.tchiko-vault-notebook > header tabs tab:checked {{
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: @t_glass_border_strong;
+    color: #ffffff;
+    box-shadow: {GLASS_SPECULAR};
+}}
+.tchiko-vault-card {{
+    background-color: rgba(16, 19, 28, 0.80);
+    border: 1px solid @t_glass_border;
+    border-left: 3px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    padding: 13px 15px;
+    box-shadow: {GLASS_SPECULAR}, 0 6px 18px rgba(0, 0, 0, 0.22);
+    transition: border-color 160ms ease, background-color 160ms ease;
+}}
+.tchiko-vault-card:hover {{
+    background-color: rgba(22, 26, 38, 0.88);
+    border-color: @t_glass_border_strong;
+}}
+.tchiko-vault-card.saved {{
+    border-color: alpha(@t_success, 0.26);
+    border-left: 3px solid @t_success;
+    background-color: rgba(14, 22, 23, 0.84);
+}}
+.tchiko-vault-card.env {{
+    border-color: alpha(@t_cyan, 0.26);
+    border-left: 3px solid @t_cyan;
+    background-color: rgba(13, 21, 28, 0.82);
+}}
+.tchiko-vault-card.config {{
+    border-color: alpha(@t_violet, 0.26);
+    border-left: 3px solid @t_violet;
+}}
+.tchiko-vault-card.error {{
+    border-color: alpha(@t_accent, 0.42);
+    border-left: 3px solid @t_accent;
+}}
+.tchiko-vault-icon-tile {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid @t_glass_border;
+    border-radius: 10px;
+    padding: 7px;
+    color: @t_text2;
+}}
+.tchiko-vault-icon-tile.token {{
+    background-color: alpha(@t_violet, 0.14);
+    border-color: alpha(@t_violet, 0.30);
+    color: {VIOLET_TEXT};
+}}
+.tchiko-vault-icon-tile.url {{
+    background-color: alpha(@t_cyan, 0.12);
+    border-color: alpha(@t_cyan, 0.28);
+    color: {CYAN_TEXT};
+}}
+.tchiko-vault-icon-tile.api_key {{
+    background-color: alpha(@t_accent, 0.13);
+    border-color: alpha(@t_accent, 0.30);
+    color: {ACCENT_TEXT};
+}}
+.tchiko-vault-mask-bar {{
+    background-color: alpha(@t_success, 0.08);
+    border: 1px solid alpha(@t_success, 0.24);
+    border-radius: 9px;
+    padding: 5px 10px;
+}}
+.tchiko-vault-mask-bar.env {{
+    background-color: alpha(@t_cyan, 0.08);
+    border-color: alpha(@t_cyan, 0.24);
+}}
+.tchiko-vault-mask-bar label {{
+    font-family: {FONT_MONO};
+    font-size: 8.3pt;
+    color: @t_success;
+}}
+.tchiko-vault-mask-bar.env label {{
+    color: {CYAN_TEXT};
+}}
+.tchiko-vault-entry-wrap {{
+    background-color: rgba(9, 11, 17, 0.88);
+    border: 1px solid @t_glass_border_strong;
+    border-radius: 10px;
+    padding: 2px 5px 2px 8px;
+    transition: border-color 160ms ease, box-shadow 160ms ease;
+}}
+.tchiko-vault-entry-wrap:focus-within {{
+    border-color: alpha(@t_cyan, 0.65);
+    box-shadow: 0 0 0 3px alpha(@t_cyan, 0.13);
+}}
+entry.tchiko-vault-entry {{
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline-style: none;
+    color: @t_text;
+    caret-color: @t_cyan;
+    font-family: {FONT_MONO};
+    font-size: 9.2pt;
+    padding: 5px 4px;
+    min-height: 22px;
+}}
+entry.tchiko-vault-entry placeholder, entry.tchiko-vault-entry .placeholder {{
+    color: @t_muted;
+    font-family: {FONT_UI};
+}}
+.tchiko-env-chip {{
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-family: {FONT_MONO};
+    font-size: 7.4pt;
+    color: @t_text2;
+}}
+.tchiko-vault-status-pill {{
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-family: {FONT_MONO};
+    font-size: 7.7pt;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    border: 1px solid @t_glass_border;
+    background-color: rgba(255, 255, 255, 0.05);
+    color: @t_muted;
+}}
+.tchiko-vault-status-pill.saved {{
+    color: @t_success;
+    border-color: alpha(@t_success, 0.36);
+    background-color: alpha(@t_success, 0.12);
+}}
+.tchiko-vault-status-pill.env {{
+    color: {CYAN_TEXT};
+    border-color: alpha(@t_cyan, 0.36);
+    background-color: alpha(@t_cyan, 0.12);
+}}
+.tchiko-vault-status-pill.config {{
+    color: {VIOLET_TEXT};
+    border-color: alpha(@t_violet, 0.36);
+    background-color: alpha(@t_violet, 0.12);
+}}
+.tchiko-vault-status-pill.error {{
+    color: {ACCENT_TEXT};
+    border-color: alpha(@t_accent, 0.44);
+    background-color: alpha(@t_accent, 0.14);
+}}
+.tchiko-vault-toast {{
+    background-color: rgba(14, 17, 25, 0.92);
+    border-top: 1px solid @t_glass_border;
+    padding: 8px 20px;
+}}
+.tchiko-vault-toast.ok {{
+    background-color: alpha(@t_success, 0.10);
+    border-top-color: alpha(@t_success, 0.34);
+}}
+.tchiko-vault-toast.warn {{
+    background-color: alpha(@t_warning, 0.10);
+    border-top-color: alpha(@t_warning, 0.34);
+}}
+.tchiko-vault-toast.error {{
+    background-color: alpha(@t_accent, 0.11);
+    border-top-color: alpha(@t_accent, 0.38);
+}}
+
+/* ── Keyboard Focus Rings (a11y) ──────────────────────────────────────── */
+.tchiko-root button:focus,
+.tchiko-root switch:focus,
+.tchiko-segmented button:focus {{
+    outline-color: alpha(@t_cyan, 0.78);
+    outline-style: solid;
+    outline-width: 2px;
+    outline-offset: 1px;
+}}
+
+/* ── Inline Collapsible Reasoning / Tool Step Card ────────────────────── */
+.tchiko-steps-card {{
+    background-color: rgba(14, 17, 26, 0.72);
+    border: 1px solid @t_glass_border;
+    border-left: 2px solid alpha(@t_violet, 0.52);
+    border-radius: 12px;
+    padding: 4px 10px;
+    box-shadow: {GLASS_SPECULAR};
+}}
+button.tchiko-steps-toggle {{
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 3px 4px;
+    color: {VIOLET_TEXT};
+    font-family: {FONT_MONO};
+    font-size: 8.2pt;
+    font-weight: 600;
+}}
+button.tchiko-steps-toggle:hover {{
+    color: #ffffff;
+}}
+.tchiko-steps-body {{
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    padding-top: 6px;
+    margin-top: 4px;
+}}
+
+/* ── Command Palette (Ctrl+K) ─────────────────────────────────────────── */
+window.tchiko-palette-win {{
+    background-color: rgba(12, 14, 22, 0.96);
+    border: 1px solid @t_glass_border_strong;
+    border-radius: 18px;
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.72), {GLASS_SPECULAR};
+}}
+list.tchiko-palette-list {{
+    background-color: transparent;
+}}
+list.tchiko-palette-list row {{
+    background-color: transparent;
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin: 2px 6px;
+    border-left: 2px solid transparent;
+}}
+list.tchiko-palette-list row:hover {{
+    background-color: rgba(255, 255, 255, 0.06);
+}}
+list.tchiko-palette-list row:selected {{
+    background-color: alpha(@t_violet, 0.16);
+    border-left: 2px solid @t_violet;
+}}
+
+/* ── 3-Step Visual Stepper (Pair Window etc.) ─────────────────────────── */
+.tchiko-stepper-pill {{
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid @t_glass_border;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-family: {FONT_MONO};
+    font-size: 7.8pt;
+    font-weight: 600;
+    color: @t_muted;
+}}
+.tchiko-stepper-pill.active {{
+    background-color: alpha(@t_cyan, 0.14);
+    border-color: alpha(@t_cyan, 0.45);
+    color: {CYAN_TEXT};
+}}
+.tchiko-stepper-pill.done {{
+    background-color: alpha(@t_success, 0.14);
+    border-color: alpha(@t_success, 0.42);
+    color: @t_success;
+}}
+
+/* ── Draggable Resizable Paned Dividers ───────────────────────────────── */
+.tchiko-root paned > separator {{
+    background-color: rgba(255, 255, 255, 0.08);
+    min-width: 5px;
+    min-height: 5px;
+    transition: background-color 150ms ease;
+}}
+.tchiko-root paned > separator:hover,
+.tchiko-root paned > separator:active {{
+    background-color: alpha(@t_violet, 0.55);
+}}
 """
 
 _theme_installed = False
@@ -1077,6 +1443,20 @@ def icon(name: str, pixel_size: int = 16) -> Gtk.Image:
     return img
 
 
+def set_accessible_name(widget: Gtk.Widget, name: str, description: str = "") -> None:
+    """Attach an ATK accessible name (and optional description) for screen readers."""
+    if not name:
+        return
+    try:
+        atk = widget.get_accessible()
+        if atk is not None:
+            atk.set_name(name)
+            if description:
+                atk.set_description(description)
+    except Exception:
+        pass
+
+
 def icon_button(icon_name: str, tooltip: str, css_class: str = "tchiko-icon-btn", pixel_size: int = 16) -> Gtk.Button:
     btn = Gtk.Button()
     btn.set_image(icon(icon_name, pixel_size))
@@ -1085,6 +1465,7 @@ def icon_button(icon_name: str, tooltip: str, css_class: str = "tchiko-icon-btn"
     btn.set_relief(Gtk.ReliefStyle.NONE)
     btn.set_valign(Gtk.Align.CENTER)
     btn.get_style_context().add_class(css_class)
+    set_accessible_name(btn, tooltip)
     return btn
 
 
@@ -1157,6 +1538,16 @@ def surface_to_pixbuf(surface, width: int, height: int):
     return loader.get_pixbuf()
 
 
+def safe_scale_factor(widget) -> int:
+    """Return a positive HiDPI scale factor without triggering Gtk-CRITICAL on invalid/destroyed widgets."""
+    try:
+        if isinstance(widget, Gtk.Widget) and widget.__grefcount__ > 0 and not widget.in_destruction():
+            return max(1, int(widget.get_scale_factor()))
+    except Exception:
+        pass
+    return 1
+
+
 def set_hidpi_pixbuf(image: Gtk.Image, pixbuf, logical_size: int) -> None:
     """Show `pixbuf` at `logical_size` px, using all of its pixels on HiDPI screens.
 
@@ -1199,13 +1590,13 @@ class AvatarImage(Gtk.Image):
             self._dirty = True
             self.queue_draw()
         else:
-            px = size * self.get_scale_factor()
+            px = size * safe_scale_factor(self)
             set_hidpi_pixbuf(self, self._renderer.render_to_pixbuf(px, px, theme, opacity), size)
 
     def _paint(self, _widget, cr) -> bool:
         import cairo
 
-        scale = self.get_scale_factor()
+        scale = safe_scale_factor(self)
         px = self._size * scale
         if self._surface is None or self._surface.get_width() != px:
             self._surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
@@ -1529,7 +1920,7 @@ class RingGauge(Gtk.Image):
         import cairo
 
         shown = max(0.0, min(1.0, fraction))
-        px = self._size * max(1, self.get_scale_factor())
+        px = self._size * safe_scale_factor(self)
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
         cr = cairo.Context(surface)
         stroke = px * 0.088
@@ -1695,17 +2086,80 @@ def markdown_to_pango(text: str, compact: bool = False) -> str:
 
 
 def streaming_markup(text: str, compact: bool = False) -> str:
-    """Markup for a reply that is still arriving: prose rendered, fenced code shown monospace."""
+    """Markup for a reply that is still arriving: prose rendered, fenced code syntax-highlighted."""
     parts: List[str] = []
-    for kind, content, _lang in split_markdown_blocks(text):
+    for kind, content, lang in split_markdown_blocks(text):
         if kind == "code":
             parts.append(
                 f"<span font_family='{PANGO_MONO}' size='smaller' foreground='{CODE_TEXT}'>"
-                f"{html.escape(content, quote=False)}</span>"
+                f"{highlight_code_pango(content, lang)}</span>"
             )
         else:
             parts.append(markdown_to_pango(content, compact=compact))
     return "\n\n".join(p for p in parts if p)
+
+
+_PY_KW = re.compile(
+    r"\b(def|class|return|import|from|as|if|elif|else|for|while|in|not|and|or|try|except|finally|with|async|await|yield|lambda|None|True|False|pass|break|continue|raise)\b"
+)
+_SH_KW = re.compile(r"\b(if|then|else|elif|fi|for|do|done|while|case|esac|export|local|return|exit|set|sudo|cd|echo|grep|curl|git|systemctl)\b")
+_NUM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\b")
+
+
+def _encode_stash_id(idx: int) -> str:
+    return "".join(chr(ord("a") + ((idx >> (4 * shift)) & 0xF)) for shift in range(4))
+
+
+def _decode_stash_id(token: str) -> int:
+    return sum((ord(ch) - ord("a")) << (4 * shift) for shift, ch in enumerate(token))
+
+
+def highlight_code_pango(code: str, lang: str = "") -> str:
+    """Lightweight pure-stdlib syntax highlighter returning valid Pango markup."""
+    norm = (lang or "").strip().lower()
+    out: List[str] = []
+    for raw in code.splitlines():
+        esc = html.escape(raw, quote=False)
+        stripped = raw.strip()
+        if norm in ("diff", "patch"):
+            if raw.startswith("+") and not raw.startswith("+++"):
+                out.append(f"<span foreground='{SUCCESS}'>{esc}</span>")
+            elif raw.startswith("-") and not raw.startswith("---"):
+                out.append(f"<span foreground='{ACCENT_TEXT}'>{esc}</span>")
+            elif raw.startswith("@@"):
+                out.append(f"<span foreground='{CYAN_TEXT}'>{esc}</span>")
+            else:
+                out.append(esc)
+            continue
+        if stripped.startswith("#") and norm in ("py", "python", "sh", "bash", "shell", "zsh", "yaml", "yml", "toml", "ini", ""):
+            out.append(f"<span foreground='{TEXT_MUTED}'><i>{esc}</i></span>")
+            continue
+        if stripped.startswith("//") and norm in ("js", "javascript", "ts", "typescript", "css", "c", "cpp", "rust", "go"):
+            out.append(f"<span foreground='{TEXT_MUTED}'><i>{esc}</i></span>")
+            continue
+        # Highlight strings by stashing them behind digit-free placeholders so regex passes stay clean
+        stash: List[str] = []
+
+        def _stash_str(m: "re.Match[str]", _stash: List[str] = stash) -> str:
+            idx = len(_stash)
+            _stash.append(f"<span foreground='{SUCCESS}'>{m.group(0)}</span>")
+            return f"\x01{_encode_stash_id(idx)}\x02"
+
+        line = re.sub(r'("[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')', _stash_str, esc)
+        if norm in ("py", "python"):
+            line = _PY_KW.sub(rf"<span foreground='{VIOLET_TEXT}' weight='bold'>\1</span>", line)
+            line = _NUM_RE.sub(rf"<span foreground='{WARNING}'>\1</span>", line)
+        elif norm in ("sh", "bash", "shell", "zsh", "console"):
+            line = _SH_KW.sub(rf"<span foreground='{CYAN_TEXT}' weight='bold'>\1</span>", line)
+        elif norm in ("json", "yaml", "yml"):
+            line = re.sub(r"^(\s*)([a-zA-Z0-9_.\-]+)(:)", rf"\1<span foreground='{CYAN_TEXT}'>\2</span>\3", line)
+            line = re.sub(r"\b(true|false|null)\b", rf"<span foreground='{VIOLET_TEXT}' weight='bold'>\1</span>", line)
+            line = _NUM_RE.sub(rf"<span foreground='{WARNING}'>\1</span>", line)
+        else:
+            line = _NUM_RE.sub(rf"<span foreground='{WARNING}'>\1</span>", line)
+        line = re.sub(r"\x01([a-p]{4})\x02", lambda m, _stash=stash: _stash[_decode_stash_id(m.group(1))], line)
+        out.append(line)
+    return "\n".join(out)
 
 
 def first_code_block(text: str) -> Optional[str]:

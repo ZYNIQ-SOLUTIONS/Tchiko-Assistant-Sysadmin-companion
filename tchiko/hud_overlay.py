@@ -44,14 +44,57 @@ def _rounded_rect_path(cr: Any, x: float, y: float, w: float, h: float, r: float
     cr.close_path()
 
 
+def _try_load_layer_shell() -> Any:
+    """Return GtkLayerShell module only when supported by the active Wayland compositor."""
+    import os
+
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return None
+    try:
+        import gi
+
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell
+
+        if GtkLayerShell.is_supported():
+            return GtkLayerShell
+    except Exception:
+        pass
+    return None
+
+
+def _is_native_wayland(Gdk: Any) -> bool:
+    try:
+        display = Gdk.Display.get_default()
+        return display is not None and "wayland" in type(display).__name__.lower()
+    except Exception:
+        return False
+
+
 def _make_overlay_window(
     Gtk: Any,
     Gdk: Any,
     cairo: Any,
     on_draw: Callable[[Any, Any], bool],
 ) -> Tuple[Any, Any]:
-    """Create a fullscreen, click-through, non-focusable transparent GTK3 popup window."""
-    win = Gtk.Window(type=Gtk.WindowType.POPUP)
+    """Create a fullscreen, click-through, non-focusable transparent GTK3 overlay window.
+
+    Uses ``GtkLayerShell`` on wlroots/KDE Wayland compositors when supported, and falls
+    back cleanly to a click-through ``POPUP`` window on X11 / Mutter.
+    """
+    layer_shell = _try_load_layer_shell()
+    if layer_shell is not None:
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        layer_shell.init_for_window(win)
+        layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+        layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+        layer_shell.set_exclusive_zone(win, -1)
+        for edge in (layer_shell.Edge.TOP, layer_shell.Edge.BOTTOM, layer_shell.Edge.LEFT, layer_shell.Edge.RIGHT):
+            layer_shell.set_anchor(win, edge, True)
+        win._tchiko_layer_shell = True
+    else:
+        win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        win._tchiko_layer_shell = False
     win.set_decorated(False)
     win.set_app_paintable(True)
     win.set_accept_focus(False)
@@ -85,6 +128,14 @@ def _make_overlay_window(
     win.connect("realize", _apply_click_through)
     win.connect("map", _apply_click_through)
     return win, area
+
+
+def _position_overlay(win: Any, Gdk: Any, gx: int, gy: int, gw: int, gh: int) -> None:
+    """Move/resize an overlay window without triggering native Wayland POPUP warnings."""
+    if not getattr(win, "_tchiko_layer_shell", False):
+        if not _is_native_wayland(Gdk):
+            win.move(gx, gy)
+        win.resize(gw, gh)
 
 
 def _primary_geometry(Gdk: Any) -> Tuple[int, int, int, int]:
@@ -205,8 +256,7 @@ class AmbientEdgeVignette:
             return
         if self._target_alpha > 0.001 and not self._visible:
             gx, gy, gw, gh = _primary_geometry(self._Gdk)
-            self._win.move(gx, gy)
-            self._win.resize(gw, gh)
+            _position_overlay(self._win, self._Gdk, gx, gy, gw, gh)
             self._area.set_size_request(gw, gh)
             self._win.show_all()
             self._visible = True
@@ -440,8 +490,7 @@ class SpotlightCoachmark:
                 pass
             self._hide_timer_id = None
         gx, gy, gw, gh = _primary_geometry(self._Gdk)
-        self._win.move(gx, gy)
-        self._win.resize(gw, gh)
+        _position_overlay(self._win, self._Gdk, gx, gy, gw, gh)
         self._area.set_size_request(gw, gh)
         self._win.show_all()
         self._visible = True
