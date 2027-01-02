@@ -216,6 +216,8 @@ class TestStabilizationHardening(unittest.TestCase):
             "awk --inc=inplace '{print}' file",
             "awk -W include=inplace '{print}' file",
             "awk -W load=lib '{print}'",
+            "awk -e 'BEGIN{print}' -f /tmp/prog",
+            "awk --source 'BEGIN{print}' -i inplace file",
         )
         readonly = (
             "ip addr show",

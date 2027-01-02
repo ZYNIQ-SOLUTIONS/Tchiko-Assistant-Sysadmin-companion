@@ -1069,23 +1069,27 @@ class ConfigManager:
             if tok.startswith("--"):
                 if ConfigManager._awk_option_loads_program(tok):
                     return False
+                name = tok.split("=", 1)[0]
+                if name in ("--source", "--assign", "--field-separator") and "=" not in tok:
+                    i += 2
+                    continue
                 i += 1
                 continue
             if tok.startswith("-") and tok != "-":
                 j = 1
+                takes_next = False
                 while j < len(tok):
                     ch = tok[j]
                     if ch in "filE":
                         return False
-                    if ch in "Fv":
+                    if ch in "Fve":
                         # The rest of the token, or the next argument, is the value.
-                        if j == len(tok) - 1:
-                            i += 1
+                        takes_next = j == len(tok) - 1
                         break
                     j += 1
-                i += 1
+                i += 2 if takes_next else 1
                 continue
-            break
+            i += 1
         # `@name(...)` is a GNU awk indirect function call.
         return (
             "@" not in segment
