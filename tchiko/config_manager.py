@@ -1066,6 +1066,8 @@ class ConfigManager:
                 payload = tok[2:] if tok != "-W" else (args[i + 1] if i + 1 < len(args) else "")
                 if ConfigManager._awk_option_loads_program(payload):
                     return False
+                if payload == "source" or payload.startswith("source="):
+                    saw_program = True
                 i += 1 if tok != "-W" else 2
                 continue
             if tok.startswith("--"):
@@ -1311,6 +1313,10 @@ class ConfigManager:
             if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:] and "I" not in tok[1:]:
                 return False
             if tok in ConfigManager._DATE_VALUE_FLAGS:
+                i += 2
+                continue
+            # `--rfc-3339` takes a separate timespec; a later operand still sets the clock.
+            if tok == "--rfc-3339" and i + 1 < len(args) and args[i + 1] in ("date", "seconds", "ns"):
                 i += 2
                 continue
             if any(tok.startswith(flag + "=") for flag in ConfigManager._DATE_VALUE_FLAGS if flag.startswith("--")):

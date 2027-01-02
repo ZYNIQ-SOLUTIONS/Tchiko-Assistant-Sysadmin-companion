@@ -224,6 +224,7 @@ class TestStabilizationHardening(unittest.TestCase):
             "git branch --color pwned-branch",
             "date --iso-8601 01020800",
             "date --rfc-email 01020800",
+            "date --rfc-3339 seconds 01020800",
         )
         readonly = (
             "ip addr show",
@@ -266,6 +267,9 @@ class TestStabilizationHardening(unittest.TestCase):
             "date --iso-8601",
             "date --rfc-email",
             "hostname -I",
+            "date --rfc-3339 seconds",
+            "date --rfc-3339=seconds",
+            "awk -W source='{print}'",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:
