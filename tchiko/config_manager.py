@@ -1184,8 +1184,9 @@ class ConfigManager:
     def _resolvectl_is_readonly(args: List[str]) -> bool:
         value_flags = {
             "-i", "--interface", "-p", "--protocol", "-t", "--type",
-            "-c", "--class", "--family", "-4", "-6",
+            "-c", "--class", "--family",
         }
+        bare_flags = {"-4", "-6", "--legend=no", "--legend=yes"}
         i = 0
         while i < len(args):
             tok = args[i]
@@ -1196,7 +1197,7 @@ class ConfigManager:
             if name in value_flags and "=" not in tok:
                 i += 2
                 continue
-            if tok.startswith("-"):
+            if tok in bare_flags or tok.startswith("-"):
                 i += 1
                 continue
             return tok in ("status", "query", "statistics", "service", "openpgp", "tlsa")
@@ -1321,12 +1322,10 @@ class ConfigManager:
             if tok.startswith("-"):
                 i += 1
                 continue
-            if "=" in tok and not tok.startswith("="):
-                name = tok.split("=", 1)[0]
-                if name in ConfigManager._ENV_UNSAFE_ASSIGNMENTS or name.startswith("LD_"):
-                    return False
-                i += 1
-                continue
+            # Any assignment can change loader, PATH, or helper behavior.
+            # `$` also covers ANSI-C quoting that shlex leaves as `$NAME=...`.
+            if "=" in tok or "$" in tok:
+                return False
             break
         if i >= len(args):
             return True

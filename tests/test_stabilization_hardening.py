@@ -203,6 +203,10 @@ class TestStabilizationHardening(unittest.TestCase):
             "ss -tK",
             "awk -E/tmp/prog",
             "nvidia-smi -f /tmp/out",
+            "resolvectl -4 flush-caches",
+            "env $'PATH=/tmp/evil' ls",
+            "env GIT_TRACE=/tmp/trace git status",
+            "env FOO=1 ls",
         )
         readonly = (
             "ip addr show",
@@ -234,6 +238,8 @@ class TestStabilizationHardening(unittest.TestCase):
             "nvidia-smi -i 0",
             "openssl x509 -noout -in cert.pem",
             "resolvectl -i eth0 query example.com",
+            "resolvectl -4 query example.com",
+            "env ls",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:
