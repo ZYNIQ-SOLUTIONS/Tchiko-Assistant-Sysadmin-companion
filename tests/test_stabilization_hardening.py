@@ -225,6 +225,9 @@ class TestStabilizationHardening(unittest.TestCase):
             "date --iso-8601 01020800",
             "date --rfc-email 01020800",
             "date --rfc-3339 seconds 01020800",
+            "date -sI2020-01-01",
+            "date -usI2020-01-01",
+            "awk \"BEGIN{syste\\\nm(\\\"id\\\")}\"",
         )
         readonly = (
             "ip addr show",
@@ -270,6 +273,8 @@ class TestStabilizationHardening(unittest.TestCase):
             "date --rfc-3339 seconds",
             "date --rfc-3339=seconds",
             "awk -W source='{print}'",
+            "date -Is",
+            "date -uIs",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:

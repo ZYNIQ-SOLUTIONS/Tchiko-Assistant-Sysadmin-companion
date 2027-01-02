@@ -895,6 +895,29 @@ class ConfigManager:
     _ENV_UNSAFE_ASSIGNMENTS = frozenset({"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PATH"})
 
     @staticmethod
+    def _strip_line_continuations(command: str) -> str:
+        """Remove bash backslash-newline continuations outside single quotes."""
+        out: List[str] = []
+        i = 0
+        quote: Optional[str] = None
+        while i < len(command):
+            ch = command[i]
+            if quote == "'":
+                out.append(ch)
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < len(command) and command[i + 1] == "\n":
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = None if quote == ch else (ch if quote is None else quote)
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
     def _split_shell_segments(command: str) -> List[str]:
         """Split a command on unquoted shell separators, including `&`, `|&`, and newlines."""
         segments: List[str] = []
@@ -1309,9 +1332,14 @@ class ConfigManager:
             if tok in ("-s", "--set") or tok.startswith("--set="):
                 return False
             # GNU date clusters short options, so `-us` still sets the clock.
-            # `-Is` / `-Ins` are ISO output forms, where `s` is the precision.
-            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:] and "I" not in tok[1:]:
-                return False
+            # `-Is` / `-Ins` are ISO output forms, where `s` is the precision after `I`.
+            # `-sI...` is `--set` with an attached argument, because `s` comes first.
+            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:]:
+                body = tok[1:]
+                iso_at = body.find("I")
+                set_at = body.find("s")
+                if iso_at == -1 or set_at < iso_at:
+                    return False
             if tok in ConfigManager._DATE_VALUE_FLAGS:
                 i += 2
                 continue
@@ -1440,7 +1468,7 @@ class ConfigManager:
     @staticmethod
     def classify_command(command: str) -> tuple[str, str]:
         """Classify a shell command into SAFE_READONLY, MUTATING_LOCAL, or PRIVILEGED_DESTRUCTIVE."""
-        cmd = command.strip()
+        cmd = ConfigManager._strip_line_continuations(command).strip()
         if not cmd:
             return "SAFE_READONLY", "Empty command"
 

@@ -191,7 +191,9 @@ class LinuxSystemToolkit:
                     resolved_work = str(Path(work_dir).resolve())
                 except Exception:
                     resolved_work = work_dir
-                if resolved_work == "/tmp" or resolved_work.startswith("/tmp/"):
+                # Remount a workspace directory under /tmp. Do not rebind /tmp itself:
+                # that would replace the tmpfs overlay with the host temp directory.
+                if resolved_work.startswith("/tmp/"):
                     argv.extend(["--ro-bind", resolved_work, resolved_work])
                 argv.extend([
                     "--chdir", work_dir,
