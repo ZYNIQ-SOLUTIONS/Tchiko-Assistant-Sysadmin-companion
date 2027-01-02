@@ -152,6 +152,152 @@ class TestStabilizationHardening(unittest.TestCase):
                 t.join()
             self.assertEqual(errors, [])
 
+    def test_risk_classifier_separators_and_mutating_subcommands(self) -> None:
+        """Supervised mode must not treat mutating or chained commands as SAFE_READONLY."""
+        mutating = (
+            "ls & rm x",
+            "ls & touch /tmp/x",
+            "ls\nrm x",
+            "ip link set eth0 down",
+            "ip route del default",
+            "date -s '2020-01-01'",
+            "hostname newname",
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
+            "find . -fprint /tmp/x",
+            "find . -fls /tmp/x",
+            "find . -fprintf /tmp/x '%p'",
+            "git branch -D main",
+            "git branch newbranch",
+            "echo $(rm x)",
+            "echo `rm x`",
+            "cat <(touch /tmp/x)",
+            "ls > /tmp/x",
+            "ls >> /tmp/x",
+            "ls 2>/tmp/x",
+            "ls | tee /tmp/x",
+            "env touch /tmp/x",
+            "echo hi >& /tmp/owned",
+            "ls >& /tmp/x",
+            "env -S 'touch /tmp/pwned'",
+            "awk 'BEGIN{system (\"id\")}'",
+            "git diff --output=/tmp/pwned",
+            "ip --batch=/tmp/evil",
+            "date -us'2020-01-01 00:00:00'",
+            "hostname -F/etc/hostname",
+            "openssl x509 -out /tmp/x",
+            "journalctl --cursor-file=/tmp/c",
+            "git branch -Dmain",
+            "rg --pre touch pattern",
+            "env LD_PRELOAD=/tmp/hook.so ls",
+            "/tmp/ls",
+            "touch /tmp/approval-e2e && echo approval-e2e-pass",
+            "ss --kill",
+            "resolvectl flush-caches",
+            "nvidia-smi -r",
+            "awk -f /tmp/prog",
+            "env -iS'touch /tmp/x'",
+            "ip -b/tmp/cmds",
+            "openssl s_client -keylogfile /tmp/k",
+            "env LD_DEBUG_OUTPUT=/tmp/x ls",
+            "ss -tK",
+            "awk -E/tmp/prog",
+            "nvidia-smi -f /tmp/out",
+            "resolvectl -4 flush-caches",
+            "env $'PATH=/tmp/evil' ls",
+            "env GIT_TRACE=/tmp/trace git status",
+            "env FOO=1 ls",
+            "awk -i inplace '{print}' file",
+            "awk -l mlib '{print}'",
+            "awk 'BEGIN{f=\"system\"; @f(\"id\")}'",
+            "echo payload >&2owned",
+            "echo pwned 1>&2.log",
+            "nvidia-smi -q -f=/tmp/pwned",
+            "awk --inc=inplace '{print}' file",
+            "awk -W include=inplace '{print}' file",
+            "awk -W load=lib '{print}'",
+            "awk -e 'BEGIN{print}' -f /tmp/prog",
+            "awk --source 'BEGIN{print}' -i inplace file",
+            "echo 'BEGIN{system(\"id\")}' | awk",
+            "awk < ./payload",
+            "hostname -bF/path",
+            "git branch --color pwned-branch",
+            "date --iso-8601 01020800",
+            "date --rfc-email 01020800",
+            "date --rfc-3339 seconds 01020800",
+            "date -sI2020-01-01",
+            "date -usI2020-01-01",
+            "awk \"BEGIN{syste\\\nm(\\\"id\\\")}\"",
+        )
+        readonly = (
+            "ip addr show",
+            "ip route",
+            "ip -s link",
+            "date",
+            "date +%F",
+            "hostname",
+            "hostname -I",
+            "journalctl -u ssh -n 50",
+            "find . -name '*.log'",
+            "git branch",
+            "git branch -a",
+            "git branch --list",
+            "ls -la | grep foo",
+            "git status && df -h",
+            "systemctl --no-pager status sshd",
+            "ls |& grep foo",
+            "ls 2>&1",
+            "ls 2>/dev/null",
+            "find . -name '*.log' 2>/dev/null",
+            "git diff",
+            "rg pattern",
+            "date -Is",
+            "date -Ins",
+            "ss -tulnp",
+            "resolvectl status",
+            "nvidia-smi --query-gpu=name --format=csv",
+            "nvidia-smi -i 0",
+            "openssl x509 -noout -in cert.pem",
+            "resolvectl -i eth0 query example.com",
+            "resolvectl -4 query example.com",
+            "env ls",
+            "awk '{print}' file",
+            "awk -F: '{print $1}' /etc/passwd",
+            "awk -Fi '{print}'",
+            "awk -vlimit=10 '{print}'",
+            "awk -e 'BEGIN{print}' file",
+            "git branch --color=always",
+            "date --iso-8601",
+            "date --rfc-email",
+            "hostname -I",
+            "date --rfc-3339 seconds",
+            "date --rfc-3339=seconds",
+            "awk -W source='{print}'",
+            "date -Is",
+            "date -uIs",
+        )
+        mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
+        for cmd in mutating:
+            tier, reason = ConfigManager.classify_command(cmd)
+            self.assertIn(tier, mutating_tiers, f"{cmd!r} classified {tier}: {reason}")
+        for cmd in readonly:
+            tier, reason = ConfigManager.classify_command(cmd)
+            self.assertEqual(tier, "SAFE_READONLY", f"{cmd!r} classified {tier}: {reason}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            cfg.set_all_permissions(False)
+            cfg.data["permissions"]["tool_execution_policy"] = "request-review"
+            self.assertTrue(cfg.requires_manual_review("ls & touch /tmp/x"))
+            self.assertTrue(cfg.requires_manual_review("git branch -D main"))
+            self.assertFalse(cfg.requires_manual_review("ip addr show"))
+            self.assertFalse(cfg.requires_manual_review("git branch --list"))
+
+            cfg.data["permissions"]["command_allowlist"] = ["ls", "echo", "df"]
+            allowed, reason = cfg.is_command_allowed("ls & rm x")
+            self.assertFalse(allowed, reason)
+            self.assertIn("command_allowlist", reason)
+
     def test_chat_sessions_get_messages_returns_latest_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = PerSessionMem0Store(Path(tmp) / "sessions.db")

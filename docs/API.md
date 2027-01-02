@@ -7,7 +7,7 @@
 
 ## `tchiko.config_manager`
 - `ConfigManager(config_path=CONFIG_PATH)`: Thread-safe loader/saver with atomic replacement, schema validation (`validate_config()`), and version migration (`migrate_config()`).
-- `ConfigManager.classify_command(command) -> (tier, reason)`: Classifies shell commands into `SAFE_READONLY`, `MUTATING_LOCAL`, or `PRIVILEGED_DESTRUCTIVE`.
+- `ConfigManager.classify_command(command) -> (tier, reason)`: Classifies shell commands into `SAFE_READONLY`, `MUTATING_LOCAL`, or `PRIVILEGED_DESTRUCTIVE`. Segments are split on `&&`, `||`, `;`, `|`, `|&`, `&`, and newlines. Argument-sensitive diagnostics (`ip`, `date`, `hostname`, `journalctl`, `find`, `git branch`) stay `SAFE_READONLY` only for recognized read-only forms.
 - `ConfigManager.is_command_allowed(command) -> (allowed, reason)`: Enforces hardcoded catastrophic regex guards, regex/normalized denylist, allowlist, strict read-only mode, and capability toggles.
 - `ConfigManager.is_path_allowed(path_str, write=False) -> (allowed, reason)`: Prevents path traversal outside workspace when `non_workspace_file_access == "deny"`, blocks writes to protected system paths, and enforces read-only mode.
 

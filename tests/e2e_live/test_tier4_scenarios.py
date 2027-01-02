@@ -15,9 +15,8 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
 
 from tchiko.config_manager import PROJECT_ROOT
 from tchiko.live_telemetry import OutcomeTimer

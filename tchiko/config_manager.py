@@ -860,10 +860,615 @@ class ConfigManager:
                 return False
         return needs_review
 
+    _SAFE_READONLY_BINS = frozenset({
+        "ls", "pwd", "whoami", "id", "uname", "df", "du",
+        "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
+        "which", "readlink", "stat", "file", "lsof",
+        "dig", "nslookup", "ping",
+        "echo", "printf", "printenv", "lsblk", "lscpu",
+    })
+    _FIND_WRITE_PREDICATES = frozenset({
+        "-delete", "-exec", "-execdir", "-ok", "-okdir",
+        "-fprint", "-fprint0", "-fprintf", "-fls",
+    })
+    _GIT_READONLY_SUBCOMMANDS = frozenset({"status", "log", "diff", "show", "rev-parse"})
+    _GIT_BRANCH_MUTATING_FLAGS = frozenset({
+        "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+        "-f", "--force", "-u", "--set-upstream", "--set-upstream-to",
+        "--unset-upstream", "--edit-description", "-t", "--track", "--no-track",
+    })
+    _GIT_BRANCH_VALUE_FLAGS = frozenset({
+        "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+        "--format", "--sort",
+    })
+    _IP_READONLY_VERBS = frozenset({"show", "list", "get", "help"})
+    _JOURNALCTL_MUTATING_PREFIXES = (
+        "--rotate", "--vacuum-time", "--vacuum-size", "--vacuum-files",
+        "--flush", "--sync", "--relinquish-var", "--smart-relinquish-var",
+        "--setup-keys", "--update-catalog",
+    )
+    _DATE_VALUE_FLAGS = frozenset({
+        "-d", "--date", "-r", "--reference", "-f", "--file",
+    })
+    _HOSTNAME_MUTATING_FLAGS = frozenset({"-F", "--file", "-b", "--boot"})
+    _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir"})
+    _ENV_UNSAFE_ASSIGNMENTS = frozenset({"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PATH"})
+
+    @staticmethod
+    def _strip_line_continuations(command: str) -> str:
+        """Remove bash backslash-newline continuations outside single quotes."""
+        out: List[str] = []
+        i = 0
+        quote: Optional[str] = None
+        while i < len(command):
+            ch = command[i]
+            if quote == "'":
+                out.append(ch)
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < len(command) and command[i + 1] == "\n":
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = None if quote == ch else (ch if quote is None else quote)
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _split_shell_segments(command: str) -> List[str]:
+        """Split a command on unquoted shell separators, including `&`, `|&`, and newlines."""
+        segments: List[str] = []
+        buf: List[str] = []
+        i = 0
+        n = len(command)
+        quote: Optional[str] = None
+
+        def _flush() -> None:
+            piece = "".join(buf).strip()
+            if piece:
+                segments.append(piece)
+            buf.clear()
+
+        while i < n:
+            ch = command[i]
+            if quote == "'":
+                buf.append(ch)
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if quote == '"':
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if command.startswith("&&", i) or command.startswith("||", i) or command.startswith("|&", i):
+                _flush()
+                i += 2
+                continue
+            if ch in (";", "\n", "\r", "|"):
+                _flush()
+                i += 1
+                continue
+            if ch == "&":
+                prev = next((c for c in reversed(buf) if not c.isspace()), "")
+                nxt = command[i + 1] if i + 1 < n else ""
+                # Keep fd redirects such as `2>&1`, `<&0`, and `&>file` inside the segment.
+                if prev in (">", "<") or nxt == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                _flush()
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        _flush()
+        return segments
+
+    @staticmethod
+    def _shell_has_unsafe_features(command: str) -> bool:
+        """Return True when substitution, process substitution, or a file redirect is present."""
+        i = 0
+        n = len(command)
+        quote: Optional[str] = None
+        while i < n:
+            ch = command[i]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if ch == "\\" and quote != "'" and i + 1 < n:
+                i += 2
+                continue
+            if quote == '"':
+                if ch == '"':
+                    quote = None
+                    i += 1
+                    continue
+                if command.startswith("$(", i) or ch == "`":
+                    return True
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if command.startswith("$(", i) or ch == "`" or command.startswith("<(", i) or command.startswith(">(", i):
+                return True
+            if ch == "&" and command.startswith(">", i + 1):
+                # `&>file` / `&>>file` write stdout and stderr to a file.
+                target = ConfigManager._redirect_target(command, i + 2)
+                if target != "/dev/null":
+                    return True
+            if ch == ">":
+                j = i + 1
+                if j < n and command[j] == ">":
+                    j += 1
+                while j < n and command[j].isspace():
+                    j += 1
+                if j < n and command[j] == "&":
+                    k = j + 1
+                    while k < n and command[k].isspace():
+                        k += 1
+                    # `>&1` / `2>&1` / `>&-` duplicate or close a descriptor.
+                    # A word is an fd only when it is all digits or `-`.
+                    if ConfigManager._redirect_word_is_fd(command, k):
+                        i += 1
+                        continue
+                    target = ConfigManager._redirect_target(command, j + 1)
+                    if target != "/dev/null":
+                        return True
+                else:
+                    target = ConfigManager._redirect_target(command, j)
+                    if target != "/dev/null":
+                        return True
+            i += 1
+        return False
+
+    @staticmethod
+    def _redirect_target(command: str, start: int) -> str:
+        """Return the unquoted redirect target starting at `start`, or empty if missing."""
+        i = start
+        n = len(command)
+        while i < n and command[i].isspace():
+            i += 1
+        if i >= n:
+            return ""
+        quote = command[i] if command[i] in ("'", '"') else ""
+        if quote:
+            i += 1
+            buf: List[str] = []
+            while i < n and command[i] != quote:
+                buf.append(command[i])
+                i += 1
+            return "".join(buf)
+        buf = []
+        while i < n and not command[i].isspace() and command[i] not in ";&|<>":
+            buf.append(command[i])
+            i += 1
+        return "".join(buf)
+
+    @staticmethod
+    def _awk_option_loads_program(option: str) -> bool:
+        name = option.split("=", 1)[0].lstrip("-")
+        return name in {"f", "file", "E", "exec", "i", "include", "inc", "l", "load", "loa"} or name.startswith(
+            ("include", "load", "file", "exec")
+        )
+
+    @staticmethod
+    def _awk_is_readonly(args: List[str], segment: str) -> bool:
+        i = 0
+        saw_program = False
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                if i + 1 < len(args):
+                    saw_program = True
+                break
+            if tok == "-W" or tok.startswith("-W"):
+                payload = tok[2:] if tok != "-W" else (args[i + 1] if i + 1 < len(args) else "")
+                if ConfigManager._awk_option_loads_program(payload):
+                    return False
+                if payload == "source" or payload.startswith("source="):
+                    saw_program = True
+                i += 1 if tok != "-W" else 2
+                continue
+            if tok.startswith("--"):
+                if ConfigManager._awk_option_loads_program(tok):
+                    return False
+                name = tok.split("=", 1)[0]
+                if name == "--source":
+                    saw_program = True
+                if name in ("--source", "--assign", "--field-separator") and "=" not in tok:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                j = 1
+                takes_next = False
+                while j < len(tok):
+                    ch = tok[j]
+                    if ch in "filE":
+                        return False
+                    if ch in "Fve":
+                        # The rest of the token, or the next argument, is the value.
+                        if ch == "e":
+                            saw_program = True
+                        takes_next = j == len(tok) - 1
+                        break
+                    j += 1
+                i += 2 if takes_next else 1
+                continue
+            if tok in ("<", "0<") or tok.startswith("<"):
+                # Input redirection is not the awk program.
+                i += 1 if tok not in ("<", "0<") else 2
+                continue
+            # The first non-option operand is the program when it is not loaded from a file.
+            saw_program = True
+            i += 1
+        # A program read from stdin or a pipe is not visible to the classifier.
+        if not saw_program:
+            return False
+        # `@name(...)` is a GNU awk indirect function call.
+        return (
+            "@" not in segment
+            and not re.search(r"\bsystem\s*\(", segment)
+            and not any(kw in segment for kw in ("getline", "|", ">"))
+        )
+
+    @staticmethod
+    def _redirect_word_is_fd(command: str, start: int) -> bool:
+        """Return True when the redirect word at `start` is a descriptor or `-`."""
+        if start >= len(command):
+            return False
+        if command[start] == "-":
+            end = start + 1
+        elif command[start].isdigit():
+            end = start
+            while end < len(command) and command[end].isdigit():
+                end += 1
+        else:
+            return False
+        return end >= len(command) or command[end].isspace() or command[end] in ";&|<>"
+
+    @staticmethod
+    def _tokens_are_readonly(tokens: List[str], segment: str, depth: int = 0) -> bool:
+        """Return True only when this argv is a recognized read-only diagnostic."""
+        if not tokens:
+            return True
+        # Explicit paths are not treated as the system diagnostic of the same basename.
+        if "/" in tokens[0]:
+            return False
+        head = os.path.basename(tokens[0])
+        args = tokens[1:]
+
+        if head == "rg":
+            return not any(tok == "--pre" or tok.startswith("--pre=") for tok in args)
+        if head in ConfigManager._SAFE_READONLY_BINS:
+            return True
+        if head == "awk":
+            return ConfigManager._awk_is_readonly(args, segment)
+        if head == "ss":
+            return not any(
+                tok in ("-K", "--kill")
+                or tok.startswith("--kill=")
+                or (tok.startswith("-") and not tok.startswith("--") and "K" in tok[1:])
+                for tok in args
+            )
+        if head == "resolvectl":
+            return ConfigManager._resolvectl_is_readonly(args)
+        if head == "nvidia-smi":
+            return ConfigManager._nvidia_smi_is_readonly(args)
+        if head == "find":
+            return not any(tok in ConfigManager._FIND_WRITE_PREDICATES for tok in args)
+        if head == "git":
+            return ConfigManager._git_is_readonly(args)
+        if head == "systemctl":
+            subcmd = next((t for t in args if not t.startswith("-")), "")
+            return subcmd in ("status", "list-units", "is-active", "is-enabled", "show") or (
+                "--failed" in args and subcmd in ("", "list-units")
+            )
+        if head in ("docker", "podman"):
+            return len(args) >= 1 and args[0] in ("ps", "logs", "images", "inspect", "version")
+        if head == "openssl":
+            if len(args) < 1 or args[0] not in ("x509", "s_client", "version"):
+                return False
+            return not any(ConfigManager._openssl_flag_writes(tok) for tok in args[1:])
+        if head == "ip":
+            return ConfigManager._ip_is_readonly(args)
+        if head == "date":
+            return ConfigManager._date_is_readonly(args)
+        if head == "hostname":
+            return ConfigManager._hostname_is_readonly(args)
+        if head == "journalctl":
+            return ConfigManager._journalctl_is_readonly(args)
+        if head == "env":
+            return ConfigManager._env_is_readonly(args, depth)
+        return False
+
+    @staticmethod
+    def _git_is_readonly(args: List[str]) -> bool:
+        if not args:
+            return False
+        sub = args[0]
+        if sub in ConfigManager._GIT_READONLY_SUBCOMMANDS:
+            return not any(tok == "--output" or tok.startswith("--output=") for tok in args[1:])
+        if sub != "branch":
+            return False
+        branch_args = args[1:]
+        if any(ConfigManager._git_branch_flag_is_mutating(tok) for tok in branch_args):
+            return False
+        listing = any(tok in ("-l", "--list") or tok.startswith("--list=") for tok in branch_args)
+        i = 0
+        while i < len(branch_args):
+            tok = branch_args[i]
+            if tok == "--":
+                return listing or i == len(branch_args) - 1
+            if tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ConfigManager._GIT_BRANCH_VALUE_FLAGS and "=" not in tok and i + 1 < len(branch_args):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            # A bare name creates a branch unless this is a --list pattern.
+            return listing
+        return True
+
+    @staticmethod
+    def _openssl_flag_writes(tok: str) -> bool:
+        name = tok.split("=", 1)[0]
+        if name in ("-outform", "-noout"):
+            return False
+        write_flags = ("-out", "-keyout", "-sess_out", "-keylogfile", "-msgfile", "-writerand")
+        return name in write_flags or any(tok.startswith(flag) and tok != flag for flag in write_flags)
+
+    @staticmethod
+    def _nvidia_smi_is_readonly(args: List[str]) -> bool:
+        # `-f` writes the query to a file, so it is not read-only.
+        value_flags = {
+            "-i", "--id", "-l", "--loop",
+            "--query-gpu", "--query-compute-apps", "--format",
+        }
+        bare_flags = {"-h", "--help", "--version", "-L", "--list-gpus", "-q", "--query"}
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            name = tok.split("=", 1)[0]
+            if tok in bare_flags or name in bare_flags and "=" not in tok:
+                i += 1
+                continue
+            if name in value_flags or name.startswith("--query-") or name.startswith("--format"):
+                if "=" in tok or name.startswith("--query-gpu=") or name.startswith("--format="):
+                    i += 1
+                    continue
+                if i + 1 >= len(args):
+                    return False
+                i += 2
+                continue
+            if tok.startswith("--query-") or tok.startswith("--format="):
+                i += 1
+                continue
+            return False
+        return True
+
+    @staticmethod
+    def _resolvectl_is_readonly(args: List[str]) -> bool:
+        value_flags = {
+            "-i", "--interface", "-p", "--protocol", "-t", "--type",
+            "-c", "--class", "--family",
+        }
+        bare_flags = {"-4", "-6", "--legend=no", "--legend=yes"}
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            name = tok.split("=", 1)[0]
+            if name in value_flags and "=" not in tok and not tok.startswith("--") and len(tok) > 2:
+                i += 1
+                continue
+            if name in value_flags and "=" not in tok:
+                i += 2
+                continue
+            if tok in bare_flags or tok.startswith("-"):
+                i += 1
+                continue
+            return tok in ("status", "query", "statistics", "service", "openpgp", "tlsa")
+        return True
+
+    @staticmethod
+    def _git_branch_flag_is_mutating(tok: str) -> bool:
+        if tok in ConfigManager._GIT_BRANCH_MUTATING_FLAGS or tok.split("=", 1)[0] in ConfigManager._GIT_BRANCH_MUTATING_FLAGS:
+            return True
+        # Attached short options such as `-Dmain` or `-dtopic`.
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[1] in "dDmMcC":
+            return True
+        return False
+
+    @staticmethod
+    def _ip_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            if (
+                tok in ("-b", "-batch", "--batch")
+                or tok.startswith("--batch=")
+                or tok.startswith("-batch")
+                or (tok.startswith("-b") and not tok.startswith("-br"))
+            ):
+                return False
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 1
+        if i >= len(args):
+            return True
+        rest = args[i + 1 :]
+        verb = next((t for t in rest if not t.startswith("-")), "")
+        return verb in ("", *ConfigManager._IP_READONLY_VERBS)
+
+    @staticmethod
+    def _date_is_readonly(args: List[str]) -> bool:
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in ("-s", "--set") or tok.startswith("--set="):
+                return False
+            # GNU date clusters short options, so `-us` still sets the clock.
+            # `-Is` / `-Ins` are ISO output forms, where `s` is the precision after `I`.
+            # `-sI...` is `--set` with an attached argument, because `s` comes first.
+            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:]:
+                body = tok[1:]
+                iso_at = body.find("I")
+                set_at = body.find("s")
+                if iso_at == -1 or set_at < iso_at:
+                    return False
+            if tok in ConfigManager._DATE_VALUE_FLAGS:
+                i += 2
+                continue
+            # `--rfc-3339` takes a separate timespec; a later operand still sets the clock.
+            if tok == "--rfc-3339" and i + 1 < len(args) and args[i + 1] in ("date", "seconds", "ns"):
+                i += 2
+                continue
+            if any(tok.startswith(flag + "=") for flag in ConfigManager._DATE_VALUE_FLAGS if flag.startswith("--")):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok.startswith("+"):
+                i += 1
+                continue
+            # POSIX `date [MMDDhhmm[[CC]YY][.ss]]` sets the clock.
+            return False
+        return True
+
+    @staticmethod
+    def _hostname_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            if tok in ConfigManager._HOSTNAME_MUTATING_FLAGS or tok.startswith("--file=") or tok.startswith("-F"):
+                return False
+            # Clustered short options such as `-bF/path` still read a hostname file.
+            if tok.startswith("-") and not tok.startswith("--") and any(flag in tok[1:] for flag in "Fb"):
+                return False
+            if not tok.startswith("-"):
+                return False
+        return True
+
+    @staticmethod
+    def _journalctl_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            flag = tok.split("=", 1)[0]
+            if (
+                flag in ConfigManager._JOURNALCTL_MUTATING_PREFIXES
+                or tok in ConfigManager._JOURNALCTL_MUTATING_PREFIXES
+                or flag == "--cursor-file"
+                or tok.startswith("--cursor-file=")
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _env_is_readonly(args: List[str], depth: int) -> bool:
+        if depth >= 3:
+            return False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            clustered_split = (
+                tok.startswith("-")
+                and not tok.startswith("--")
+                and "S" in tok[1:]
+            )
+            if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or clustered_split:
+                if tok in ("-S", "--split-string"):
+                    if i + 1 >= len(args):
+                        return False
+                    payload = args[i + 1]
+                    rest = args[i + 2 :]
+                elif tok.startswith("--split-string="):
+                    payload = tok.split("=", 1)[1]
+                    rest = args[i + 1 :]
+                else:
+                    split_at = tok.index("S")
+                    payload = tok[split_at + 1 :]
+                    rest = args[i + 1 :]
+                    if not payload:
+                        if i + 1 >= len(args):
+                            return False
+                        payload = args[i + 1]
+                        rest = args[i + 2 :]
+                if rest:
+                    return False
+                return ConfigManager._env_payload_is_readonly(payload, depth)
+            if tok in ConfigManager._ENV_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            # Any assignment can change loader, PATH, or helper behavior.
+            # `$` also covers ANSI-C quoting that shlex leaves as `$NAME=...`.
+            if "=" in tok or "$" in tok:
+                return False
+            break
+        if i >= len(args):
+            return True
+        inner = args[i:]
+        try:
+            rebuilt = shlex.join(inner)
+        except Exception:
+            return False
+        if ConfigManager._shell_has_unsafe_features(rebuilt):
+            return False
+        inner_segments = ConfigManager._split_shell_segments(rebuilt)
+        if len(inner_segments) != 1:
+            return False
+        try:
+            inner_tokens = shlex.split(inner_segments[0])
+        except ValueError:
+            return False
+        return ConfigManager._tokens_are_readonly(inner_tokens, inner_segments[0], depth + 1)
+
+    @staticmethod
+    def _env_payload_is_readonly(payload: str, depth: int) -> bool:
+        if depth >= 3 or not payload.strip():
+            return False
+        if ConfigManager._shell_has_unsafe_features(payload):
+            return False
+        segments = ConfigManager._split_shell_segments(payload)
+        if len(segments) != 1:
+            return False
+        try:
+            tokens = shlex.split(segments[0])
+        except ValueError:
+            return False
+        return ConfigManager._tokens_are_readonly(tokens, segments[0], depth + 1)
+
     @staticmethod
     def classify_command(command: str) -> tuple[str, str]:
         """Classify a shell command into SAFE_READONLY, MUTATING_LOCAL, or PRIVILEGED_DESTRUCTIVE."""
-        cmd = command.strip()
+        cmd = ConfigManager._strip_line_continuations(command).strip()
         if not cmd:
             return "SAFE_READONLY", "Empty command"
 
@@ -884,22 +1489,13 @@ class ConfigManager:
             if re.search(pat, cmd, flags=re.IGNORECASE):
                 return "PRIVILEGED_DESTRUCTIVE", f"Matches privileged/destructive pattern: {pat}"
 
-        has_redirect = bool(re.search(r"(?:^|[^0-9])>{1,2}", cmd))
-        has_subshell = "$(" in cmd or "`" in cmd
+        if ConfigManager._shell_has_unsafe_features(cmd):
+            return "MUTATING_LOCAL", "Command uses substitution, process substitution, or file redirection"
 
-        safe_bins = {
-            "ls", "pwd", "whoami", "id", "uname", "hostname", "date", "df", "du",
-            "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
-            "which", "readlink", "stat", "file", "ss", "lsof", "ip",
-            "dig", "nslookup", "resolvectl", "ping", "journalctl", "nvidia-smi",
-            "echo", "printf", "env", "printenv", "lsblk", "lscpu",
-        }
-
-        segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd) if s.strip()]
+        segments = ConfigManager._split_shell_segments(cmd)
         if not segments:
-            return "SAFE_READONLY", "No executable segments"
+            return "MUTATING_LOCAL", "No recognizable read-only segments"
 
-        all_safe = not has_redirect and not has_subshell
         for seg in segments:
             try:
                 tokens = shlex.split(seg)
@@ -907,35 +1503,10 @@ class ConfigManager:
                 return "MUTATING_LOCAL", "Unbalanced shell quotes"
             if not tokens:
                 continue
-            head = os.path.basename(tokens[0])
-            if head in safe_bins:
-                continue
-            if head == "awk":
-                # awk can execute arbitrary commands via system() or pipe/getline
-                if any(kw in seg for kw in ("system(", "getline", "|", ">")):
-                    all_safe = False
-                continue
-            if head == "find":
-                if any(t in ("-delete", "-exec", "-execdir", "-ok") for t in tokens[1:]):
-                    all_safe = False
-                continue
-            if head == "git" and len(tokens) >= 2 and tokens[1] in ("status", "log", "diff", "branch", "show", "rev-parse"):
-                continue
-            if head == "systemctl":
-                subcmd = next((t for t in tokens[1:] if not t.startswith("-")), "")
-                if subcmd in ("status", "list-units", "is-active", "is-enabled", "show") or (
-                    "--failed" in tokens[1:] and subcmd in ("", "list-units")
-                ):
-                    continue
-            if head in ("docker", "podman") and len(tokens) >= 2 and tokens[1] in ("ps", "logs", "images", "inspect", "version"):
-                continue
-            if head == "openssl" and len(tokens) >= 2 and tokens[1] in ("x509", "s_client", "version"):
-                continue
-            all_safe = False
+            if not ConfigManager._tokens_are_readonly(tokens, seg):
+                return "MUTATING_LOCAL", "Command performs local state or file modifications"
 
-        if all_safe:
-            return "SAFE_READONLY", "All pipeline segments are read-only diagnostics"
-        return "MUTATING_LOCAL", "Command performs local state or file modifications"
+        return "SAFE_READONLY", "All pipeline segments are read-only diagnostics"
 
     @staticmethod
     def _normalize_command(command: str) -> str:
@@ -1013,7 +1584,7 @@ class ConfigManager:
         # 3. Allowlist enforcement when not wildcard "*"
         allowlist = perms.get("command_allowlist", ["*"])
         if allowlist and "*" not in allowlist:
-            segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd_norm) if s.strip()]
+            segments = ConfigManager._split_shell_segments(cmd_stripped)
             for seg in segments:
                 try:
                     tokens = shlex.split(seg)
@@ -1040,7 +1611,8 @@ class ConfigManager:
 
         # 4. Read-only strict mode blocks mutating commands
         if perms.get("tool_execution_policy") == "strict" or perms.get("read_only_mode", False):
-            tier, _ = self.classify_command(cmd_norm)
+            # Classify the original text so newline/background separators are preserved.
+            tier, _ = self.classify_command(cmd_stripped)
             if tier != "SAFE_READONLY":
                 return False, "Read-only strict policy blocks mutating shell commands."
 
@@ -1076,13 +1648,13 @@ class ConfigManager:
             f"  internet_access_policy: {net_access}\n"
             f"  tools:\n"
             f"    bash:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('bash_execution', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('bash_execution', False)))).lower()}\n"
             f"    file_system:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('filesystem_read_write', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('filesystem_read_write', False)))).lower()}\n"
             f"    browser:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('network_requests', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('network_requests', False)))).lower()}\n"
             f"    system_control:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('desktop_automation', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('desktop_automation', False)))).lower()}\n"
         )
         try:
             target_yaml = Path(ANTIGRAVITY_YAML_PATH)

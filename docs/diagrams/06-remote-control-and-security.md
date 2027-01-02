@@ -103,9 +103,9 @@ flowchart TD
 
     Hard -->|"No"| Policy{"is_command_allowed()<br/>denylist / allowlist /<br/>read-only / capability toggles"}
     Policy -->|"Denied"| Block
-    Policy -->|"Allowed"| Classify["classify_command()<br/>Split on && || ; |"]
+    Policy -->|"Allowed"| Classify["classify_command()<br/>Split on && || ; | |& & newline"]
 
-    Classify --> T1["SAFE_READONLY<br/>(no redirect/subshell; safe_bins)"]
+    Classify --> T1["SAFE_READONLY<br/>(no redirect/subshell; argument-checked diagnostics)"]
     Classify --> T2["MUTATING_LOCAL<br/>(writes, packages, builds, redirects)"]
     Classify --> T3["PRIVILEGED_DESTRUCTIVE<br/>(sudo, pkexec, rm -rf, mkfs, ufw, curl|sh)"]
 

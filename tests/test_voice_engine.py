@@ -1060,7 +1060,6 @@ class TestM1LatencyAndCacheOptimizations(unittest.TestCase):
         self.assertIsNotNone(get_cached_models("stt", ok_url))
 
     def test_http_keepalive_reuse_for_transcribe_wav_vllm(self) -> None:
-        import socketserver
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         from tchiko.streaming_stt import transcribe_wav_vllm
@@ -1103,7 +1102,6 @@ class TestM1LatencyAndCacheOptimizations(unittest.TestCase):
         self.assertEqual(accepts["n"], 1)
 
     def test_vllm_and_tts_probes_share_model_probe_cache_and_backoff(self) -> None:
-        import json
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         from tchiko.tts_runtime import pick_tts_target, probe_tts_models

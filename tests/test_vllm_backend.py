@@ -148,6 +148,13 @@ class TestVLLMBackend(unittest.TestCase):
         self.cfg.data["agent"]["vllm_api_key"] = "test-secret-key"
         self.cfg.data["voice"]["vllm_tts_base_url"] = self.base_url
         TchikoAgentEngine._VLLM_MODELS_CACHE.clear()
+        try:
+            from tchiko.model_probe_cache import invalidate_model_probe_cache
+
+            invalidate_model_probe_cache()
+        except Exception:
+            # Probe-cache module is optional for this mock-server fixture.
+            pass
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

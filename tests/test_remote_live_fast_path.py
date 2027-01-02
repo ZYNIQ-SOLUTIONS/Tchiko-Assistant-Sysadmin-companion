@@ -638,16 +638,17 @@ class TestRcLiveFastPathAndGuardrails(unittest.TestCase):
                     svc._ensure_voice_and_live = lambda: (ve, None)  # type: ignore[method-assign]
                     client = SimpleNamespace(ws=SimpleNamespace(closed=False))
 
-                    self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("open calculator", live_direct=True))
-                    self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("navigate to github.com", live_direct=True))
-                    self.assertFalse(RemoteControlService._can_invoke_desktop_run_goal("delete /tmp/foo.log", live_direct=True))
-
                     orig_which = shutil.which
 
                     def _fake_which(name: str):
                         if name in ("gnome-calculator", "xdg-open"):
                             return f"/usr/bin/{name}"
                         return orig_which(name)
+
+                    with patch("tchiko.desktop_agent.shutil.which", side_effect=_fake_which):
+                        self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("open calculator", live_direct=True))
+                        self.assertTrue(RemoteControlService._can_invoke_desktop_run_goal("navigate to github.com", live_direct=True))
+                        self.assertFalse(RemoteControlService._can_invoke_desktop_run_goal("delete /tmp/foo.log", live_direct=True))
 
                     async def _run() -> None:
                         svc._loop = asyncio.get_running_loop()
@@ -736,7 +737,7 @@ class TestRcLiveFastPathAndGuardrails(unittest.TestCase):
             svc_s, client_s, rec_s = _make_service(self, silent_actions=True)
             rec_s["ve"].generate_done_summary = summary_fn
 
-            async def _run_sum() -> None:
+            async def _run_sum(svc_s=svc_s, client_s=client_s, case_uid=case_uid) -> None:
                 idle_ev = asyncio.Event()
                 orig_send = svc_s._send_encrypted
 

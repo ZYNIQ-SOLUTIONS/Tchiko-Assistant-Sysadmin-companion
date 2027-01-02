@@ -139,7 +139,7 @@ async function run() {
   console.log('STEP 5 PASS: config update + mood sync');
 
   // ── 6. Inline command approval over encrypted channel ─────────────────────
-  await c1.send({ type: 'prompt', text: '/run echo approval-e2e-pass > /dev/null && echo approval-e2e-pass' });
+  await c1.send({ type: 'prompt', text: '/run touch /tmp/tchiko-rc-approval-e2e && echo approval-e2e-pass' });
   const approvalReq = await q1.waitFor((m) => m.type === 'approval_needed', 'approval_needed');
   assert.ok(approvalReq.id && approvalReq.command.includes('approval-e2e-pass'));
 
