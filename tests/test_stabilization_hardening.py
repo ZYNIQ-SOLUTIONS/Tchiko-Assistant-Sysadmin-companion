@@ -192,6 +192,14 @@ class TestStabilizationHardening(unittest.TestCase):
             "env LD_PRELOAD=/tmp/hook.so ls",
             "/tmp/ls",
             "touch /tmp/approval-e2e && echo approval-e2e-pass",
+            "ss --kill",
+            "resolvectl flush-caches",
+            "nvidia-smi -r",
+            "awk -f /tmp/prog",
+            "env -iS'touch /tmp/x'",
+            "ip -b/tmp/cmds",
+            "openssl s_client -keylogfile /tmp/k",
+            "env LD_DEBUG_OUTPUT=/tmp/x ls",
         )
         readonly = (
             "ip addr show",
@@ -215,6 +223,11 @@ class TestStabilizationHardening(unittest.TestCase):
             "find . -name '*.log' 2>/dev/null",
             "git diff",
             "rg pattern",
+            "date -Is",
+            "date -Ins",
+            "ss -tulnp",
+            "resolvectl status",
+            "nvidia-smi --query-gpu=name --format=csv",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:

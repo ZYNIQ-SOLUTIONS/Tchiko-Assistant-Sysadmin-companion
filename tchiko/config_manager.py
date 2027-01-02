@@ -863,8 +863,8 @@ class ConfigManager:
     _SAFE_READONLY_BINS = frozenset({
         "ls", "pwd", "whoami", "id", "uname", "df", "du",
         "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
-        "which", "readlink", "stat", "file", "ss", "lsof",
-        "dig", "nslookup", "resolvectl", "ping", "nvidia-smi",
+        "which", "readlink", "stat", "file", "lsof",
+        "dig", "nslookup", "ping",
         "echo", "printf", "printenv", "lsblk", "lscpu",
     })
     _FIND_WRITE_PREDICATES = frozenset({
@@ -1061,7 +1061,22 @@ class ConfigManager:
         if head in ConfigManager._SAFE_READONLY_BINS:
             return True
         if head == "awk":
+            if any(
+                tok in ("-f", "--file", "-E", "--exec")
+                or tok.startswith("-f")
+                or tok.startswith("--file=")
+                or tok.startswith("--exec=")
+                for tok in args
+            ):
+                return False
             return not re.search(r"\bsystem\s*\(", segment) and not any(kw in segment for kw in ("getline", "|", ">"))
+        if head == "ss":
+            return not any(tok in ("-K", "--kill") or tok.startswith("--kill=") for tok in args)
+        if head == "resolvectl":
+            verb = next((t for t in args if not t.startswith("-")), "status")
+            return verb in ("status", "query", "statistics", "service", "openpgp", "tlsa")
+        if head == "nvidia-smi":
+            return ConfigManager._nvidia_smi_is_readonly(args)
         if head == "find":
             return not any(tok in ConfigManager._FIND_WRITE_PREDICATES for tok in args)
         if head == "git":
@@ -1076,7 +1091,7 @@ class ConfigManager:
         if head == "openssl":
             if len(args) < 1 or args[0] not in ("x509", "s_client", "version"):
                 return False
-            return not any(tok == "-out" or tok.startswith("-out=") or (tok.startswith("-out") and tok != "-outform") for tok in args[1:])
+            return not any(ConfigManager._openssl_flag_writes(tok) for tok in args[1:])
         if head == "ip":
             return ConfigManager._ip_is_readonly(args)
         if head == "date":
@@ -1119,6 +1134,39 @@ class ConfigManager:
         return True
 
     @staticmethod
+    def _openssl_flag_writes(tok: str) -> bool:
+        name = tok.split("=", 1)[0]
+        if name in ("-outform",):
+            return False
+        return (
+            name == "-out"
+            or name.endswith("out")
+            or name.endswith("file")
+            or name in ("-writerand", "-keylogfile", "-sess_out", "-msgfile", "-keyout")
+            or name.startswith("-out")
+        )
+
+    @staticmethod
+    def _nvidia_smi_is_readonly(args: List[str]) -> bool:
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in ("-h", "--help", "--version", "-L", "-q", "-l", "-i", "-f"):
+                i += 1
+                continue
+            if tok.startswith("--query") or tok.startswith("--format") or tok.startswith("--id="):
+                i += 1
+                continue
+            if tok in ("--query-gpu", "--query-compute-apps", "--format", "--id", "-i", "-f", "-l"):
+                i += 2
+                continue
+            if tok.startswith("-") and "=" in tok and tok.split("=", 1)[0] in ("--query-gpu", "--query-compute-apps", "--format", "--id", "-i", "-f", "-l"):
+                i += 1
+                continue
+            return False
+        return True
+
+    @staticmethod
     def _git_branch_flag_is_mutating(tok: str) -> bool:
         if tok in ConfigManager._GIT_BRANCH_MUTATING_FLAGS or tok.split("=", 1)[0] in ConfigManager._GIT_BRANCH_MUTATING_FLAGS:
             return True
@@ -1130,7 +1178,12 @@ class ConfigManager:
     @staticmethod
     def _ip_is_readonly(args: List[str]) -> bool:
         for tok in args:
-            if tok in ("-b", "-batch", "--batch") or tok.startswith("--batch=") or tok.startswith("-batch"):
+            if (
+                tok in ("-b", "-batch", "--batch")
+                or tok.startswith("--batch=")
+                or tok.startswith("-batch")
+                or (tok.startswith("-b") and not tok.startswith("-br"))
+            ):
                 return False
         i = 0
         while i < len(args) and args[i].startswith("-"):
@@ -1149,7 +1202,8 @@ class ConfigManager:
             if tok in ("-s", "--set") or tok.startswith("--set="):
                 return False
             # GNU date clusters short options, so `-us` still sets the clock.
-            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:]:
+            # `-Is` / `-Ins` are ISO output forms, where `s` is the precision.
+            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:] and "I" not in tok[1:]:
                 return False
             if tok in ConfigManager._DATE_VALUE_FLAGS:
                 i += 2
@@ -1199,9 +1253,12 @@ class ConfigManager:
             if tok == "--":
                 i += 1
                 break
-            if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or (
-                tok.startswith("-S") and tok != "-S"
-            ):
+            clustered_split = (
+                tok.startswith("-")
+                and not tok.startswith("--")
+                and "S" in tok[1:]
+            )
+            if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or clustered_split:
                 if tok in ("-S", "--split-string"):
                     if i + 1 >= len(args):
                         return False
@@ -1211,8 +1268,14 @@ class ConfigManager:
                     payload = tok.split("=", 1)[1]
                     rest = args[i + 1 :]
                 else:
-                    payload = tok[2:]
+                    split_at = tok.index("S")
+                    payload = tok[split_at + 1 :]
                     rest = args[i + 1 :]
+                    if not payload:
+                        if i + 1 >= len(args):
+                            return False
+                        payload = args[i + 1]
+                        rest = args[i + 2 :]
                 if rest:
                     return False
                 return ConfigManager._env_payload_is_readonly(payload, depth)
@@ -1224,7 +1287,7 @@ class ConfigManager:
                 continue
             if "=" in tok and not tok.startswith("="):
                 name = tok.split("=", 1)[0]
-                if name in ConfigManager._ENV_UNSAFE_ASSIGNMENTS:
+                if name in ConfigManager._ENV_UNSAFE_ASSIGNMENTS or name.startswith("LD_"):
                     return False
                 i += 1
                 continue
