@@ -1047,6 +1047,53 @@ class ConfigManager:
         return "".join(buf)
 
     @staticmethod
+    def _awk_option_loads_program(option: str) -> bool:
+        name = option.split("=", 1)[0].lstrip("-")
+        return name in {"f", "file", "E", "exec", "i", "include", "inc", "l", "load", "loa"} or name.startswith(
+            ("include", "load", "file", "exec")
+        )
+
+    @staticmethod
+    def _awk_is_readonly(args: List[str], segment: str) -> bool:
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok == "-W" or tok.startswith("-W"):
+                payload = tok[2:] if tok != "-W" else (args[i + 1] if i + 1 < len(args) else "")
+                if ConfigManager._awk_option_loads_program(payload):
+                    return False
+                i += 1 if tok != "-W" else 2
+                continue
+            if tok.startswith("--"):
+                if ConfigManager._awk_option_loads_program(tok):
+                    return False
+                i += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                j = 1
+                while j < len(tok):
+                    ch = tok[j]
+                    if ch in "filE":
+                        return False
+                    if ch in "Fv":
+                        # The rest of the token, or the next argument, is the value.
+                        if j == len(tok) - 1:
+                            i += 1
+                        break
+                    j += 1
+                i += 1
+                continue
+            break
+        # `@name(...)` is a GNU awk indirect function call.
+        return (
+            "@" not in segment
+            and not re.search(r"\bsystem\s*\(", segment)
+            and not any(kw in segment for kw in ("getline", "|", ">"))
+        )
+
+    @staticmethod
     def _redirect_word_is_fd(command: str, start: int) -> bool:
         """Return True when the redirect word at `start` is a descriptor or `-`."""
         if start >= len(command):
@@ -1077,31 +1124,7 @@ class ConfigManager:
         if head in ConfigManager._SAFE_READONLY_BINS:
             return True
         if head == "awk":
-            if any(
-                tok in ("-f", "--file", "-E", "--exec")
-                or tok.startswith("-f")
-                or tok.startswith("-E")
-                or tok.startswith("--file=")
-                or tok.startswith("--exec=")
-                or tok in ("-i", "--include", "-l", "--load")
-                or tok.startswith("-i")
-                or tok.startswith("-l")
-                or tok.startswith("--include=")
-                or tok.startswith("--load=")
-                or (
-                    tok.startswith("-")
-                    and not tok.startswith("--")
-                    and any(flag in tok[1:] for flag in "fEil")
-                )
-                for tok in args
-            ):
-                return False
-            # `@name(...)` is a GNU awk indirect function call.
-            return (
-                "@" not in segment
-                and not re.search(r"\bsystem\s*\(", segment)
-                and not any(kw in segment for kw in ("getline", "|", ">"))
-            )
+            return ConfigManager._awk_is_readonly(args, segment)
         if head == "ss":
             return not any(
                 tok in ("-K", "--kill")

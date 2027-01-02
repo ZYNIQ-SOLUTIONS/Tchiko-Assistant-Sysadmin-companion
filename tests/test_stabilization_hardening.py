@@ -213,6 +213,9 @@ class TestStabilizationHardening(unittest.TestCase):
             "echo payload >&2owned",
             "echo pwned 1>&2.log",
             "nvidia-smi -q -f=/tmp/pwned",
+            "awk --inc=inplace '{print}' file",
+            "awk -W include=inplace '{print}' file",
+            "awk -W load=lib '{print}'",
         )
         readonly = (
             "ip addr show",
@@ -248,6 +251,8 @@ class TestStabilizationHardening(unittest.TestCase):
             "env ls",
             "awk '{print}' file",
             "awk -F: '{print $1}' /etc/passwd",
+            "awk -Fi '{print}'",
+            "awk -vlimit=10 '{print}'",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:
