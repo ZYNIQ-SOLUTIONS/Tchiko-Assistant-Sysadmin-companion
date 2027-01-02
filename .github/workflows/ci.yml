@@ -32,11 +32,10 @@ jobs:
             xclip \
             xvfb \
             python3-pil \
-            python3-dotenv \
-            gnome-calculator
+            python3-dotenv
 
       - name: Install mss via pip (Ubuntu noble has no python3-mss package)
-        run: python3 -m pip install --user --break-system-packages "mss>=9.0.0" "Pillow>=10.0.0" "python-dotenv>=1.0.0"
+        run: python3 -m pip install --user --break-system-packages "mss>=9.0.0" "Pillow>=10.0.0" "python-dotenv>=1.0.0" "numpy>=1.24.0"
 
       - name: Verify Python syntax compilation
         run: python3 -m compileall -q main.py tchiko tests benchmarks
