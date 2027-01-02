@@ -207,6 +207,12 @@ class TestStabilizationHardening(unittest.TestCase):
             "env $'PATH=/tmp/evil' ls",
             "env GIT_TRACE=/tmp/trace git status",
             "env FOO=1 ls",
+            "awk -i inplace '{print}' file",
+            "awk -l mlib '{print}'",
+            "awk 'BEGIN{f=\"system\"; @f(\"id\")}'",
+            "echo payload >&2owned",
+            "echo pwned 1>&2.log",
+            "nvidia-smi -q -f=/tmp/pwned",
         )
         readonly = (
             "ip addr show",
@@ -240,6 +246,8 @@ class TestStabilizationHardening(unittest.TestCase):
             "resolvectl -i eth0 query example.com",
             "resolvectl -4 query example.com",
             "env ls",
+            "awk '{print}' file",
+            "awk -F: '{print $1}' /etc/passwd",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:

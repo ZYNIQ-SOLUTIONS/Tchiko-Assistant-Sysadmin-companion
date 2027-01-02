@@ -1009,7 +1009,8 @@ class ConfigManager:
                     while k < n and command[k].isspace():
                         k += 1
                     # `>&1` / `2>&1` / `>&-` duplicate or close a descriptor.
-                    if k < n and (command[k].isdigit() or command[k] == "-"):
+                    # A word is an fd only when it is all digits or `-`.
+                    if ConfigManager._redirect_word_is_fd(command, k):
                         i += 1
                         continue
                     target = ConfigManager._redirect_target(command, j + 1)
@@ -1046,6 +1047,21 @@ class ConfigManager:
         return "".join(buf)
 
     @staticmethod
+    def _redirect_word_is_fd(command: str, start: int) -> bool:
+        """Return True when the redirect word at `start` is a descriptor or `-`."""
+        if start >= len(command):
+            return False
+        if command[start] == "-":
+            end = start + 1
+        elif command[start].isdigit():
+            end = start
+            while end < len(command) and command[end].isdigit():
+                end += 1
+        else:
+            return False
+        return end >= len(command) or command[end].isspace() or command[end] in ";&|<>"
+
+    @staticmethod
     def _tokens_are_readonly(tokens: List[str], segment: str, depth: int = 0) -> bool:
         """Return True only when this argv is a recognized read-only diagnostic."""
         if not tokens:
@@ -1067,15 +1083,25 @@ class ConfigManager:
                 or tok.startswith("-E")
                 or tok.startswith("--file=")
                 or tok.startswith("--exec=")
+                or tok in ("-i", "--include", "-l", "--load")
+                or tok.startswith("-i")
+                or tok.startswith("-l")
+                or tok.startswith("--include=")
+                or tok.startswith("--load=")
                 or (
                     tok.startswith("-")
                     and not tok.startswith("--")
-                    and ("f" in tok[1:] or "E" in tok[1:])
+                    and any(flag in tok[1:] for flag in "fEil")
                 )
                 for tok in args
             ):
                 return False
-            return not re.search(r"\bsystem\s*\(", segment) and not any(kw in segment for kw in ("getline", "|", ">"))
+            # `@name(...)` is a GNU awk indirect function call.
+            return (
+                "@" not in segment
+                and not re.search(r"\bsystem\s*\(", segment)
+                and not any(kw in segment for kw in ("getline", "|", ">"))
+            )
         if head == "ss":
             return not any(
                 tok in ("-K", "--kill")
