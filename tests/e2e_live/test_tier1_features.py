@@ -10,16 +10,14 @@ import base64
 import hashlib
 import inspect
 import json
-import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -47,20 +45,16 @@ from tchiko.gemini_speech import (
 )
 from tchiko.live_config import (
     apply_voice_enabled,
-    should_speak_live_action,
     should_use_virtual_red_cursor,
     silent_actions_enabled,
     want_live_runtime,
 )
-from tchiko.live_guardrails import KillSwitch, VerbalConfirmGate, guard_action
+from tchiko.live_guardrails import KillSwitch, guard_action
 from tchiko.live_mode import LiveModeController, detect_execution_mode
 from tchiko.live_upgrade import LiveUpgradeRuntime
-from tchiko.live_verify import CorrectionWindow
 from tchiko.model_probe_cache import (
     get_cached_models,
-    invalidate_model_probe_cache,
     is_probe_in_backoff,
-    store_probe_failure,
 )
 from tchiko.noca_live import invalidate_noca_probe_cache, noca_experiment_enabled, probe_noca_runtime
 from tchiko.silero_vad import BargeInDetector, SileroVAD
@@ -1782,7 +1776,7 @@ def test_t1_f14_05_virtual_red_cursor_handles_all_events_safely_headless() -> No
 
     assert len(scheduled) == 9
     # Verify coordinates clamped [0.0, 1.0] for non-hide events
-    for fn, args in scheduled:
+    for _fn, args in scheduled:
         if len(args) >= 3 and isinstance(args[1], float):
             assert 0.0 <= args[1] <= 1.0
             assert 0.0 <= args[2] <= 1.0

@@ -373,6 +373,8 @@ def try_smart_app_or_url_launch(goal: str) -> Optional[Tuple[str, List[str]]]:
         app_bin = _APP_ALIASES.get(target)
         if app_bin:
             exe = shutil.which(app_bin)
+            if not exe and app_bin in set(_BROWSER_ALIASES.values()):
+                exe = shutil.which("xdg-open") or shutil.which("firefox")
             if exe:
                 return f"Launching {target}.", [exe]
 

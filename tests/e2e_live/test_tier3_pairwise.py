@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import inspect
 import json
 import subprocess
 import sys
@@ -18,16 +17,12 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
-import pytest
 
-from tchiko.antigravity_runtime import AgyLaunchSpec, WarmAgySession
-from tchiko.config_manager import PROJECT_ROOT, ConfigManager
-from tchiko.live_guardrails import KillSwitch
+from tchiko.config_manager import PROJECT_ROOT
 from tchiko.live_telemetry import OutcomeTimer
 from tchiko.model_probe_cache import invalidate_model_probe_cache
 from tchiko.silero_vad import BargeInDetector, SileroVAD
 from tchiko.streaming_stt import transcribe_live
-from tchiko.system_tools import ToolResult
 from tchiko.tts_runtime import pick_tts_target
 from tchiko.virtual_cursor import VirtualRedCursor
 from tchiko.voice_engine import VoiceStreamSession

@@ -736,7 +736,7 @@ class TestRcLiveFastPathAndGuardrails(unittest.TestCase):
             svc_s, client_s, rec_s = _make_service(self, silent_actions=True)
             rec_s["ve"].generate_done_summary = summary_fn
 
-            async def _run_sum() -> None:
+            async def _run_sum(svc_s=svc_s, client_s=client_s, case_uid=case_uid) -> None:
                 idle_ev = asyncio.Event()
                 orig_send = svc_s._send_encrypted
 

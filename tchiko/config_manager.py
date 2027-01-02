@@ -860,6 +860,307 @@ class ConfigManager:
                 return False
         return needs_review
 
+    _SAFE_READONLY_BINS = frozenset({
+        "ls", "pwd", "whoami", "id", "uname", "df", "du",
+        "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
+        "which", "readlink", "stat", "file", "ss", "lsof",
+        "dig", "nslookup", "resolvectl", "ping", "nvidia-smi",
+        "echo", "printf", "printenv", "lsblk", "lscpu",
+    })
+    _FIND_WRITE_PREDICATES = frozenset({
+        "-delete", "-exec", "-execdir", "-ok", "-okdir",
+        "-fprint", "-fprint0", "-fprintf", "-fls",
+    })
+    _GIT_READONLY_SUBCOMMANDS = frozenset({"status", "log", "diff", "show", "rev-parse"})
+    _GIT_BRANCH_MUTATING_FLAGS = frozenset({
+        "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+        "-f", "--force", "-u", "--set-upstream", "--set-upstream-to",
+        "--unset-upstream", "--edit-description", "-t", "--track", "--no-track",
+    })
+    _GIT_BRANCH_VALUE_FLAGS = frozenset({
+        "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+        "--format", "--sort", "--color",
+    })
+    _IP_READONLY_VERBS = frozenset({"show", "list", "get", "help"})
+    _JOURNALCTL_MUTATING_PREFIXES = (
+        "--rotate", "--vacuum-time", "--vacuum-size", "--vacuum-files",
+        "--flush", "--sync", "--relinquish-var", "--smart-relinquish-var",
+        "--setup-keys", "--update-catalog",
+    )
+    _DATE_VALUE_FLAGS = frozenset({
+        "-d", "--date", "-r", "--reference", "-f", "--file",
+        "--iso-8601", "--rfc-3339", "--rfc-email",
+    })
+    _HOSTNAME_MUTATING_FLAGS = frozenset({"-F", "--file", "-b", "--boot"})
+    _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+
+    @staticmethod
+    def _split_shell_segments(command: str) -> List[str]:
+        """Split a command on unquoted shell separators, including `&`, `|&`, and newlines."""
+        segments: List[str] = []
+        buf: List[str] = []
+        i = 0
+        n = len(command)
+        quote: Optional[str] = None
+
+        def _flush() -> None:
+            piece = "".join(buf).strip()
+            if piece:
+                segments.append(piece)
+            buf.clear()
+
+        while i < n:
+            ch = command[i]
+            if quote == "'":
+                buf.append(ch)
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if quote == '"':
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if command.startswith("&&", i) or command.startswith("||", i) or command.startswith("|&", i):
+                _flush()
+                i += 2
+                continue
+            if ch in (";", "\n", "\r", "|"):
+                _flush()
+                i += 1
+                continue
+            if ch == "&":
+                prev = next((c for c in reversed(buf) if not c.isspace()), "")
+                nxt = command[i + 1] if i + 1 < n else ""
+                # Keep fd redirects such as `2>&1`, `<&0`, and `&>file` inside the segment.
+                if prev in (">", "<") or nxt == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                _flush()
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        _flush()
+        return segments
+
+    @staticmethod
+    def _shell_has_unsafe_features(command: str) -> bool:
+        """Return True when substitution, process substitution, or a file redirect is present."""
+        i = 0
+        n = len(command)
+        quote: Optional[str] = None
+        while i < n:
+            ch = command[i]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if ch == "\\" and quote != "'" and i + 1 < n:
+                i += 2
+                continue
+            if quote == '"':
+                if ch == '"':
+                    quote = None
+                    i += 1
+                    continue
+                if command.startswith("$(", i) or ch == "`":
+                    return True
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if command.startswith("$(", i) or ch == "`" or command.startswith("<(", i) or command.startswith(">(", i):
+                return True
+            if ch == ">":
+                # `>&` / `2>&1` duplicate descriptors and stay read-only.
+                rest = command[i + 1 :]
+                if rest.startswith(">"):
+                    rest = rest[1:]
+                rest = rest.lstrip()
+                if not rest.startswith("&"):
+                    return True
+            i += 1
+        return False
+
+    @staticmethod
+    def _tokens_are_readonly(tokens: List[str], segment: str, depth: int = 0) -> bool:
+        """Return True only when this argv is a recognized read-only diagnostic."""
+        if not tokens:
+            return True
+        head = os.path.basename(tokens[0])
+        args = tokens[1:]
+
+        if head in ConfigManager._SAFE_READONLY_BINS:
+            return True
+        if head == "awk":
+            return not any(kw in segment for kw in ("system(", "getline", "|", ">"))
+        if head == "find":
+            return not any(tok in ConfigManager._FIND_WRITE_PREDICATES for tok in args)
+        if head == "git":
+            return ConfigManager._git_is_readonly(args)
+        if head == "systemctl":
+            subcmd = next((t for t in args if not t.startswith("-")), "")
+            return subcmd in ("status", "list-units", "is-active", "is-enabled", "show") or (
+                "--failed" in args and subcmd in ("", "list-units")
+            )
+        if head in ("docker", "podman"):
+            return len(args) >= 1 and args[0] in ("ps", "logs", "images", "inspect", "version")
+        if head == "openssl":
+            return len(args) >= 1 and args[0] in ("x509", "s_client", "version")
+        if head == "ip":
+            return ConfigManager._ip_is_readonly(args)
+        if head == "date":
+            return ConfigManager._date_is_readonly(args)
+        if head == "hostname":
+            return ConfigManager._hostname_is_readonly(args)
+        if head == "journalctl":
+            return ConfigManager._journalctl_is_readonly(args)
+        if head == "env":
+            return ConfigManager._env_is_readonly(args, depth)
+        return False
+
+    @staticmethod
+    def _git_is_readonly(args: List[str]) -> bool:
+        if not args:
+            return False
+        sub = args[0]
+        if sub in ConfigManager._GIT_READONLY_SUBCOMMANDS:
+            return True
+        if sub != "branch":
+            return False
+        branch_args = args[1:]
+        if any(
+            tok in ConfigManager._GIT_BRANCH_MUTATING_FLAGS or tok.split("=", 1)[0] in ConfigManager._GIT_BRANCH_MUTATING_FLAGS
+            for tok in branch_args
+        ):
+            return False
+        listing = any(tok in ("-l", "--list") or tok.startswith("--list=") for tok in branch_args)
+        i = 0
+        while i < len(branch_args):
+            tok = branch_args[i]
+            if tok == "--":
+                return listing or i == len(branch_args) - 1
+            if tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ConfigManager._GIT_BRANCH_VALUE_FLAGS and "=" not in tok and i + 1 < len(branch_args):
+                    i += 2
+                    continue
+                i += 1
+                continue
+            # A bare name creates a branch unless this is a --list pattern.
+            return listing
+        return True
+
+    @staticmethod
+    def _ip_is_readonly(args: List[str]) -> bool:
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 1
+        if i >= len(args):
+            return True
+        rest = args[i + 1 :]
+        verb = next((t for t in rest if not t.startswith("-")), "")
+        return verb in ("", *ConfigManager._IP_READONLY_VERBS)
+
+    @staticmethod
+    def _date_is_readonly(args: List[str]) -> bool:
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in ("-s", "--set") or tok.startswith("--set=") or (tok.startswith("-s") and tok != "-s" and not tok.startswith("--")):
+                return False
+            if tok in ConfigManager._DATE_VALUE_FLAGS:
+                i += 2
+                continue
+            if any(tok.startswith(flag + "=") for flag in ConfigManager._DATE_VALUE_FLAGS if flag.startswith("--")):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok.startswith("+"):
+                i += 1
+                continue
+            # POSIX `date [MMDDhhmm[[CC]YY][.ss]]` sets the clock.
+            return False
+        return True
+
+    @staticmethod
+    def _hostname_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            if tok in ConfigManager._HOSTNAME_MUTATING_FLAGS or tok.startswith("--file="):
+                return False
+            if not tok.startswith("-"):
+                return False
+        return True
+
+    @staticmethod
+    def _journalctl_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            flag = tok.split("=", 1)[0]
+            if flag in ConfigManager._JOURNALCTL_MUTATING_PREFIXES or tok in ConfigManager._JOURNALCTL_MUTATING_PREFIXES:
+                return False
+        return True
+
+    @staticmethod
+    def _env_is_readonly(args: List[str], depth: int) -> bool:
+        if depth >= 3:
+            return False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ConfigManager._ENV_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if "=" in tok and not tok.startswith("="):
+                i += 1
+                continue
+            break
+        if i >= len(args):
+            return True
+        inner = args[i:]
+        try:
+            rebuilt = shlex.join(inner)
+        except Exception:
+            return False
+        if ConfigManager._shell_has_unsafe_features(rebuilt):
+            return False
+        inner_segments = ConfigManager._split_shell_segments(rebuilt)
+        if len(inner_segments) != 1:
+            return False
+        try:
+            inner_tokens = shlex.split(inner_segments[0])
+        except ValueError:
+            return False
+        return ConfigManager._tokens_are_readonly(inner_tokens, inner_segments[0], depth + 1)
+
     @staticmethod
     def classify_command(command: str) -> tuple[str, str]:
         """Classify a shell command into SAFE_READONLY, MUTATING_LOCAL, or PRIVILEGED_DESTRUCTIVE."""
@@ -884,22 +1185,13 @@ class ConfigManager:
             if re.search(pat, cmd, flags=re.IGNORECASE):
                 return "PRIVILEGED_DESTRUCTIVE", f"Matches privileged/destructive pattern: {pat}"
 
-        has_redirect = bool(re.search(r"(?:^|[^0-9])>{1,2}", cmd))
-        has_subshell = "$(" in cmd or "`" in cmd
+        if ConfigManager._shell_has_unsafe_features(cmd):
+            return "MUTATING_LOCAL", "Command uses substitution, process substitution, or file redirection"
 
-        safe_bins = {
-            "ls", "pwd", "whoami", "id", "uname", "hostname", "date", "df", "du",
-            "free", "ps", "uptime", "cat", "head", "tail", "wc", "grep", "rg",
-            "which", "readlink", "stat", "file", "ss", "lsof", "ip",
-            "dig", "nslookup", "resolvectl", "ping", "journalctl", "nvidia-smi",
-            "echo", "printf", "env", "printenv", "lsblk", "lscpu",
-        }
-
-        segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd) if s.strip()]
+        segments = ConfigManager._split_shell_segments(cmd)
         if not segments:
-            return "SAFE_READONLY", "No executable segments"
+            return "MUTATING_LOCAL", "No recognizable read-only segments"
 
-        all_safe = not has_redirect and not has_subshell
         for seg in segments:
             try:
                 tokens = shlex.split(seg)
@@ -907,35 +1199,10 @@ class ConfigManager:
                 return "MUTATING_LOCAL", "Unbalanced shell quotes"
             if not tokens:
                 continue
-            head = os.path.basename(tokens[0])
-            if head in safe_bins:
-                continue
-            if head == "awk":
-                # awk can execute arbitrary commands via system() or pipe/getline
-                if any(kw in seg for kw in ("system(", "getline", "|", ">")):
-                    all_safe = False
-                continue
-            if head == "find":
-                if any(t in ("-delete", "-exec", "-execdir", "-ok") for t in tokens[1:]):
-                    all_safe = False
-                continue
-            if head == "git" and len(tokens) >= 2 and tokens[1] in ("status", "log", "diff", "branch", "show", "rev-parse"):
-                continue
-            if head == "systemctl":
-                subcmd = next((t for t in tokens[1:] if not t.startswith("-")), "")
-                if subcmd in ("status", "list-units", "is-active", "is-enabled", "show") or (
-                    "--failed" in tokens[1:] and subcmd in ("", "list-units")
-                ):
-                    continue
-            if head in ("docker", "podman") and len(tokens) >= 2 and tokens[1] in ("ps", "logs", "images", "inspect", "version"):
-                continue
-            if head == "openssl" and len(tokens) >= 2 and tokens[1] in ("x509", "s_client", "version"):
-                continue
-            all_safe = False
+            if not ConfigManager._tokens_are_readonly(tokens, seg):
+                return "MUTATING_LOCAL", "Command performs local state or file modifications"
 
-        if all_safe:
-            return "SAFE_READONLY", "All pipeline segments are read-only diagnostics"
-        return "MUTATING_LOCAL", "Command performs local state or file modifications"
+        return "SAFE_READONLY", "All pipeline segments are read-only diagnostics"
 
     @staticmethod
     def _normalize_command(command: str) -> str:
@@ -1013,7 +1280,7 @@ class ConfigManager:
         # 3. Allowlist enforcement when not wildcard "*"
         allowlist = perms.get("command_allowlist", ["*"])
         if allowlist and "*" not in allowlist:
-            segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd_norm) if s.strip()]
+            segments = ConfigManager._split_shell_segments(cmd_stripped)
             for seg in segments:
                 try:
                     tokens = shlex.split(seg)
@@ -1040,7 +1307,8 @@ class ConfigManager:
 
         # 4. Read-only strict mode blocks mutating commands
         if perms.get("tool_execution_policy") == "strict" or perms.get("read_only_mode", False):
-            tier, _ = self.classify_command(cmd_norm)
+            # Classify the original text so newline/background separators are preserved.
+            tier, _ = self.classify_command(cmd_stripped)
             if tier != "SAFE_READONLY":
                 return False, "Read-only strict policy blocks mutating shell commands."
 

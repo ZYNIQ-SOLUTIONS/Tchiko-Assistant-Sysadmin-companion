@@ -2122,13 +2122,15 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                     )
                     try:
                         streams: list[_FakeStream] = []
-                        app.voice_engine.start_stream_session = lambda **_k: streams.append(_FakeStream()) or streams[-1]
+                        app.voice_engine.start_stream_session = (
+                            lambda streams=streams, **_k: streams.append(_FakeStream()) or streams[-1]
+                        )
 
                         in_router = threading.Event()
                         release_router = threading.Event()
                         orig_wants = tchiko_main.wants_live_brief_or_followup
 
-                        def _slow_wants(t):
+                        def _slow_wants(t, orig_wants=orig_wants, in_router=in_router, release_router=release_router):
                             res = orig_wants(t)
                             if threading.current_thread().name == "tchiko-voice-router" and "disk" in t:
                                 in_router.set()
@@ -2137,10 +2139,26 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
 
                         done_prompts: list[str] = []
                         orig_done = app._on_agent_response_done
-                        app._on_agent_response_done = lambda p, r, f: (orig_done(p, r, f), done_prompts.append(p))
+                        app._on_agent_response_done = (
+                            lambda p, r, f, orig_done=orig_done, done_prompts=done_prompts: (
+                                orig_done(p, r, f),
+                                done_prompts.append(p),
+                            )
+                        )
                         app.assistant_win.on_response_done = app._on_agent_response_done
 
-                        async def _handle(prompt, on_thought, on_tool_call, on_token, on_complete, *_a, **_k):
+                        async def _handle(
+                            prompt,
+                            on_thought,
+                            on_tool_call,
+                            on_token,
+                            on_complete,
+                            *_a,
+                            stream_tts=stream_tts,
+                            prefer_tag=prefer_tag,
+                            engine=engine,
+                            **_k,
+                        ):
                             if "disk" in prompt:
                                 if stream_tts and not prefer_tag:
                                     on_token("T1 muted stream.")
@@ -2171,14 +2189,14 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                             self.assertTrue(in_router.wait(timeout=2.0))
                             app._on_voice_transcript("stop talking", utterance_gen=2, session=1)
                             release_router.set()
-                            self._pump_until(Gtk, lambda: len(done_prompts) == 1)
+                            self._pump_until(Gtk, lambda done_prompts=done_prompts: len(done_prompts) == 1)
                             time.sleep(0.03)
                             self.assertEqual(spoken, [])
                             self.assertEqual(streams, [])
                             self.assertEqual(app._voice_turns, [])
 
                             app._on_voice_transcript("give me a brief on cpu usage", utterance_gen=3, session=1)
-                            self._pump_until(Gtk, lambda: len(done_prompts) == 2)
+                            self._pump_until(Gtk, lambda done_prompts=done_prompts: len(done_prompts) == 2)
                         time.sleep(0.03)
                         if stream_tts and not prefer_tag:
                             self.assertEqual(len(streams), 1)
@@ -2423,7 +2441,12 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                             in_summary = threading.Event()
                             release_summary = threading.Event()
 
-                            def _slow_summary(prompt: str, _reply: str) -> str:
+                            def _slow_summary(
+                                prompt: str,
+                                _reply: str,
+                                in_summary=in_summary,
+                                release_summary=release_summary,
+                            ) -> str:
                                 if "disk" in prompt:
                                     in_summary.set()
                                     release_summary.wait(timeout=3.0)
@@ -2447,7 +2470,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                                     app._on_live_mode_state("off", "Stopped")
                                 elif ctrl_action == "supersede_2b":
                                     app._on_voice_transcript("give me a brief on cpu usage", utterance_gen=2, session=1)
-                                    self._pump_until(Gtk, lambda: spoken == ["T2 cpu summary!"])
+                                    self._pump_until(Gtk, lambda spoken=spoken: spoken == ["T2 cpu summary!"])
                                 elif ctrl_action == "quit":
                                     with patch.object(app.Gtk, "main_quit", lambda: None):
                                         app.quit()
@@ -2464,7 +2487,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                                     app.assistant_win.destroy()
                                     while Gtk.events_pending():
                                         Gtk.main_iteration_do(False)
-                                self._pump_until(Gtk, lambda: engine.active_task_count() == 0, timeout=2.0)
+                                self._pump_until(Gtk, lambda engine=engine: engine.active_task_count() == 0, timeout=2.0)
                                 engine.brain.stop_scheduler()
                                 stack = getattr(app, "_test_cleanup_stack", None)
                                 if stack is not None:
@@ -2550,10 +2573,12 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                             busy_calls: list[bool] = []
                             streams: list[_FakeStream] = []
                             handled: list[str] = []
-                            app.voice_engine.set_agent_busy = lambda flag: busy_calls.append(bool(flag))
-                            app.voice_engine.start_stream_session = lambda **_k: streams.append(_FakeStream()) or streams[-1]
+                            app.voice_engine.set_agent_busy = lambda flag, busy_calls=busy_calls: busy_calls.append(bool(flag))
+                            app.voice_engine.start_stream_session = (
+                                lambda streams=streams, **_k: streams.append(_FakeStream()) or streams[-1]
+                            )
 
-                            async def _handle(prompt, *_a, **_k):
+                            async def _handle(prompt, *_a, handled=handled, **_k):
                                 handled.append(prompt)
 
                             engine._handle_prompt = _handle  # type: ignore[method-assign]
@@ -2563,7 +2588,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                             if mode == "pre_off_gtk_hook":
                                 orig_submit = app.assistant_win.submit_live_prompt_off_gtk
 
-                                def _blocked_submit(*a, **kw):
+                                def _blocked_submit(*a, entered=entered, release=release, orig_submit=orig_submit, **kw):
                                     entered.set()
                                     release.wait(timeout=3.0)
                                     return orig_submit(*a, **kw)
@@ -2574,7 +2599,13 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
 
                                 orig_sig = aw_mod.inspect.signature
 
-                                def _blocked_sig(target):
+                                def _blocked_sig(
+                                    target,
+                                    orig_sig=orig_sig,
+                                    engine=engine,
+                                    entered=entered,
+                                    release=release,
+                                ):
                                     res = orig_sig(target)
                                     if target == engine.process_prompt_async:
                                         entered.set()
@@ -2590,7 +2621,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                             )
                             with ctx:
                                 threading.Thread(
-                                    target=lambda: (
+                                    target=lambda app=app, done_ev=done_ev: (
                                         app._dispatch_live_prompt_to_agent(
                                             "give me a brief on disk usage",
                                             turn_id=1,
@@ -2610,7 +2641,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                                 self.assertTrue(done_ev.wait(timeout=2.0))
                                 self._pump_until(
                                     Gtk,
-                                    lambda: not app.assistant_win._active_tasks
+                                    lambda app=app: not app.assistant_win._active_tasks
                                     and not app.assistant_win._aborted_live_tids,
                                 )
 
@@ -2815,7 +2846,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 in_ack_bubble = threading.Event()
                 orig_bubble = app.ghost_win.show_speech_bubble
 
-                def _spy_bubble(text: str, **kw) -> None:
+                def _spy_bubble(text: str, orig_bubble=orig_bubble, in_ack_bubble=in_ack_bubble, **kw) -> None:
                     orig_bubble(text, **kw)
                     if "On it!" in text:
                         in_ack_bubble.set()
@@ -2824,7 +2855,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 app._live_voice_turn = 1
                 done_ev = threading.Event()
                 threading.Thread(
-                    target=lambda: (
+                    target=lambda app=app, done_ev=done_ev: (
                         app._dispatch_live_prompt_to_agent(
                             "install htop", turn_id=1, turn_gen=1, live_direct=True, speak_done_override=False
                         ),
@@ -2894,7 +2925,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
             with self.subTest(case=case):
                 app = TestDesktopDirectActionSilentMode()._make_app(silent=False, speak_flags=True)
                 bubbles: list[str] = []
-                app.ghost_win.show_speech_bubble = lambda text, **_kw: bubbles.append(text)
+                app.ghost_win.show_speech_bubble = lambda text, bubbles=bubbles, **_kw: bubbles.append(text)
                 in_cancel = threading.Event()
                 release_cancel = threading.Event()
                 stream = _SlowCancelStream(in_cancel, release_cancel)
@@ -2913,7 +2944,10 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 resp = parse_tchiko_response_tag("<tchiko_response>Should be muted!</tchiko_response>")
                 done_ev = threading.Event()
                 threading.Thread(
-                    target=lambda: (app._on_tchiko_response_ready(resp, turn_entry=entry), done_ev.set()),
+                    target=lambda app=app, resp=resp, entry=entry, done_ev=done_ev: (
+                        app._on_tchiko_response_ready(resp, turn_entry=entry),
+                        done_ev.set(),
+                    ),
                     daemon=True,
                 ).start()
                 self.assertTrue(in_cancel.wait(timeout=2.0))
@@ -2963,14 +2997,14 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                 app.config.data["voice"]["prefer_tchiko_response_tag"] = True
                 app.config.data["voice"]["stream_tts"] = False
                 bubbles: list[str] = []
-                app.ghost_win.show_speech_bubble = lambda text, **_kw: bubbles.append(text)
+                app.ghost_win.show_speech_bubble = lambda text, bubbles=bubbles, **_kw: bubbles.append(text)
                 t1 = app._bump_live_voice_turn()
                 entry = app._register_voice_turn_brief_state(turn_id=t1, prompt="brief disk", brief_requested=True)
                 self.assertIsNotNone(entry)
 
                 orig_ready = app._on_tchiko_response_ready
 
-                def _intercept_ready(resp_obj, **kw):
+                def _intercept_ready(resp_obj, race_kind=race_kind, app=app, orig_ready=orig_ready, **kw):
                     if kw.get("force_speak") and "T1" in getattr(resp_obj, "text", ""):
                         if race_kind == "supersede_2b":
                             app._cancel_active_voice_stream(mute_pending=False)
@@ -3027,7 +3061,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                                 ),
                             )
                             self.assertIsNotNone(tid1)
-                            self._pump_until(Gtk, lambda: tid1 in app.assistant_win._active_tasks)
+                            self._pump_until(Gtk, lambda tid1=tid1, app=app: tid1 in app.assistant_win._active_tasks)
                             app._on_voice_transcript("stop talking", utterance_gen=2, session=1)
                             app.assistant_win._on_response_complete(tid1, "done")
                             t2 = app._bump_live_voice_turn()
@@ -3210,6 +3244,7 @@ class TestLiveStreamCancellationAndIsolation(unittest.TestCase):
                         return ToolResult(ok=True, title="Instant", output="Scrolled down.", exit_code=0)
 
                     engine._run_agy_cli_stream_json = _spy_agy  # type: ignore[method-assign]
+                    engine.agy_bin = engine.agy_bin or "/usr/bin/agy"
                     engine.desktop_agent.run_goal = _fake_run_goal  # type: ignore[method-assign]
 
                     try:

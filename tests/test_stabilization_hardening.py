@@ -152,6 +152,74 @@ class TestStabilizationHardening(unittest.TestCase):
                 t.join()
             self.assertEqual(errors, [])
 
+    def test_risk_classifier_separators_and_mutating_subcommands(self) -> None:
+        """Supervised mode must not treat mutating or chained commands as SAFE_READONLY."""
+        mutating = (
+            "ls & rm x",
+            "ls & touch /tmp/x",
+            "ls\nrm x",
+            "ip link set eth0 down",
+            "ip route del default",
+            "date -s '2020-01-01'",
+            "hostname newname",
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
+            "find . -fprint /tmp/x",
+            "find . -fls /tmp/x",
+            "find . -fprintf /tmp/x '%p'",
+            "git branch -D main",
+            "git branch newbranch",
+            "echo $(rm x)",
+            "echo `rm x`",
+            "cat <(touch /tmp/x)",
+            "ls > /tmp/x",
+            "ls >> /tmp/x",
+            "ls 2>/tmp/x",
+            "ls | tee /tmp/x",
+            "env touch /tmp/x",
+            "echo approval-e2e-pass > /dev/null && echo approval-e2e-pass",
+        )
+        readonly = (
+            "ip addr show",
+            "ip route",
+            "ip -s link",
+            "date",
+            "date +%F",
+            "hostname",
+            "hostname -I",
+            "journalctl -u ssh -n 50",
+            "find . -name '*.log'",
+            "git branch",
+            "git branch -a",
+            "git branch --list",
+            "ls -la | grep foo",
+            "git status && df -h",
+            "systemctl --no-pager status sshd",
+            "ls |& grep foo",
+            "ls 2>&1",
+        )
+        mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
+        for cmd in mutating:
+            tier, reason = ConfigManager.classify_command(cmd)
+            self.assertIn(tier, mutating_tiers, f"{cmd!r} classified {tier}: {reason}")
+        for cmd in readonly:
+            tier, reason = ConfigManager.classify_command(cmd)
+            self.assertEqual(tier, "SAFE_READONLY", f"{cmd!r} classified {tier}: {reason}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "settings.json")
+            cfg.set_all_permissions(False)
+            cfg.data["permissions"]["tool_execution_policy"] = "request-review"
+            self.assertTrue(cfg.requires_manual_review("ls & touch /tmp/x"))
+            self.assertTrue(cfg.requires_manual_review("git branch -D main"))
+            self.assertFalse(cfg.requires_manual_review("ip addr show"))
+            self.assertFalse(cfg.requires_manual_review("git branch --list"))
+
+            cfg.data["permissions"]["command_allowlist"] = ["ls", "echo", "df"]
+            allowed, reason = cfg.is_command_allowed("ls & rm x")
+            self.assertFalse(allowed, reason)
+            self.assertIn("command_allowlist", reason)
+
     def test_chat_sessions_get_messages_returns_latest_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = PerSessionMem0Store(Path(tmp) / "sessions.db")

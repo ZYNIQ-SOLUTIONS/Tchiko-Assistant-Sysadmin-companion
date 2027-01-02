@@ -23,7 +23,7 @@ jobs:
       - name: Install Ubuntu GTK3 & Cairo system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confold \
             python3 \
             python3-gi \
             python3-gi-cairo \
@@ -31,10 +31,12 @@ jobs:
             librsvg2-common \
             xclip \
             xvfb \
-            python3-pil
+            python3-pil \
+            python3-dotenv \
+            gnome-calculator
 
       - name: Install mss via pip (Ubuntu noble has no python3-mss package)
-        run: python3 -m pip install --user --break-system-packages "mss>=9.0.0" "Pillow>=10.0.0"
+        run: python3 -m pip install --user --break-system-packages "mss>=9.0.0" "Pillow>=10.0.0" "python-dotenv>=1.0.0"
 
       - name: Verify Python syntax compilation
         run: python3 -m compileall -q main.py tchiko tests benchmarks

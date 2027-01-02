@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from tchiko import config_manager
 from tchiko.agent_engine import TchikoAgentEngine
@@ -91,7 +89,7 @@ class _FakeAgyProc:
         self._reply_prefix = reply_prefix
         self._turn_count = 0
 
-        if reject_effort and f"--effort" in self.cmd:
+        if reject_effort and "--effort" in self.cmd:
             idx = self.cmd.index("--effort")
             if idx + 1 < len(self.cmd) and self.cmd[idx + 1] == reject_effort:
                 self.stderr.push(
@@ -815,7 +813,7 @@ class TestAgentEngineLiveDirectFastPath(unittest.TestCase):
                                 on_thought=lambda _t: None,
                                 on_tool_call=lambda _n, _a: None,
                                 on_token=lambda _tok: None,
-                                on_complete=lambda txt: (replies.append(txt), done.set()),
+                                on_complete=lambda txt, replies=replies, done=done: (replies.append(txt), done.set()),
                                 on_state_change=states.append,
                                 live_direct=live_flag,
                             )

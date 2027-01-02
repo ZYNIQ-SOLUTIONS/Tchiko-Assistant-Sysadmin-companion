@@ -185,12 +185,21 @@ class LinuxSystemToolkit:
                     "--dev", "/dev",
                     "--proc", "/proc",
                     "--tmpfs", "/tmp",
+                ]
+                # `--tmpfs /tmp` hides host temp dirs; remount the active workspace if it lives there.
+                try:
+                    resolved_work = str(Path(work_dir).resolve())
+                except Exception:
+                    resolved_work = work_dir
+                if resolved_work == "/tmp" or resolved_work.startswith("/tmp/"):
+                    argv.extend(["--bind", resolved_work, resolved_work])
+                argv.extend([
                     "--chdir", work_dir,
                     "--unshare-pid",
                     "--die-with-parent",
                     "--new-session",
                     "/bin/bash", "-lc", command,
-                ]
+                ])
                 return argv, True
             firejail = shutil.which("firejail")
             if firejail:

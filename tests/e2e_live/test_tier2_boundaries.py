@@ -6,19 +6,16 @@ Every test ID (`test_t2_fXX_YY_*`) maps 1:1 to `.agents/teamwork/spec_miner_e2e/
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -44,7 +41,6 @@ from tchiko.model_probe_cache import (
     store_probe_failure,
 )
 from tchiko.noca_live import (
-    NocaTaskOutcome,
     invalidate_noca_probe_cache,
     noca_experiment_enabled,
     try_noca_live_command,
