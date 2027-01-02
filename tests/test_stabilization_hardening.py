@@ -218,6 +218,12 @@ class TestStabilizationHardening(unittest.TestCase):
             "awk -W load=lib '{print}'",
             "awk -e 'BEGIN{print}' -f /tmp/prog",
             "awk --source 'BEGIN{print}' -i inplace file",
+            "echo 'BEGIN{system(\"id\")}' | awk",
+            "awk < ./payload",
+            "hostname -bF/path",
+            "git branch --color pwned-branch",
+            "date --iso-8601 01020800",
+            "date --rfc-email 01020800",
         )
         readonly = (
             "ip addr show",
@@ -255,6 +261,11 @@ class TestStabilizationHardening(unittest.TestCase):
             "awk -F: '{print $1}' /etc/passwd",
             "awk -Fi '{print}'",
             "awk -vlimit=10 '{print}'",
+            "awk -e 'BEGIN{print}' file",
+            "git branch --color=always",
+            "date --iso-8601",
+            "date --rfc-email",
+            "hostname -I",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:

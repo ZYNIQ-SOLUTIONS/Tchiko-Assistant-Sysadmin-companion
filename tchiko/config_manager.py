@@ -879,7 +879,7 @@ class ConfigManager:
     })
     _GIT_BRANCH_VALUE_FLAGS = frozenset({
         "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
-        "--format", "--sort", "--color",
+        "--format", "--sort",
     })
     _IP_READONLY_VERBS = frozenset({"show", "list", "get", "help"})
     _JOURNALCTL_MUTATING_PREFIXES = (
@@ -889,7 +889,6 @@ class ConfigManager:
     )
     _DATE_VALUE_FLAGS = frozenset({
         "-d", "--date", "-r", "--reference", "-f", "--file",
-        "--iso-8601", "--rfc-3339", "--rfc-email",
     })
     _HOSTNAME_MUTATING_FLAGS = frozenset({"-F", "--file", "-b", "--boot"})
     _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir"})
@@ -1056,9 +1055,12 @@ class ConfigManager:
     @staticmethod
     def _awk_is_readonly(args: List[str], segment: str) -> bool:
         i = 0
+        saw_program = False
         while i < len(args):
             tok = args[i]
             if tok == "--":
+                if i + 1 < len(args):
+                    saw_program = True
                 break
             if tok == "-W" or tok.startswith("-W"):
                 payload = tok[2:] if tok != "-W" else (args[i + 1] if i + 1 < len(args) else "")
@@ -1070,6 +1072,8 @@ class ConfigManager:
                 if ConfigManager._awk_option_loads_program(tok):
                     return False
                 name = tok.split("=", 1)[0]
+                if name == "--source":
+                    saw_program = True
                 if name in ("--source", "--assign", "--field-separator") and "=" not in tok:
                     i += 2
                     continue
@@ -1084,12 +1088,23 @@ class ConfigManager:
                         return False
                     if ch in "Fve":
                         # The rest of the token, or the next argument, is the value.
+                        if ch == "e":
+                            saw_program = True
                         takes_next = j == len(tok) - 1
                         break
                     j += 1
                 i += 2 if takes_next else 1
                 continue
+            if tok in ("<", "0<") or tok.startswith("<"):
+                # Input redirection is not the awk program.
+                i += 1 if tok not in ("<", "0<") else 2
+                continue
+            # The first non-option operand is the program when it is not loaded from a file.
+            saw_program = True
             i += 1
+        # A program read from stdin or a pipe is not visible to the classifier.
+        if not saw_program:
+            return False
         # `@name(...)` is a GNU awk indirect function call.
         return (
             "@" not in segment
@@ -1315,6 +1330,9 @@ class ConfigManager:
     def _hostname_is_readonly(args: List[str]) -> bool:
         for tok in args:
             if tok in ConfigManager._HOSTNAME_MUTATING_FLAGS or tok.startswith("--file=") or tok.startswith("-F"):
+                return False
+            # Clustered short options such as `-bF/path` still read a hostname file.
+            if tok.startswith("-") and not tok.startswith("--") and any(flag in tok[1:] for flag in "Fb"):
                 return False
             if not tok.startswith("-"):
                 return False
