@@ -1064,17 +1064,27 @@ class ConfigManager:
             if any(
                 tok in ("-f", "--file", "-E", "--exec")
                 or tok.startswith("-f")
+                or tok.startswith("-E")
                 or tok.startswith("--file=")
                 or tok.startswith("--exec=")
+                or (
+                    tok.startswith("-")
+                    and not tok.startswith("--")
+                    and ("f" in tok[1:] or "E" in tok[1:])
+                )
                 for tok in args
             ):
                 return False
             return not re.search(r"\bsystem\s*\(", segment) and not any(kw in segment for kw in ("getline", "|", ">"))
         if head == "ss":
-            return not any(tok in ("-K", "--kill") or tok.startswith("--kill=") for tok in args)
+            return not any(
+                tok in ("-K", "--kill")
+                or tok.startswith("--kill=")
+                or (tok.startswith("-") and not tok.startswith("--") and "K" in tok[1:])
+                for tok in args
+            )
         if head == "resolvectl":
-            verb = next((t for t in args if not t.startswith("-")), "status")
-            return verb in ("status", "query", "statistics", "service", "openpgp", "tlsa")
+            return ConfigManager._resolvectl_is_readonly(args)
         if head == "nvidia-smi":
             return ConfigManager._nvidia_smi_is_readonly(args)
         if head == "find":
@@ -1136,34 +1146,60 @@ class ConfigManager:
     @staticmethod
     def _openssl_flag_writes(tok: str) -> bool:
         name = tok.split("=", 1)[0]
-        if name in ("-outform",):
+        if name in ("-outform", "-noout"):
             return False
-        return (
-            name == "-out"
-            or name.endswith("out")
-            or name.endswith("file")
-            or name in ("-writerand", "-keylogfile", "-sess_out", "-msgfile", "-keyout")
-            or name.startswith("-out")
-        )
+        write_flags = ("-out", "-keyout", "-sess_out", "-keylogfile", "-msgfile", "-writerand")
+        return name in write_flags or any(tok.startswith(flag) and tok != flag for flag in write_flags)
 
     @staticmethod
     def _nvidia_smi_is_readonly(args: List[str]) -> bool:
+        # `-f` writes the query to a file, so it is not read-only.
+        value_flags = {
+            "-i", "--id", "-l", "--loop",
+            "--query-gpu", "--query-compute-apps", "--format",
+        }
+        bare_flags = {"-h", "--help", "--version", "-L", "--list-gpus", "-q", "--query"}
         i = 0
         while i < len(args):
             tok = args[i]
-            if tok in ("-h", "--help", "--version", "-L", "-q", "-l", "-i", "-f"):
+            name = tok.split("=", 1)[0]
+            if tok in bare_flags or name in bare_flags and "=" not in tok:
                 i += 1
                 continue
-            if tok.startswith("--query") or tok.startswith("--format") or tok.startswith("--id="):
-                i += 1
-                continue
-            if tok in ("--query-gpu", "--query-compute-apps", "--format", "--id", "-i", "-f", "-l"):
+            if name in value_flags or name.startswith("--query-") or name.startswith("--format"):
+                if "=" in tok or name.startswith("--query-gpu=") or name.startswith("--format="):
+                    i += 1
+                    continue
+                if i + 1 >= len(args):
+                    return False
                 i += 2
                 continue
-            if tok.startswith("-") and "=" in tok and tok.split("=", 1)[0] in ("--query-gpu", "--query-compute-apps", "--format", "--id", "-i", "-f", "-l"):
+            if tok.startswith("--query-") or tok.startswith("--format="):
                 i += 1
                 continue
             return False
+        return True
+
+    @staticmethod
+    def _resolvectl_is_readonly(args: List[str]) -> bool:
+        value_flags = {
+            "-i", "--interface", "-p", "--protocol", "-t", "--type",
+            "-c", "--class", "--family", "-4", "-6",
+        }
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            name = tok.split("=", 1)[0]
+            if name in value_flags and "=" not in tok and not tok.startswith("--") and len(tok) > 2:
+                i += 1
+                continue
+            if name in value_flags and "=" not in tok:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok in ("status", "query", "statistics", "service", "openpgp", "tlsa")
         return True
 
     @staticmethod

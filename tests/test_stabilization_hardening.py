@@ -200,6 +200,9 @@ class TestStabilizationHardening(unittest.TestCase):
             "ip -b/tmp/cmds",
             "openssl s_client -keylogfile /tmp/k",
             "env LD_DEBUG_OUTPUT=/tmp/x ls",
+            "ss -tK",
+            "awk -E/tmp/prog",
+            "nvidia-smi -f /tmp/out",
         )
         readonly = (
             "ip addr show",
@@ -228,6 +231,9 @@ class TestStabilizationHardening(unittest.TestCase):
             "ss -tulnp",
             "resolvectl status",
             "nvidia-smi --query-gpu=name --format=csv",
+            "nvidia-smi -i 0",
+            "openssl x509 -noout -in cert.pem",
+            "resolvectl -i eth0 query example.com",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:
