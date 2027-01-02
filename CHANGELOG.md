@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Settings Live Mode tab**: Desktop Settings now keeps Live Mode voice, speech, command-path, vision, and desktop-control parameters on their own tab, separate from Companion coat and size. Tchiko RC already uses that split. Existing controls and saved values stay in place, including the NOCA command path and Gemini speech path.
 
 ### Fixed
-- **Shell risk classifier**: Supervised Review now inspects background `&`, newlines, `|&`, substitution, process substitution, file redirects, and `tee`. Argument-sensitive commands such as `ip`, `date`, `hostname`, `journalctl`, `find`, and `git branch` stay `SAFE_READONLY` only for recognized read-only forms. Desktop and Tchiko RC approvals use the same classifier.
+- **Shell risk classifier**: Supervised Review now inspects background `&`, newlines, `|&`, substitution, process substitution, file redirects, and `tee`. Argument-sensitive commands such as `ip`, `date`, `hostname`, `journalctl`, `find`, `git`, `openssl`, `rg`, and `env` stay `SAFE_READONLY` only for recognized read-only forms. Desktop and Tchiko RC approvals use the same classifier.
 - **Tracked supervised defaults**: Shipped `config/settings.json` again starts with Supervised Review, sandboxing, and ask-on-access file/network policies.
 - **Sandbox workspace under `/tmp`**: Read-only `bwrap` sessions remount the active workspace after the `/tmp` tmpfs overlay so commands can still `chdir` there.
 - **CI Python deps**: The Ubuntu test job installs `python3-dotenv` and `numpy`, which the suite expects.

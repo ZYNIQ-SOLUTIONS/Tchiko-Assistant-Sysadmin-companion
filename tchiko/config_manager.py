@@ -892,7 +892,8 @@ class ConfigManager:
         "--iso-8601", "--rfc-3339", "--rfc-email",
     })
     _HOSTNAME_MUTATING_FLAGS = frozenset({"-F", "--file", "-b", "--boot"})
-    _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+    _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir"})
+    _ENV_UNSAFE_ASSIGNMENTS = frozenset({"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PATH"})
 
     @staticmethod
     def _split_shell_segments(command: str) -> List[str]:
@@ -992,29 +993,75 @@ class ConfigManager:
                 continue
             if command.startswith("$(", i) or ch == "`" or command.startswith("<(", i) or command.startswith(">(", i):
                 return True
-            if ch == ">":
-                # `>&` / `2>&1` duplicate descriptors and stay read-only.
-                rest = command[i + 1 :]
-                if rest.startswith(">"):
-                    rest = rest[1:]
-                rest = rest.lstrip()
-                if not rest.startswith("&"):
+            if ch == "&" and command.startswith(">", i + 1):
+                # `&>file` / `&>>file` write stdout and stderr to a file.
+                target = ConfigManager._redirect_target(command, i + 2)
+                if target != "/dev/null":
                     return True
+            if ch == ">":
+                j = i + 1
+                if j < n and command[j] == ">":
+                    j += 1
+                while j < n and command[j].isspace():
+                    j += 1
+                if j < n and command[j] == "&":
+                    k = j + 1
+                    while k < n and command[k].isspace():
+                        k += 1
+                    # `>&1` / `2>&1` / `>&-` duplicate or close a descriptor.
+                    if k < n and (command[k].isdigit() or command[k] == "-"):
+                        i += 1
+                        continue
+                    target = ConfigManager._redirect_target(command, j + 1)
+                    if target != "/dev/null":
+                        return True
+                else:
+                    target = ConfigManager._redirect_target(command, j)
+                    if target != "/dev/null":
+                        return True
             i += 1
         return False
+
+    @staticmethod
+    def _redirect_target(command: str, start: int) -> str:
+        """Return the unquoted redirect target starting at `start`, or empty if missing."""
+        i = start
+        n = len(command)
+        while i < n and command[i].isspace():
+            i += 1
+        if i >= n:
+            return ""
+        quote = command[i] if command[i] in ("'", '"') else ""
+        if quote:
+            i += 1
+            buf: List[str] = []
+            while i < n and command[i] != quote:
+                buf.append(command[i])
+                i += 1
+            return "".join(buf)
+        buf = []
+        while i < n and not command[i].isspace() and command[i] not in ";&|<>":
+            buf.append(command[i])
+            i += 1
+        return "".join(buf)
 
     @staticmethod
     def _tokens_are_readonly(tokens: List[str], segment: str, depth: int = 0) -> bool:
         """Return True only when this argv is a recognized read-only diagnostic."""
         if not tokens:
             return True
+        # Explicit paths are not treated as the system diagnostic of the same basename.
+        if "/" in tokens[0]:
+            return False
         head = os.path.basename(tokens[0])
         args = tokens[1:]
 
+        if head == "rg":
+            return not any(tok == "--pre" or tok.startswith("--pre=") for tok in args)
         if head in ConfigManager._SAFE_READONLY_BINS:
             return True
         if head == "awk":
-            return not any(kw in segment for kw in ("system(", "getline", "|", ">"))
+            return not re.search(r"\bsystem\s*\(", segment) and not any(kw in segment for kw in ("getline", "|", ">"))
         if head == "find":
             return not any(tok in ConfigManager._FIND_WRITE_PREDICATES for tok in args)
         if head == "git":
@@ -1027,7 +1074,9 @@ class ConfigManager:
         if head in ("docker", "podman"):
             return len(args) >= 1 and args[0] in ("ps", "logs", "images", "inspect", "version")
         if head == "openssl":
-            return len(args) >= 1 and args[0] in ("x509", "s_client", "version")
+            if len(args) < 1 or args[0] not in ("x509", "s_client", "version"):
+                return False
+            return not any(tok == "-out" or tok.startswith("-out=") or (tok.startswith("-out") and tok != "-outform") for tok in args[1:])
         if head == "ip":
             return ConfigManager._ip_is_readonly(args)
         if head == "date":
@@ -1046,14 +1095,11 @@ class ConfigManager:
             return False
         sub = args[0]
         if sub in ConfigManager._GIT_READONLY_SUBCOMMANDS:
-            return True
+            return not any(tok == "--output" or tok.startswith("--output=") for tok in args[1:])
         if sub != "branch":
             return False
         branch_args = args[1:]
-        if any(
-            tok in ConfigManager._GIT_BRANCH_MUTATING_FLAGS or tok.split("=", 1)[0] in ConfigManager._GIT_BRANCH_MUTATING_FLAGS
-            for tok in branch_args
-        ):
+        if any(ConfigManager._git_branch_flag_is_mutating(tok) for tok in branch_args):
             return False
         listing = any(tok in ("-l", "--list") or tok.startswith("--list=") for tok in branch_args)
         i = 0
@@ -1073,7 +1119,19 @@ class ConfigManager:
         return True
 
     @staticmethod
+    def _git_branch_flag_is_mutating(tok: str) -> bool:
+        if tok in ConfigManager._GIT_BRANCH_MUTATING_FLAGS or tok.split("=", 1)[0] in ConfigManager._GIT_BRANCH_MUTATING_FLAGS:
+            return True
+        # Attached short options such as `-Dmain` or `-dtopic`.
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[1] in "dDmMcC":
+            return True
+        return False
+
+    @staticmethod
     def _ip_is_readonly(args: List[str]) -> bool:
+        for tok in args:
+            if tok in ("-b", "-batch", "--batch") or tok.startswith("--batch=") or tok.startswith("-batch"):
+                return False
         i = 0
         while i < len(args) and args[i].startswith("-"):
             i += 1
@@ -1088,7 +1146,10 @@ class ConfigManager:
         i = 0
         while i < len(args):
             tok = args[i]
-            if tok in ("-s", "--set") or tok.startswith("--set=") or (tok.startswith("-s") and tok != "-s" and not tok.startswith("--")):
+            if tok in ("-s", "--set") or tok.startswith("--set="):
+                return False
+            # GNU date clusters short options, so `-us` still sets the clock.
+            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:]:
                 return False
             if tok in ConfigManager._DATE_VALUE_FLAGS:
                 i += 2
@@ -1109,7 +1170,7 @@ class ConfigManager:
     @staticmethod
     def _hostname_is_readonly(args: List[str]) -> bool:
         for tok in args:
-            if tok in ConfigManager._HOSTNAME_MUTATING_FLAGS or tok.startswith("--file="):
+            if tok in ConfigManager._HOSTNAME_MUTATING_FLAGS or tok.startswith("--file=") or tok.startswith("-F"):
                 return False
             if not tok.startswith("-"):
                 return False
@@ -1119,7 +1180,12 @@ class ConfigManager:
     def _journalctl_is_readonly(args: List[str]) -> bool:
         for tok in args:
             flag = tok.split("=", 1)[0]
-            if flag in ConfigManager._JOURNALCTL_MUTATING_PREFIXES or tok in ConfigManager._JOURNALCTL_MUTATING_PREFIXES:
+            if (
+                flag in ConfigManager._JOURNALCTL_MUTATING_PREFIXES
+                or tok in ConfigManager._JOURNALCTL_MUTATING_PREFIXES
+                or flag == "--cursor-file"
+                or tok.startswith("--cursor-file=")
+            ):
                 return False
         return True
 
@@ -1133,6 +1199,23 @@ class ConfigManager:
             if tok == "--":
                 i += 1
                 break
+            if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or (
+                tok.startswith("-S") and tok != "-S"
+            ):
+                if tok in ("-S", "--split-string"):
+                    if i + 1 >= len(args):
+                        return False
+                    payload = args[i + 1]
+                    rest = args[i + 2 :]
+                elif tok.startswith("--split-string="):
+                    payload = tok.split("=", 1)[1]
+                    rest = args[i + 1 :]
+                else:
+                    payload = tok[2:]
+                    rest = args[i + 1 :]
+                if rest:
+                    return False
+                return ConfigManager._env_payload_is_readonly(payload, depth)
             if tok in ConfigManager._ENV_VALUE_FLAGS:
                 i += 2
                 continue
@@ -1140,6 +1223,9 @@ class ConfigManager:
                 i += 1
                 continue
             if "=" in tok and not tok.startswith("="):
+                name = tok.split("=", 1)[0]
+                if name in ConfigManager._ENV_UNSAFE_ASSIGNMENTS:
+                    return False
                 i += 1
                 continue
             break
@@ -1160,6 +1246,21 @@ class ConfigManager:
         except ValueError:
             return False
         return ConfigManager._tokens_are_readonly(inner_tokens, inner_segments[0], depth + 1)
+
+    @staticmethod
+    def _env_payload_is_readonly(payload: str, depth: int) -> bool:
+        if depth >= 3 or not payload.strip():
+            return False
+        if ConfigManager._shell_has_unsafe_features(payload):
+            return False
+        segments = ConfigManager._split_shell_segments(payload)
+        if len(segments) != 1:
+            return False
+        try:
+            tokens = shlex.split(segments[0])
+        except ValueError:
+            return False
+        return ConfigManager._tokens_are_readonly(tokens, segments[0], depth + 1)
 
     @staticmethod
     def classify_command(command: str) -> tuple[str, str]:
@@ -1344,13 +1445,13 @@ class ConfigManager:
             f"  internet_access_policy: {net_access}\n"
             f"  tools:\n"
             f"    bash:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('bash_execution', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('bash_execution', False)))).lower()}\n"
             f"    file_system:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('filesystem_read_write', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('filesystem_read_write', False)))).lower()}\n"
             f"    browser:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('network_requests', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('network_requests', False)))).lower()}\n"
             f"    system_control:\n"
-            f"      auto_approve: {str(all_ok or bool(caps.get('desktop_automation', False))).lower()}\n"
+            f"      auto_approve: {str(all_ok or (policy == 'always-proceed' and bool(caps.get('desktop_automation', False)))).lower()}\n"
         )
         try:
             target_yaml = Path(ANTIGRAVITY_YAML_PATH)

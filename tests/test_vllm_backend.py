@@ -153,6 +153,7 @@ class TestVLLMBackend(unittest.TestCase):
 
             invalidate_model_probe_cache()
         except Exception:
+            # Probe-cache module is optional for this mock-server fixture.
             pass
 
     def tearDown(self) -> None:

@@ -439,10 +439,11 @@ class TestRcNocaRouting(unittest.TestCase):
         async def _run() -> None:
             with patch("tchiko.noca_live.noca_experiment_enabled", return_value=True):
                 with patch("tchiko.noca_live.try_noca_live_command") as mocked:
-                    await service._process_live_voice_utterance(
-                        client,  # type: ignore[arg-type]
-                        {"utterance_id": "m1", "client_transcript": "open firefox"},
-                    )
+                    with patch("tchiko.desktop_agent.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("firefox", "xdg-open") else None):
+                        await service._process_live_voice_utterance(
+                            client,  # type: ignore[arg-type]
+                            {"utterance_id": "m1", "client_transcript": "open firefox"},
+                        )
                     await service._process_live_voice_utterance(
                         client,  # type: ignore[arg-type]
                         {"utterance_id": "t1", "client_transcript": "how are you"},

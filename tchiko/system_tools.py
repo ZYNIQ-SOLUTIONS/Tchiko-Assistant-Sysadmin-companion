@@ -192,7 +192,7 @@ class LinuxSystemToolkit:
                 except Exception:
                     resolved_work = work_dir
                 if resolved_work == "/tmp" or resolved_work.startswith("/tmp/"):
-                    argv.extend(["--bind", resolved_work, resolved_work])
+                    argv.extend(["--ro-bind", resolved_work, resolved_work])
                 argv.extend([
                     "--chdir", work_dir,
                     "--unshare-pid",

@@ -7,10 +7,10 @@ permissions:
   internet_access_policy: ask
   tools:
     bash:
-      auto_approve: true
+      auto_approve: false
     file_system:
-      auto_approve: true
+      auto_approve: false
     browser:
-      auto_approve: true
+      auto_approve: false
     system_control:
-      auto_approve: true
+      auto_approve: false

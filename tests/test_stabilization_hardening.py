@@ -177,7 +177,21 @@ class TestStabilizationHardening(unittest.TestCase):
             "ls 2>/tmp/x",
             "ls | tee /tmp/x",
             "env touch /tmp/x",
-            "echo approval-e2e-pass > /dev/null && echo approval-e2e-pass",
+            "echo hi >& /tmp/owned",
+            "ls >& /tmp/x",
+            "env -S 'touch /tmp/pwned'",
+            "awk 'BEGIN{system (\"id\")}'",
+            "git diff --output=/tmp/pwned",
+            "ip --batch=/tmp/evil",
+            "date -us'2020-01-01 00:00:00'",
+            "hostname -F/etc/hostname",
+            "openssl x509 -out /tmp/x",
+            "journalctl --cursor-file=/tmp/c",
+            "git branch -Dmain",
+            "rg --pre touch pattern",
+            "env LD_PRELOAD=/tmp/hook.so ls",
+            "/tmp/ls",
+            "touch /tmp/approval-e2e && echo approval-e2e-pass",
         )
         readonly = (
             "ip addr show",
@@ -197,6 +211,10 @@ class TestStabilizationHardening(unittest.TestCase):
             "systemctl --no-pager status sshd",
             "ls |& grep foo",
             "ls 2>&1",
+            "ls 2>/dev/null",
+            "find . -name '*.log' 2>/dev/null",
+            "git diff",
+            "rg pattern",
         )
         mutating_tiers = {"MUTATING_LOCAL", "PRIVILEGED_DESTRUCTIVE"}
         for cmd in mutating:
